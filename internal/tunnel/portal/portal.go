@@ -1,8 +1,12 @@
-// Package portal registers the Portal Local TLS-only tunnel provider backed by
-// gosuda.org/portalite and gosuda.org/portalite/certmon.
+// Package portal registers the Portal tunnel provider backed by
+// gosuda.org/portalite, gosuda.org/portalite/keyless, and
+// gosuda.org/portalite/certmon.
 //
-// It intentionally does NOT import gosuda.org/portalite/keyless or
-// gosuda.org/portalite/udp so keyless_tls and quic-go are excluded from builds.
+// It prefers Local TLS (local-tls-v1) when manual certificates are provided or
+// when a relay enables automatic tenant certificate issuance, and seamlessly
+// falls back to locally terminated TLS 1.3 via keyless_tls on standard
+// Protocol 10 relays. It intentionally excludes gosuda.org/portalite/udp so
+// quic-go is not pulled into builds.
 package portal
 
 import (
@@ -22,6 +26,7 @@ import (
 
 	"gosuda.org/portalite"
 	"gosuda.org/portalite/certmon"
+	"gosuda.org/portalite/keyless"
 
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/secretshield"
@@ -178,7 +183,7 @@ func (p *provider) Run(ctx context.Context) error {
 		}
 
 		startedAt := time.Now()
-		relayURL, selErr := selectRelayWithAvoid(ctx, p.portalDir, p.portalCfg.RelayURL, manualTLS, p.candidates, avoidRelays, p.httpClient)
+		selected, selErr := selectRelayWithAvoid(ctx, p.portalDir, p.portalCfg.RelayURL, manualTLS, p.candidates, avoidRelays, p.httpClient)
 		if selErr != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -197,9 +202,10 @@ func (p *provider) Run(ctx context.Context) error {
 			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
+		relayURL := selected.URL
 		activeRelay.Store(relayURL)
 
-		runErr, becameReady := p.runOnce(ctx, relayURL, identity, observer, manualTLS)
+		runErr, becameReady := p.runOnce(ctx, selected, identity, observer)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -231,27 +237,41 @@ func (p *provider) Run(ctx context.Context) error {
 	}
 }
 
-func (p *provider) runOnce(ctx context.Context, relayURL string, identity portalite.Identity, observer portalite.CertObserverFactory, manualTLS bool) (error, bool) {
+func (p *provider) runOnce(ctx context.Context, selected SelectedRelay, identity portalite.Identity, observer portalite.CertObserverFactory) (error, bool) {
+	relayURL := selected.URL
+	mode := selected.TLSMode
+	if mode == "" {
+		mode = TLSModeKeyless
+	}
+
 	p.emit(tunnel.Event{
 		State:    tunnel.StateConnecting,
 		RelayURL: relayURL,
-		Summary:  fmt.Sprintf("portal connecting to %s (label=%s, Local TLS)", relayURL, identity.Name()),
+		Summary:  fmt.Sprintf("portal connecting to %s (label=%s, mode=%s)", relayURL, identity.Name(), mode),
 	})
 
 	exposeCfg := portalite.ExposeConfig{
 		Relays:           []string{relayURL},
 		Identity:         identity,
-		TLSRequireLocal:  true,
 		DisableDiscovery: true,
-		CertObserver:     observer,
-		// Keyless and Datagram intentionally nil: Local TLS only, zero keyless_tls/quic-go.
+		// Datagram intentionally nil: excludes quic-go from builds.
 	}
-	if manualTLS {
+	switch mode {
+	case TLSModeManualLocal:
 		exposeCfg.TLSCertFile = strings.TrimSpace(p.portalCfg.TLSCertFile)
 		exposeCfg.TLSKeyFile = strings.TrimSpace(p.portalCfg.TLSKeyFile)
-	} else {
+		exposeCfg.TLSRequireLocal = true
+		exposeCfg.CertObserver = observer
+	case TLSModeAutomaticLocal:
 		exposeCfg.AutomaticTLS = true
 		exposeCfg.TLSStateDir = filepath.Join(p.portalDir, "tls")
+		exposeCfg.TLSRequireLocal = true
+		exposeCfg.CertObserver = observer
+	default:
+		// Keyless mode terminates TLS 1.3 locally via relay-signed CertificateVerify
+		// using the relay wildcard cert; omit CertObserver to avoid spurious
+		// unrecognized-SPKI alerts on relay-owned wildcard certificates.
+		exposeCfg.Keyless = keyless.NewProvider()
 	}
 
 	expose := p.exposeFn
@@ -281,7 +301,7 @@ func (p *provider) runOnce(ctx context.Context, relayURL string, identity portal
 						State:     tunnel.StateReady,
 						PublicURL: strings.TrimRight(status.PublicURL, "/"),
 						RelayURL:  status.RelayURL,
-						Summary:   "portal Local TLS ready (" + strings.TrimRight(status.PublicURL, "/") + "/mcp)",
+						Summary:   fmt.Sprintf("portal ready (%s/mcp, %s)", strings.TrimRight(status.PublicURL, "/"), mode),
 					})
 				}
 			case portalite.RelayConnecting:
@@ -289,13 +309,13 @@ func (p *provider) runOnce(ctx context.Context, relayURL string, identity portal
 					p.emit(tunnel.Event{
 						State:    tunnel.StatePendingApproval,
 						RelayURL: status.RelayURL,
-						Summary:  "portal waiting for relay approval / Local TLS certificate (" + status.RelayURL + ")",
+						Summary:  "portal waiting for relay approval (" + status.RelayURL + ")",
 					})
 				} else if status.CertificateErr != nil {
 					p.emit(tunnel.Event{
 						State:    tunnel.StateWarning,
 						RelayURL: status.RelayURL,
-						Summary:  "portal Local TLS certificate pending: " + status.CertificateErr.Error(),
+						Summary:  "portal certificate pending: " + status.CertificateErr.Error(),
 						Err:      status.CertificateErr,
 					})
 				} else {

@@ -243,12 +243,222 @@ func TestSelectRelayAvoidFailover(t *testing.T) {
 
 	// Avoiding sticky relayA must fail over to relayB and persist relayB as sticky.
 	chosen2, err := selectRelayWithAvoid(context.Background(), dir, "", false, []string{relayA.URL, relayB.URL}, []string{relayA.URL}, client)
-	if err != nil || chosen2 != relayB.URL {
-		t.Fatalf("avoid select = (%q, %v), want %q", chosen2, err, relayB.URL)
+	if err != nil || chosen2.URL != relayB.URL {
+		t.Fatalf("avoid select = (%+v, %v), want %q", chosen2, err, relayB.URL)
 	}
 	st := loadPortalState(filepath.Join(dir, portalStateFileName))
 	if st.SelectedRelay != relayB.URL {
 		t.Fatalf("persisted sticky relay = %q, want %q", st.SelectedRelay, relayB.URL)
+	}
+}
+
+func TestSelectRelayKeylessFallbackAndTierPriority(t *testing.T) {
+	newRelay := func(approval string, issuance *bool, delay time.Duration, namespaces []string) *httptest.Server {
+		return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			data := map[string]any{
+				"protocol_version":            "10",
+				"supported_protocol_versions": []string{"10"},
+				"approval_mode":               approval,
+			}
+			if namespaces != nil {
+				data["namespaces"] = namespaces
+			}
+			if issuance != nil {
+				data["tenant_certificate_issuance"] = *issuance
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":   true,
+				"data": data,
+			})
+		}))
+	}
+
+	fVal := false
+	tVal := true
+	// Mirrors live v2.8.0 relays (namespaces=["local-tls-v1"], tenant_certificate_issuance=false).
+	v28NoIssuanceSlow := newRelay("auto", &fVal, 60*time.Millisecond, []string{"local-tls-v1"})
+	defer v28NoIssuanceSlow.Close()
+	v28NoIssuanceFast := newRelay("auto", &fVal, 0, []string{"local-tls-v1"})
+	defer v28NoIssuanceFast.Close()
+	// Mirrors live v2.7.x keyless-only relay (no namespaces, no tenant_certificate_issuance).
+	v27KeylessOnly := newRelay("auto", nil, 0, nil)
+	defer v27KeylessOnly.Close()
+	// Relay with automatic Local TLS issuance enabled (even if slower, beats keyless tier).
+	v28WithIssuance := newRelay("auto", &tVal, 50*time.Millisecond, []string{"local-tls-v1"})
+	defer v28WithIssuance.Close()
+
+	client := &http.Client{
+		Transport: &multiTrustTransport{
+			transports: map[string]http.RoundTripper{
+				v28NoIssuanceSlow.URL: v28NoIssuanceSlow.Client().Transport,
+				v28NoIssuanceFast.URL: v28NoIssuanceFast.Client().Transport,
+				v27KeylessOnly.URL:    v27KeylessOnly.Client().Transport,
+				v28WithIssuance.URL:   v28WithIssuance.Client().Transport,
+			},
+		},
+	}
+
+	// 1. When all candidates have tenant_certificate_issuance=false (real-world live network),
+	//    SelectRelay succeeds with TLSModeKeyless and picks the fastest relay.
+	sel, err := selectRelayWithAvoid(context.Background(), t.TempDir(), "", false, []string{
+		v28NoIssuanceSlow.URL,
+		v28NoIssuanceFast.URL,
+	}, nil, client)
+	if err != nil {
+		t.Fatalf("expected keyless fallback when tenant_certificate_issuance=false, got err: %v", err)
+	}
+	if sel.URL != v28NoIssuanceFast.URL || sel.TLSMode != TLSModeKeyless {
+		t.Fatalf("got %+v, want {URL:%q TLSMode:%q}", sel, v28NoIssuanceFast.URL, TLSModeKeyless)
+	}
+
+	// 2. When a relay supports automatic Local TLS issuance, it outranks faster keyless relays.
+	sel2, err := selectRelayWithAvoid(context.Background(), t.TempDir(), "", false, []string{
+		v28NoIssuanceFast.URL,
+		v28WithIssuance.URL,
+	}, nil, client)
+	if err != nil {
+		t.Fatalf("selectRelayWithAvoid with Local TLS candidate: %v", err)
+	}
+	if sel2.URL != v28WithIssuance.URL || sel2.TLSMode != TLSModeAutomaticLocal {
+		t.Fatalf("got %+v, want Local TLS relay %q", sel2, v28WithIssuance.URL)
+	}
+
+	// 3. v2.7.x keyless-only relay works in auto mode, but is rejected in manualTLS mode
+	//    while v2.8.0 local-tls-v1 (with tenant_certificate_issuance=false) is accepted in manualTLS mode.
+	sel3, err := selectRelayWithAvoid(context.Background(), t.TempDir(), "", false, []string{v27KeylessOnly.URL}, nil, client)
+	if err != nil || sel3.TLSMode != TLSModeKeyless {
+		t.Fatalf("v2.7.x auto mode = (%+v, %v), want keyless", sel3, err)
+	}
+	if _, err := selectRelayWithAvoid(context.Background(), t.TempDir(), "", true, []string{v27KeylessOnly.URL}, nil, client); err == nil {
+		t.Fatal("expected manualTLS=true to reject relay without local-tls-v1 namespace")
+	}
+	sel4, err := selectRelayWithAvoid(context.Background(), t.TempDir(), "", true, []string{v27KeylessOnly.URL, v28NoIssuanceFast.URL}, nil, client)
+	if err != nil || sel4.URL != v28NoIssuanceFast.URL || sel4.TLSMode != TLSModeManualLocal {
+		t.Fatalf("manualTLS select = (%+v, %v), want %q manual-local-tls", sel4, err, v28NoIssuanceFast.URL)
+	}
+
+	// 4. Explicit relay with tenant_certificate_issuance=false resolves cleanly to TLSModeKeyless.
+	sel5, err := selectRelayWithAvoid(context.Background(), t.TempDir(), v28NoIssuanceFast.URL, false, nil, nil, client)
+	if err != nil || sel5.URL != v28NoIssuanceFast.URL || sel5.TLSMode != TLSModeKeyless {
+		t.Fatalf("explicit keyless relay = (%+v, %v), want keyless", sel5, err)
+	}
+}
+
+func TestFetchDiscoveryFiltersExpiredAndNonPublic(t *testing.T) {
+	now := time.Now().UTC()
+	seed := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/discovery" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"data": map[string]any{
+				"protocol_version": "9",
+				"relays": []map[string]any{
+					{"api_https_addr": "https://s-h.day", "expires_at": now.Add(5 * time.Minute)},
+					{"api_https_addr": "https://gosunuts.xyz/extra", "expires_at": now.Add(5 * time.Minute)},
+					{"api_https_addr": "https://expired.example", "expires_at": now.Add(-1 * time.Minute)},
+					{"api_https_addr": "https://127.0.0.1:8443", "expires_at": now.Add(5 * time.Minute)},
+					{"api_https_addr": "https://192.168.1.10", "expires_at": now.Add(5 * time.Minute)},
+					{"api_https_addr": "https://localhost", "expires_at": now.Add(5 * time.Minute)},
+					{"api_https_addr": "http://insecure.example", "expires_at": now.Add(5 * time.Minute)},
+				},
+			},
+		})
+	}))
+	defer seed.Close()
+
+	got := discoverCandidateRelays(context.Background(), seed.Client(), []string{seed.URL})
+	want := []string{"https://s-h.day", "https://gosunuts.xyz"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("discoverCandidateRelays = %v, want %v", got, want)
+	}
+}
+
+func TestPortalRunConfiguresKeylessWhenIssuanceDisabled(t *testing.T) {
+	relay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"data": map[string]any{
+				"protocol_version":            "10",
+				"supported_protocol_versions": []string{"10"},
+				"approval_mode":               "auto",
+				"namespaces":                  []string{"local-tls-v1"},
+				"tenant_certificate_issuance": false,
+			},
+		})
+	}))
+	defer relay.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := config.Default()
+	cfg.Tunnel.Provider = config.TunnelProviderPortal
+	// Leave monitor enabled (default) to verify CertObserver is NOT attached in keyless mode.
+
+	var capturedCfg portalite.ExposeConfig
+	readyCh := make(chan struct{})
+
+	rawProvider, err := New(tunnel.Options{
+		ConfigDir: t.TempDir(),
+		Profile:   "default",
+		Config:    cfg,
+		ServeListener: func(ln net.Listener) error {
+			<-ctx.Done()
+			return nil
+		},
+		OnEvent: func(ev tunnel.Event) {
+			if ev.State == tunnel.StateReady {
+				select {
+				case <-readyCh:
+				default:
+					close(readyCh)
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	p := rawProvider.(*provider)
+	p.httpClient = relay.Client()
+	p.candidates = []string{relay.URL}
+	p.exposeFn = func(_ context.Context, exposeCfg portalite.ExposeConfig) (portalExposure, error) {
+		capturedCfg = exposeCfg
+		exp := newFakeExposure()
+		exp.updates <- portalite.RelayStatus{
+			RelayURL:  relay.URL,
+			State:     portalite.RelayReady,
+			PublicURL: "https://demo.s-h.day",
+		}
+		return exp, nil
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx) }()
+
+	select {
+	case <-readyCh:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for keyless portal ready")
+	}
+	cancel()
+	<-done
+
+	if capturedCfg.Keyless == nil {
+		t.Fatal("expected Keyless provider to be configured when tenant_certificate_issuance=false")
+	}
+	if capturedCfg.AutomaticTLS || capturedCfg.TLSRequireLocal {
+		t.Fatalf("expected AutomaticTLS=false and TLSRequireLocal=false in keyless mode, got %+v", capturedCfg)
+	}
+	if capturedCfg.CertObserver != nil {
+		t.Fatal("expected CertObserver=nil in keyless mode to avoid spurious SPKI warnings on relay wildcard certs")
 	}
 }
 
