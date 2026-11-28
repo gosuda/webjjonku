@@ -177,3 +177,173 @@ func TestLiveRendererZerologAndOhMyPiDiff(t *testing.T) {
 		t.Fatalf("verbose renderer did not emit VerboseOnly HTTP event:\n%s", plainVerbose)
 	}
 }
+
+func TestLiveRendererRichToolsTreeAndBodyModes(t *testing.T) {
+	t.Parallel()
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("eval temp dir: %v", err)
+	}
+	repoA := filepath.Join(root, "webjjonku")
+	if err := os.MkdirAll(filepath.Join(repoA, "internal", "hub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	noColor := false
+
+	// 1. read_file body truncates at 40 lines in default mode, shows full body in -v mode.
+	var bodyLines []string
+	for i := 1; i <= 55; i++ {
+		bodyLines = append(bodyLines, strings.Repeat(" ", 0)+string(rune('A'+(i%26)))+" line content")
+	}
+	readEv := hub.Event{
+		Time:       time.Now(),
+		Level:      "info",
+		Kind:       "tool",
+		Tool:       "read_file",
+		ToolStatus: "ok",
+		DurationMs: 3,
+		TargetPath: filepath.Join(repoA, "internal", "hub", "hub.go"),
+		Meta:       []hub.LiveKV{{Key: "lines", Value: "55"}},
+		Body: &hub.LiveBody{
+			TitlePath:  filepath.Join(repoA, "internal", "hub", "hub.go"),
+			TitleExtra: ":1-55 [#A9C4] (55 lines · 1.2 KiB)",
+			Kind:       "code",
+			Lines:      bodyLines,
+			TotalLines: 55,
+		},
+	}
+
+	var defaultBuf bytes.Buffer
+	newLiveRenderer(&defaultBuf, repoA, false, &noColor).Render(readEv)
+	defaultOut := defaultBuf.String()
+	if !strings.Contains(defaultOut, "╭─ internal/hub/hub.go:1-55 [#A9C4]") {
+		t.Errorf("read_file card missing relative path header:\n%s", defaultOut)
+	}
+	if !strings.Contains(defaultOut, "... (+15 more lines; pass -v for full output)") {
+		t.Errorf("default mode should cap read_file body at 40 lines:\n%s", defaultOut)
+	}
+
+	var verboseBuf bytes.Buffer
+	newLiveRenderer(&verboseBuf, repoA, true, &noColor).Render(readEv)
+	verboseOut := verboseBuf.String()
+	if strings.Contains(verboseOut, "pass -v for full output") {
+		t.Errorf("verbose mode should render full body without default 40-line cap:\n%s", verboseOut)
+	}
+	if strings.Count(verboseOut, "line content") != 55 {
+		t.Errorf("verbose mode expected 55 body lines, got %d", strings.Count(verboseOut, "line content"))
+	}
+
+	// 2. batch_read renders all items, snippets, and full nested child file lists.
+	var batchBuf bytes.Buffer
+	newLiveRenderer(&batchBuf, repoA, false, &noColor).Render(hub.Event{
+		Time:       time.Now(),
+		Level:      "info",
+		Kind:       "tool",
+		Tool:       "batch_read",
+		ToolStatus: "ok",
+		DurationMs: 12,
+		Count:      3,
+		Meta:       []hub.LiveKV{{Key: "items", Value: "3"}},
+		Entries: []hub.LiveEntry{
+			{
+				Badge:   "[1/3] read",
+				Tone:    "cyan",
+				Path:    filepath.Join(repoA, "internal", "hub", "hub.go"),
+				Label:   ":1-20",
+				Detail:  "[#A9C4] (20 lines)",
+				Snippet: []string{"1: package hub", "2: import ("},
+			},
+			{
+				Badge:  "[2/3] grep",
+				Tone:   "magenta",
+				Label:  `"NewRuntime" in`,
+				Path:   filepath.Join(repoA, "internal"),
+				Detail: "[glob=*.go] (3 matches · 2 files)",
+				Children: []hub.LiveEntry{
+					{Path: filepath.Join(repoA, "internal", "hub", "hub.go"), Detail: "(2)"},
+					{Path: filepath.Join(repoA, "internal", "hub", "protocol.go"), Detail: "(1)"},
+				},
+			},
+			{
+				Badge:  "[3/3] glob",
+				Tone:   "cyan",
+				Label:  `"**/*.go" in`,
+				Path:   filepath.Join(repoA, "internal", "hub"),
+				Detail: "(2 files)",
+				Children: []hub.LiveEntry{
+					{Path: filepath.Join(repoA, "internal", "hub", "hub.go")},
+					{Path: filepath.Join(repoA, "internal", "hub", "protocol.go")},
+				},
+			},
+		},
+	})
+	batchOut := batchBuf.String()
+	for _, want := range []string{
+		"name=batch_read",
+		"items=3",
+		"[1/3] read  internal/hub/hub.go:1-20 [#A9C4] (20 lines)",
+		"1: package hub",
+		`[2/3] grep  "NewRuntime" in internal [glob=*.go] (3 matches · 2 files)`,
+		"internal/hub/hub.go (2)",
+		"internal/hub/protocol.go (1)",
+		`[3/3] glob  "**/*.go" in internal/hub (2 files)`,
+	} {
+		if !strings.Contains(batchOut, want) {
+			t.Errorf("batch_read output missing %q:\n%s", want, batchOut)
+		}
+	}
+
+	// 3. exec_command renders exit badge and output body; update_plan renders checklist tree.
+	var miscBuf bytes.Buffer
+	r := newLiveRenderer(&miscBuf, repoA, false, &noColor)
+	r.Render(hub.Event{
+		Time:       time.Now(),
+		Level:      "info",
+		Kind:       "tool",
+		Tool:       "exec_command",
+		ToolStatus: "ok",
+		DurationMs: 125,
+		Command:    "go test ./internal/cli",
+		TargetPath: repoA,
+		Meta:       []hub.LiveKV{{Key: "exit", Value: "0"}},
+		Body: &hub.LiveBody{
+			Title:     "$ go test ./internal/cli",
+			Badge:     "exit 0 · 125ms",
+			BadgeTone: "green",
+			Kind:      "exec",
+			Lines:     []string{"ok  gosuda.org/webjjonku/internal/cli 0.12s"},
+		},
+	})
+	r.Render(hub.Event{
+		Time:       time.Now(),
+		Level:      "info",
+		Kind:       "tool",
+		Tool:       "update_plan",
+		ToolStatus: "ok",
+		DurationMs: 1,
+		Meta:       []hub.LiveKV{{Key: "done", Value: "1"}, {Key: "in_progress", Value: "1"}},
+		Entries: []hub.LiveEntry{
+			{Badge: "[x]", Tone: "green", Label: "Design live events"},
+			{Badge: "[>]", Tone: "yellow", Label: "Render tools"},
+		},
+	})
+	miscOut := miscBuf.String()
+	for _, want := range []string{
+		"name=exec_command",
+		"exit=0",
+		"╭─ $ go test ./internal/cli [exit 0 · 125ms]",
+		"ok  gosuda.org/webjjonku/internal/cli 0.12s",
+		"name=update_plan",
+		"[x]  Design live events",
+		"[>]  Render tools",
+	} {
+		if !strings.Contains(miscOut, want) {
+			t.Errorf("misc tool output missing %q:\n%s", want, miscOut)
+		}
+	}
+	if strings.Contains(miscOut, "\u2014") || strings.Contains(batchOut, "\u2014") || strings.Contains(defaultOut, "\u2014") {
+		t.Fatal("prohibited em-dash found in live renderer output")
+	}
+}

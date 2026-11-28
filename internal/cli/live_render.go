@@ -28,11 +28,15 @@ const (
 	ansiMagenta = "\x1b[35m"
 	ansiCyan    = "\x1b[36m"
 
-	diffCardMinRuleWidth = 64
-	maxLiveDiagLines     = 6
+	diffCardMinRuleWidth    = 64
+	maxLiveDiagLines        = 6
+	defaultLiveBodyMaxLines = 40
 )
 
-var ansiEscapeRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+var (
+	ansiEscapeRE      = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	numberedCodeRowRE = regexp.MustCompile(`^(\s*\d+)([:|])(.*)$`)
+)
 
 // liveRenderer renders real-time Hub HTTP, tool, and oh-my-pi style file diff
 // events to a terminal using zerolog and paths relative to the launch cwd.
@@ -164,7 +168,14 @@ func (r *liveRenderer) Render(ev hub.Event) {
 		if target := r.formatEventTarget(ev); target != "" {
 			e = e.Str("target", target)
 		}
-		if ev.Count > 0 {
+		hasCountMeta := false
+		for _, kv := range ev.Meta {
+			if kv.Key == "count" || kv.Key == "items" {
+				hasCountMeta = true
+				break
+			}
+		}
+		if ev.Count > 0 && !hasCountMeta {
 			e = e.Int("count", ev.Count)
 		}
 		if ev.Pattern != "" {
@@ -172,6 +183,11 @@ func (r *liveRenderer) Render(ev hub.Event) {
 		}
 		if ev.Command != "" {
 			e = e.Str("cmd", ev.Command)
+		}
+		for _, kv := range ev.Meta {
+			if kv.Key != "" && kv.Value != "" {
+				e = e.Str(kv.Key, kv.Value)
+			}
 		}
 		if delta := summarizeDiffDelta(ev.Diffs); delta != "" {
 			e = e.Str("delta", delta)
@@ -184,6 +200,13 @@ func (r *liveRenderer) Render(ev hub.Event) {
 			e = e.Str("err", ev.Error)
 		}
 		e.Msg("tool")
+
+		if len(ev.Entries) > 0 {
+			r.renderLiveEntriesLocked(ev.Entries, "  ")
+		}
+		if ev.Body != nil {
+			r.renderLiveBodyLocked(ev.Body)
+		}
 
 		for i, fd := range ev.Diffs {
 			var diags []string
@@ -229,6 +252,220 @@ func (r *liveRenderer) formatEventTarget(ev hub.Event) string {
 		return rel
 	}
 	return ev.TargetExtra
+}
+
+func (r *liveRenderer) renderLiveEntriesLocked(entries []hub.LiveEntry, indent string) {
+	for i, ent := range entries {
+		isLast := i == len(entries)-1
+		branch := "├─ "
+		cont := "│  "
+		if isLast {
+			branch = "└─ "
+			cont = "   "
+		}
+
+		var line strings.Builder
+		line.WriteString(r.paint(ansiDim, indent+branch))
+
+		if ent.Badge != "" {
+			badgeCode := r.toneColor(ent.Tone)
+			if badgeCode == "" {
+				badgeCode = ansiBold
+			}
+			line.WriteString(r.paint(badgeCode, sanitizeTerminalText(ent.Badge)))
+			line.WriteString("  ")
+		}
+
+		relPath := ""
+		if ent.Path != "" {
+			relPath = formatRelativePath(r.baseDir, ent.Path)
+		}
+		labelText := sanitizeTerminalText(ent.Label)
+
+		switch {
+		case relPath != "" && labelText == "":
+			line.WriteString(r.paint(ansiCyan, relPath))
+		case relPath != "" && strings.HasPrefix(labelText, ":"):
+			line.WriteString(r.paint(ansiCyan, relPath))
+			line.WriteString(r.paint(ansiDim, labelText))
+		case relPath != "" && labelText != "":
+			line.WriteString(labelText)
+			line.WriteByte(' ')
+			line.WriteString(r.paint(ansiCyan, relPath))
+		case labelText != "":
+			if ent.Badge == "" && ent.Tone != "" {
+				line.WriteString(r.paint(r.toneColor(ent.Tone), labelText))
+			} else {
+				line.WriteString(labelText)
+			}
+		}
+
+		if ent.Detail != "" {
+			detailClean := sanitizeTerminalText(ent.Detail)
+			detailTone := ansiDim
+			switch {
+			case strings.Contains(detailClean, "[error:"):
+				detailTone = ansiRed
+			case strings.Contains(detailClean, "[truncated]"):
+				detailTone = ansiYellow
+			}
+			line.WriteByte(' ')
+			line.WriteString(r.paint(detailTone, detailClean))
+		}
+
+		fmt.Fprintln(r.out, line.String())
+
+		childIndent := indent + cont
+		if len(ent.Snippet) > 0 {
+			for _, snip := range ent.Snippet {
+				cleanSnip := sanitizeTerminalText(snip)
+				fmt.Fprintf(r.out, "%s%s\n", r.paint(ansiDim, childIndent+"  "), r.paint(ansiDim, cleanSnip))
+			}
+		}
+		if len(ent.Children) > 0 {
+			r.renderLiveEntriesLocked(ent.Children, childIndent)
+		}
+	}
+}
+
+func (r *liveRenderer) renderLiveBodyLocked(body *hub.LiveBody) {
+	if body == nil {
+		return
+	}
+
+	var plainHeader strings.Builder
+	var styledHeader strings.Builder
+	plainHeader.WriteString("╭─ ")
+	styledHeader.WriteString(r.paint(ansiDim, "╭─ "))
+
+	relTitlePath := ""
+	if body.TitlePath != "" {
+		relTitlePath = formatRelativePath(r.baseDir, body.TitlePath)
+	}
+	titleText := sanitizeTerminalText(body.Title)
+	titleExtra := sanitizeTerminalText(body.TitleExtra)
+
+	switch {
+	case titleText != "" && relTitlePath != "":
+		plainHeader.WriteString(titleText + " " + relTitlePath)
+		styledHeader.WriteString(r.paint(ansiBold, titleText))
+		styledHeader.WriteByte(' ')
+		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, relTitlePath))
+	case relTitlePath != "":
+		plainHeader.WriteString(relTitlePath)
+		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, relTitlePath))
+	case titleText != "":
+		plainHeader.WriteString(titleText)
+		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, titleText))
+	default:
+		plainHeader.WriteString("output")
+		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, "output"))
+	}
+
+	if titleExtra != "" {
+		plainHeader.WriteString(titleExtra)
+		styledHeader.WriteString(r.paint(ansiDim, titleExtra))
+	}
+
+	if body.Badge != "" {
+		badgeClean := sanitizeTerminalText(body.Badge)
+		badgePart := " [" + badgeClean + "]"
+		plainHeader.WriteString(badgePart)
+		badgeTone := r.toneColor(body.BadgeTone)
+		if badgeTone == "" {
+			badgeTone = ansiYellow
+		}
+		styledHeader.WriteString(r.paint(badgeTone, badgePart))
+	}
+
+	rulePad := diffCardMinRuleWidth - utf8.RuneCountInString(plainHeader.String()) - 1
+	if rulePad < 3 {
+		rulePad = 3
+	}
+	fmt.Fprintf(r.out, "%s %s\n", styledHeader.String(), r.paint(ansiDim, strings.Repeat("─", rulePad)))
+
+	lines := body.Lines
+	total := body.TotalLines
+	if total < len(lines) {
+		total = len(lines)
+	}
+	showCount := len(lines)
+	if !r.verbose && showCount > defaultLiveBodyMaxLines {
+		showCount = defaultLiveBodyMaxLines
+	}
+
+	bar := r.paint(ansiDim, "│")
+	for i := 0; i < showCount; i++ {
+		raw := sanitizeTerminalText(lines[i])
+		switch body.Kind {
+		case "code":
+			if m := numberedCodeRowRE.FindStringSubmatch(raw); len(m) == 4 {
+				fmt.Fprintf(r.out, "%s %s%s\n", bar, r.paint(ansiDim, m[1]+m[2]), m[3])
+			} else {
+				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
+			}
+		case "diff":
+			switch {
+			case strings.HasPrefix(raw, "diff --git "), strings.HasPrefix(raw, "+++ "), strings.HasPrefix(raw, "--- "):
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiBold+ansiCyan, raw))
+			case strings.HasPrefix(raw, "@@"):
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiMagenta, raw))
+			case strings.HasPrefix(raw, "+"):
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiGreen, raw))
+			case strings.HasPrefix(raw, "-"):
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiRed, raw))
+			default:
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, raw))
+			}
+		case "tree":
+			if strings.HasSuffix(raw, "/") {
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiCyan, raw))
+			} else {
+				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
+			}
+		case "exec":
+			if raw == "(no output)" || raw == "(no new output)" {
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, raw))
+			} else {
+				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
+			}
+		default:
+			if strings.HasPrefix(raw, "#") {
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiBold+ansiCyan, raw))
+			} else {
+				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
+			}
+		}
+	}
+
+	if omitted := total - showCount; omitted > 0 {
+		hint := fmt.Sprintf("... (+%d more lines)", omitted)
+		if !r.verbose && len(lines) > showCount {
+			hint = fmt.Sprintf("... (+%d more lines; pass -v for full output)", omitted)
+		}
+		fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, hint))
+	}
+
+	fmt.Fprintf(r.out, "%s\n", r.paint(ansiDim, "╰"+strings.Repeat("─", diffCardMinRuleWidth)))
+}
+
+func (r *liveRenderer) toneColor(tone string) string {
+	switch strings.ToLower(strings.TrimSpace(tone)) {
+	case "green":
+		return ansiGreen
+	case "yellow":
+		return ansiYellow
+	case "red":
+		return ansiRed
+	case "cyan":
+		return ansiCyan
+	case "magenta":
+		return ansiMagenta
+	case "dim":
+		return ansiDim
+	default:
+		return ""
+	}
 }
 
 func (r *liveRenderer) renderFileDiffLocked(fd hashline.FileDiff, diagnostics []string) {

@@ -37,11 +37,27 @@ type GrepRequest struct {
 	MaxBytes    int    `json:"max_bytes,omitempty"`
 }
 
+// GrepMatchPreview captures a single matched line for live terminal logging.
+type GrepMatchPreview struct {
+	Line int
+	Text string
+}
+
+// GrepFileSummary captures per-file match metadata for live terminal logging.
+type GrepFileSummary struct {
+	DisplayPath string
+	AbsPath     string
+	IsArtifact  bool
+	MatchCount  int
+	Matches     []GrepMatchPreview
+}
+
 // GrepResult holds the formatted prefix-folded output and match metadata from Grep.
 type GrepResult struct {
 	Output      string
 	MatchCount  int
 	FileCount   int
+	Files       []GrepFileSummary
 	Truncated   bool
 	UsedRipgrep bool
 }
@@ -1371,8 +1387,24 @@ func (e *Engine) formatGrepFilesOnly(files []*grepFileHits, skip, maxResults, ma
 	}
 
 	paths := make([]string, 0, len(sliced))
+	summaries := make([]GrepFileSummary, 0, len(sliced))
 	for _, fh := range sliced {
 		paths = append(paths, fh.displayPath)
+		hits := 0
+		for _, gl := range fh.lines {
+			if gl.isMatch {
+				hits++
+			}
+		}
+		if hits == 0 {
+			hits = 1
+		}
+		summaries = append(summaries, GrepFileSummary{
+			DisplayPath: fh.displayPath,
+			AbsPath:     fh.absPath,
+			IsArtifact:  fh.isArtifact,
+			MatchCount:  hits,
+		})
 	}
 	out := FormatGroupedPaths(paths)
 	if maxBytes > 0 && len(out) > maxBytes {
@@ -1387,6 +1419,7 @@ func (e *Engine) formatGrepFilesOnly(files []*grepFileHits, skip, maxResults, ma
 		Output:      out,
 		MatchCount:  len(sliced),
 		FileCount:   len(sliced),
+		Files:       summaries,
 		Truncated:   truncated,
 		UsedRipgrep: usedRG,
 	}
@@ -1607,10 +1640,39 @@ func (e *Engine) formatAndSeedGrep(
 		}
 	}
 
+	summaries := make([]GrepFileSummary, 0, len(seedRecords))
+	for _, rec := range seedRecords {
+		if !rec.headerEmitted || rec.rf == nil || rec.rf.hits == nil {
+			continue
+		}
+		fh := rec.rf.hits
+		fs := GrepFileSummary{
+			DisplayPath: fh.displayPath,
+			AbsPath:     fh.absPath,
+			IsArtifact:  fh.isArtifact,
+		}
+		for _, gl := range fh.lines {
+			if !gl.isMatch {
+				continue
+			}
+			fs.MatchCount++
+			displayText, _ := truncateMatchCentered(gl.text, gl.matchByteCol, GrepMaxLineBytes)
+			fs.Matches = append(fs.Matches, GrepMatchPreview{
+				Line: gl.lineNum,
+				Text: displayText,
+			})
+		}
+		if fs.MatchCount == 0 {
+			fs.MatchCount = len(fh.lines)
+		}
+		summaries = append(summaries, fs)
+	}
+
 	return GrepResult{
 		Output:      b.String(),
 		MatchCount:  matchCount,
 		FileCount:   len(seedRecords),
+		Files:       summaries,
 		Truncated:   truncated,
 		UsedRipgrep: usedRG,
 	}

@@ -56,9 +56,56 @@ type ToolOutcome struct {
 	IsError         bool                `json:"isError,omitempty"`
 	InternalFailure bool                `json:"-"`
 	Structured      any                 `json:"structured,omitempty"`
+	LiveMeta        any                 `json:"-"`
 	ModifiedFiles   []ModifiedFile      `json:"modifiedFiles,omitempty"`
 	Diffs           []hashline.FileDiff `json:"diffs,omitempty"`
 	SkipBudget      bool                `json:"skipBudget,omitempty"`
+}
+
+// ExecLiveMeta holds internal live-log metadata for exec_command / write_stdin.
+type ExecLiveMeta struct {
+	Workdir string
+	Result  execmgr.ExecResult
+}
+
+// GitLiveMeta holds internal live-log metadata for git tools.
+type GitLiveMeta struct {
+	RepoRoot string
+	Paths    []string
+	Remote   string
+	Branch   string
+	Since    string
+	Count    int
+}
+
+// LSPLiveMeta holds internal live-log metadata for lsp calls.
+type LSPLiveMeta struct {
+	RootPath string
+	AbsPath  string
+	Applied  []string
+}
+
+// ImageLiveMeta holds internal live-log metadata for view_image.
+type ImageLiveMeta struct {
+	AbsPath        string
+	Width          int
+	Height         int
+	OriginalWidth  int
+	OriginalHeight int
+	Bytes          int
+	MIMEType       string
+}
+
+// PackLiveMeta holds internal live-log metadata for pack_to_frames.
+type PackLiveMeta struct {
+	Sources    []string
+	FrameCount int
+	Width      int
+	Height     int
+	Mode       string
+	Skipped    bool
+	SkipReason string
+	SavedPaths []string
 }
 
 // ToolDef defines a native tool.

@@ -111,6 +111,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 				return ToolOutcome{
 					Text:       formatExecResult(res),
 					Structured: res,
+					LiveMeta:   ExecLiveMeta{Workdir: workdir, Result: res},
 				}
 			},
 		},
@@ -189,6 +190,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 				return ToolOutcome{
 					Text:       formatExecResult(res),
 					Structured: res,
+					LiveMeta:   ExecLiveMeta{Result: res},
 				}
 			},
 		},

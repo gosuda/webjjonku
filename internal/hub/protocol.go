@@ -6,7 +6,15 @@ import (
 	"gosuda.org/webjjonku/internal/auth"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/hashline"
+	"gosuda.org/webjjonku/internal/mcpserver"
 	"gosuda.org/webjjonku/internal/workspace"
+)
+
+// LiveKV, LiveEntry, and LiveBody mirror mcpserver live event primitives for Hub IPC.
+type (
+	LiveKV    = mcpserver.LiveKV
+	LiveEntry = mcpserver.LiveEntry
+	LiveBody  = mcpserver.LiveBody
 )
 
 const (
@@ -81,6 +89,9 @@ type Event struct {
 	Action      string              `json:"action,omitempty"`
 	Count       int                 `json:"count,omitempty"`
 	Error       string              `json:"error,omitempty"`
+	Meta        []LiveKV            `json:"meta,omitempty"`
+	Entries     []LiveEntry         `json:"entries,omitempty"`
+	Body        *LiveBody           `json:"body,omitempty"`
 	Diagnostics []string            `json:"diagnostics,omitempty"`
 	Diffs       []hashline.FileDiff `json:"diffs,omitempty"`
 }

@@ -123,7 +123,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("git status failed: %v", err)}
 				}
-				return ToolOutcome{Text: status}
+				return ToolOutcome{Text: status, LiveMeta: GitLiveMeta{RepoRoot: workdir}}
 			},
 		},
 		{
@@ -174,7 +174,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("git log failed: %v", err)}
 				}
-				return ToolOutcome{Text: logOut}
+				return ToolOutcome{Text: logOut, LiveMeta: GitLiveMeta{RepoRoot: workdir, Count: count}}
 			},
 		},
 		{
@@ -242,6 +242,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				return ToolOutcome{
 					Text:       diffRes.Text,
 					Structured: diffRes,
+					LiveMeta:   GitLiveMeta{RepoRoot: workdir, Since: since},
 				}
 			},
 		},
@@ -364,7 +365,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("git commit failed: %v", err)}
 				}
-				return ToolOutcome{Text: out}
+				return ToolOutcome{Text: out, LiveMeta: GitLiveMeta{RepoRoot: workdir, Paths: relPaths}}
 			},
 		},
 		{
@@ -419,7 +420,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("git push failed: %v", err)}
 				}
-				return ToolOutcome{Text: out}
+				return ToolOutcome{Text: out, LiveMeta: GitLiveMeta{RepoRoot: workdir, Remote: remote, Branch: args.Branch}}
 			},
 		},
 	}

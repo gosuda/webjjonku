@@ -150,6 +150,7 @@ func RegisterLSPTool(deps *Deps) []ToolDef {
 
 				return ToolOutcome{
 					Text:          resp.Text,
+					LiveMeta:      LSPLiveMeta{RootPath: rootPath, AbsPath: absPath, Applied: resp.Applied},
 					ModifiedFiles: modFiles,
 					Diffs:         diffs,
 				}

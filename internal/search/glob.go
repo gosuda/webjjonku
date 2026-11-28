@@ -25,6 +25,8 @@ type GlobRequest struct {
 // timeout status from Engine.Glob.
 type GlobResult struct {
 	Output  string
+	RootAbs string
+	BaseAbs string
 	Matches []string
 	Total   int
 	Partial bool
@@ -205,6 +207,8 @@ func (e *Engine) Glob(ctx context.Context, req GlobRequest) (GlobResult, error) 
 
 	return GlobResult{
 		Output:  out,
+		RootAbs: resolved.Root,
+		BaseAbs: resolved.AbsPath,
 		Matches: paths,
 		Total:   total,
 		Partial: partial,

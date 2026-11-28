@@ -241,7 +241,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
-				return ToolOutcome{Text: res.Output}
+				return ToolOutcome{Text: res.Output, LiveMeta: res}
 			},
 		},
 		{
@@ -329,7 +329,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
-				return ToolOutcome{Text: res.Output}
+				return ToolOutcome{Text: res.Output, LiveMeta: res}
 			},
 		},
 		{
@@ -674,7 +674,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
-				return ToolOutcome{Text: res.Output}
+				return ToolOutcome{Text: res.Output, LiveMeta: res}
 			},
 		},
 		{
@@ -717,7 +717,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
-				return ToolOutcome{Text: res.Output}
+				return ToolOutcome{Text: res.Output, LiveMeta: res}
 			},
 		},
 		{
@@ -768,7 +768,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
-				return ToolOutcome{Text: res.Output}
+				return ToolOutcome{Text: res.Output, LiveMeta: res}
 			},
 		},
 		{
@@ -830,7 +830,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
-				return ToolOutcome{Text: res.Output}
+				return ToolOutcome{Text: res.Output, LiveMeta: res}
 			},
 		},
 	}

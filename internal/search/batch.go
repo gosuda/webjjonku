@@ -41,6 +41,9 @@ type BatchItemResult struct {
 	Deduplicated bool
 	DuplicateOf  int // 1-based section index when Deduplicated is true
 	Truncated    bool
+	ReadMeta     *ReadResult
+	GrepMeta     *GrepResult
+	GlobMeta     *GlobResult
 }
 
 // BatchReadResult aggregates all ordered sub-request results and the
@@ -83,6 +86,9 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 		errString string
 		truncated bool
 		commitFn  func(allowReadCache bool)
+		readMeta  *ReadResult
+		grepMeta  *GrepResult
+		globMeta  *GlobResult
 	}
 
 	keys := make([]string, n)
@@ -117,7 +123,7 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 			if err := gctx.Err(); err != nil {
 				return err
 			}
-			out, trunc, commitFn, err := e.executeBatchItem(gctx, w.item, totalBudget)
+			execRes, err := e.executeBatchItem(gctx, w.item, totalBudget)
 			if err != nil {
 				if gctx.Err() != nil {
 					return gctx.Err()
@@ -125,9 +131,12 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 				w.errString = err.Error()
 				return nil
 			}
-			w.output = out
-			w.truncated = trunc
-			w.commitFn = commitFn
+			w.output = execRes.output
+			w.truncated = execRes.truncated
+			w.commitFn = execRes.commitFn
+			w.readMeta = execRes.readMeta
+			w.grepMeta = execRes.grepMeta
+			w.globMeta = execRes.globMeta
 			return nil
 		})
 	}
@@ -206,6 +215,9 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 			Error:        w.errString,
 			Deduplicated: isDup,
 			Truncated:    w.truncated,
+			ReadMeta:     w.readMeta,
+			GrepMeta:     w.grepMeta,
+			GlobMeta:     w.globMeta,
 		}
 		if isDup {
 			itemRes.DuplicateOf = w.firstIdx + 1
@@ -298,7 +310,16 @@ func truncateBatchOutput(out string, maxBytes int) string {
 	return out[:cut] + notice
 }
 
-func (e *Engine) executeBatchItem(ctx context.Context, item BatchItem, maxBytes int) (string, bool, func(bool), error) {
+type batchExecOutcome struct {
+	output    string
+	truncated bool
+	commitFn  func(bool)
+	readMeta  *ReadResult
+	grepMeta  *GrepResult
+	globMeta  *GlobResult
+}
+
+func (e *Engine) executeBatchItem(ctx context.Context, item BatchItem, maxBytes int) (batchExecOutcome, error) {
 	switch item.Kind {
 	case "read":
 		subReq := *item.Read
@@ -308,9 +329,17 @@ func (e *Engine) executeBatchItem(ctx context.Context, item BatchItem, maxBytes 
 		}
 		res, err := e.ReadFile(ctx, subReq)
 		if err != nil {
-			return "", false, nil, err
+			return batchExecOutcome{}, err
 		}
-		return res.Output, res.Truncated, res.Commit, nil
+		metaCopy := res
+		metaCopy.Commit = nil
+		metaCopy.Output = ""
+		return batchExecOutcome{
+			output:    res.Output,
+			truncated: res.Truncated,
+			commitFn:  res.Commit,
+			readMeta:  &metaCopy,
+		}, nil
 	case "grep":
 		subReq := *item.Grep
 		if subReq.MaxBytes <= 0 || subReq.MaxBytes > maxBytes {
@@ -318,17 +347,28 @@ func (e *Engine) executeBatchItem(ctx context.Context, item BatchItem, maxBytes 
 		}
 		res, err := e.Grep(ctx, subReq)
 		if err != nil {
-			return "", false, nil, err
+			return batchExecOutcome{}, err
 		}
-		return res.Output, res.Truncated, nil, nil
+		metaCopy := res
+		metaCopy.Output = ""
+		return batchExecOutcome{
+			output:    res.Output,
+			truncated: res.Truncated,
+			grepMeta:  &metaCopy,
+		}, nil
 	case "glob":
 		res, err := e.Glob(ctx, *item.Glob)
 		if err != nil {
-			return "", false, nil, err
+			return batchExecOutcome{}, err
 		}
-		return res.Output, false, nil, nil
+		metaCopy := res
+		metaCopy.Output = ""
+		return batchExecOutcome{
+			output:   res.Output,
+			globMeta: &metaCopy,
+		}, nil
 	default:
-		return "", false, nil, fmt.Errorf("unsupported batch item kind %q", item.Kind)
+		return batchExecOutcome{}, fmt.Errorf("unsupported batch item kind %q", item.Kind)
 	}
 }
 

@@ -5,10 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -19,31 +17,10 @@ import (
 	"gosuda.org/webjjonku/internal/execmgr"
 	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/gitops"
-	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/lsp"
 	"gosuda.org/webjjonku/internal/secretshield"
 	"gosuda.org/webjjonku/internal/tools"
 )
-
-// ToolLiveEvent carries rich, secret-redacted real-time tool execution details
-// (including Myers file diffs and inline LSP diagnostics) for terminal streaming.
-type ToolLiveEvent struct {
-	Time        time.Time
-	CallID      string
-	Tool        string
-	Status      string
-	DurationMs  int64
-	Workspace   string
-	TargetPath  string
-	TargetExtra string
-	Command     string
-	Pattern     string
-	Action      string
-	Count       int
-	Error       string
-	Diagnostics []string
-	Diffs       []hashline.FileDiff
-}
 
 const (
 	defaultToolMaxTokens = 8000
@@ -398,172 +375,6 @@ func truncateRunes(s string, maxRunes int) string {
 		count++
 	}
 	return s
-}
-
-func buildToolLiveEvent(
-	r *Runtime,
-	ts time.Time,
-	callID, toolName, status string,
-	durationMs int64,
-	activeRoot string,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	diagLines []string,
-	errField string,
-	shieldSecrets bool,
-) ToolLiveEvent {
-	mask := func(s string) string {
-		if !shieldSecrets || s == "" {
-			return s
-		}
-		if r != nil && r.vault != nil {
-			m, _ := r.vault.MaskString(s)
-			return m
-		}
-		m, _ := secretshield.MaskString(s)
-		return m
-	}
-
-	ev := ToolLiveEvent{
-		Time:       ts,
-		CallID:     callID,
-		Tool:       toolName,
-		Status:     status,
-		DurationMs: durationMs,
-		Workspace:  activeRoot,
-		Error:      mask(firstLineCompact(errField, 140)),
-	}
-
-	if wsArg, ok := parsedArgs["workspace"].(string); ok && strings.TrimSpace(wsArg) != "" && r.workspace != nil {
-		if resolved, err := r.workspace.ResolvePath(strings.TrimSpace(wsArg)); err == nil && resolved.Root != "" {
-			ev.Workspace = resolved.Root
-		}
-	}
-
-	resolveArgPath := func(raw string) (absPath, extra string) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			return "", ""
-		}
-		if strings.HasPrefix(raw, "artifact://") {
-			return "", raw
-		}
-		base, sel := splitReadSelector(raw)
-		if r.workspace != nil {
-			if resolved, err := r.workspace.ResolvePath(base); err == nil && resolved.AbsPath != "" {
-				return resolved.AbsPath, sel
-			}
-		}
-		if filepath.IsAbs(base) {
-			return filepath.Clean(base), sel
-		}
-		if ev.Workspace != "" {
-			return filepath.Clean(filepath.Join(ev.Workspace, base)), sel
-		}
-		return "", raw
-	}
-
-	switch toolName {
-	case "read_file":
-		if p, ok := parsedArgs["path"].(string); ok {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		}
-	case "write_file", "view_image":
-		if p, ok := parsedArgs["path"].(string); ok {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		}
-	case "edit":
-		if len(outcome.Diffs) > 0 {
-			ev.TargetPath = outcome.Diffs[0].AbsPath
-			if outcome.Diffs[0].MoveAbsPath != "" {
-				ev.TargetPath = outcome.Diffs[0].MoveAbsPath
-			}
-			if len(outcome.Diffs) > 1 {
-				ev.Count = len(outcome.Diffs)
-			}
-		}
-	case "batch_read":
-		if reqs, ok := parsedArgs["requests"].([]any); ok {
-			ev.Count = len(reqs)
-		}
-	case "list_directory", "tree":
-		if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		} else {
-			ev.TargetPath = ev.Workspace
-		}
-	case "grep", "glob":
-		if pat, ok := parsedArgs["pattern"].(string); ok {
-			ev.Pattern = mask(truncateRunes(strings.TrimSpace(pat), 80))
-		}
-		if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		} else {
-			ev.TargetPath = ev.Workspace
-		}
-	case "lsp":
-		if act, ok := parsedArgs["action"].(string); ok {
-			ev.Action = strings.TrimSpace(act)
-		}
-		if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		}
-	case "exec_command":
-		if cmd, ok := parsedArgs["cmd"].(string); ok {
-			ev.Command = mask(firstLineCompact(cmd, 100))
-		}
-		ev.TargetPath = ev.Workspace
-	case "write_stdin":
-		if sid, ok := parsedArgs["session_id"].(string); ok {
-			ev.TargetExtra = strings.TrimSpace(sid)
-		}
-	case "git_status", "git_log", "show_diff", "git_commit", "git_push":
-		ev.TargetPath = ev.Workspace
-		if msg, ok := parsedArgs["message"].(string); ok && strings.TrimSpace(msg) != "" {
-			ev.TargetExtra = mask(firstLineCompact(msg, 72))
-		}
-	case "set_project_root":
-		if p, ok := parsedArgs["path"].(string); ok {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		}
-	case "skills_read":
-		if name, ok := parsedArgs["name"].(string); ok {
-			ev.TargetExtra = strings.TrimSpace(name)
-		}
-	}
-
-	if len(diagLines) > 0 {
-		ev.Diagnostics = make([]string, len(diagLines))
-		for i, line := range diagLines {
-			ev.Diagnostics[i] = mask(line)
-		}
-	}
-
-	if len(outcome.Diffs) > 0 {
-		ev.Diffs = make([]hashline.FileDiff, len(outcome.Diffs))
-		for i, d := range outcome.Diffs {
-			cp := d
-			if len(d.Hunks) > 0 {
-				cp.Hunks = make([]hashline.DiffHunk, len(d.Hunks))
-				for hi, h := range d.Hunks {
-					hc := h
-					hc.Context = mask(h.Context)
-					if len(h.Lines) > 0 {
-						hc.Lines = make([]hashline.DiffLine, len(h.Lines))
-						for li, ln := range h.Lines {
-							lc := ln
-							lc.Text = mask(ln.Text)
-							hc.Lines[li] = lc
-						}
-					}
-					cp.Hunks[hi] = hc
-				}
-			}
-			ev.Diffs[i] = cp
-		}
-	}
-
-	return ev
 }
 
 func splitReadSelector(raw string) (base, selector string) {

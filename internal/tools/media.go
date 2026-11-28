@@ -98,6 +98,15 @@ func RegisterMediaTools(deps *Deps) []ToolDef {
 				return ToolOutcome{
 					Text:   summary,
 					Images: []*mcp.ImageContent{imgContent},
+					LiveMeta: ImageLiveMeta{
+						AbsPath:        resolved.AbsPath,
+						Width:          resized.Width,
+						Height:         resized.Height,
+						OriginalWidth:  resized.OriginalWidth,
+						OriginalHeight: resized.OriginalHeight,
+						Bytes:          len(resized.Data),
+						MIMEType:       resized.MIMEType,
+					},
 				}
 			},
 		},
@@ -201,9 +210,19 @@ func RegisterMediaTools(deps *Deps) []ToolDef {
 				}
 
 				if packRes.Skipped {
+					srcLabels := make([]string, 0, len(args.Sources))
+					for _, s := range args.Sources {
+						srcLabels = append(srcLabels, s.Kind+":"+s.Target)
+					}
 					return ToolOutcome{
 						Text: fmt.Sprintf("Skipped visual compaction (%s). Input tokens: %d, estimated frame tokens: %d, savings: %d%%. Keep text representation.",
 							packRes.SkipReason, packRes.InputTokens, packRes.EstimatedFrameTokens, packRes.SavingsPct),
+						LiveMeta: PackLiveMeta{
+							Sources:    srcLabels,
+							Mode:       reqMode,
+							Skipped:    true,
+							SkipReason: packRes.SkipReason,
+						},
 					}
 				}
 
@@ -241,15 +260,33 @@ func RegisterMediaTools(deps *Deps) []ToolDef {
 					sb.WriteString("Note: mcp_image passthrough is disabled by server config (snapCompact.enabled=false); frames were saved to disk only.\n")
 				}
 				sb.WriteString("Saved frames:\n")
+				srcLabels := make([]string, 0, len(args.Sources))
+				for _, s := range args.Sources {
+					srcLabels = append(srcLabels, s.Kind+":"+s.Target)
+				}
+				savedPaths := make([]string, 0, len(savedNames))
+				frameW, frameH := 0, 0
 				for i, name := range savedNames {
 					f := packRes.Frames[i]
+					if i == 0 {
+						frameW, frameH = f.Width, f.Height
+					}
 					fullPath := filepath.Join(snapDir, name)
+					savedPaths = append(savedPaths, fullPath)
 					sb.WriteString(fmt.Sprintf("- frame %d (%dx%d, %d bytes): %s\n", i+1, f.Width, f.Height, len(f.PNG), fullPath))
 				}
 
 				return ToolOutcome{
 					Text:   sb.String(),
 					Images: images,
+					LiveMeta: PackLiveMeta{
+						Sources:    srcLabels,
+						FrameCount: len(packRes.Frames),
+						Width:      frameW,
+						Height:     frameH,
+						Mode:       reqMode,
+						SavedPaths: savedPaths,
+					},
 				}
 			},
 		},

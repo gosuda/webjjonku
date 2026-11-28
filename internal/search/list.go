@@ -16,9 +16,20 @@ type ListDirRequest struct {
 	ShowHidden bool   `json:"show_hidden,omitempty"`
 }
 
+// ListDirEntry captures structured metadata for one directory entry.
+type ListDirEntry struct {
+	Name  string
+	IsDir bool
+	Size  int64
+}
+
 // ListDirResult holds the formatted tab-separated listing and entry counts.
 type ListDirResult struct {
 	Output    string
+	AbsPath   string
+	Entries   []ListDirEntry
+	Dirs      int
+	Files     int
 	Total     int
 	Shown     int
 	Truncated bool
@@ -114,6 +125,9 @@ func (e *Engine) ListDirectory(ctx context.Context, req ListDirRequest) (ListDir
 
 	// Only call entry.Info() (stat) AFTER slicing to limit.
 	var b strings.Builder
+	entries := make([]ListDirEntry, 0, len(filtered))
+	dirCount := 0
+	fileCount := 0
 	for i, entry := range filtered {
 		if err := ctx.Err(); err != nil {
 			return ListDirResult{}, err
@@ -123,17 +137,25 @@ func (e *Engine) ListDirectory(ctx context.Context, req ListDirRequest) (ListDir
 		}
 		name := entry.Name()
 		if entry.IsDir() {
+			dirCount++
+			entries = append(entries, ListDirEntry{Name: name, IsDir: true})
 			fmt.Fprintf(&b, "dir\t-\t%s/", name)
 			continue
 		}
 		sizeStr := "-"
+		var sizeBytes int64 = -1
 		if fi, serr := entry.Info(); serr == nil {
 			if fi.IsDir() {
+				dirCount++
+				entries = append(entries, ListDirEntry{Name: name, IsDir: true})
 				fmt.Fprintf(&b, "dir\t-\t%s/", name)
 				continue
 			}
-			sizeStr = fmt.Sprintf("%d", fi.Size())
+			sizeBytes = fi.Size()
+			sizeStr = fmt.Sprintf("%d", sizeBytes)
 		}
+		fileCount++
+		entries = append(entries, ListDirEntry{Name: name, IsDir: false, Size: sizeBytes})
 		fmt.Fprintf(&b, "file\t%s\t%s", sizeStr, name)
 	}
 
@@ -146,6 +168,10 @@ func (e *Engine) ListDirectory(ctx context.Context, req ListDirRequest) (ListDir
 
 	return ListDirResult{
 		Output:    b.String(),
+		AbsPath:   resolved.AbsPath,
+		Entries:   entries,
+		Dirs:      dirCount,
+		Files:     fileCount,
 		Total:     total,
 		Shown:     len(filtered),
 		Truncated: truncated,
@@ -162,6 +188,8 @@ type TreeRequest struct {
 // TreeResult holds the rendered ASCII directory tree and node counts.
 type TreeResult struct {
 	Output    string
+	AbsPath   string
+	Depth     int
 	Nodes     int
 	Truncated bool
 }
@@ -314,6 +342,8 @@ func (e *Engine) Tree(ctx context.Context, req TreeRequest) (TreeResult, error) 
 
 	return TreeResult{
 		Output:    b.String(),
+		AbsPath:   resolved.AbsPath,
+		Depth:     maxDepth,
 		Nodes:     nodesUsed,
 		Truncated: truncated,
 	}, nil

@@ -856,6 +856,9 @@ func runtimeEventToHubEvent(eventType string, payload any) (Event, bool) {
 				Action:      tl.Action,
 				Count:       tl.Count,
 				Error:       tl.Error,
+				Meta:        tl.Meta,
+				Entries:     tl.Entries,
+				Body:        tl.Body,
 				Diagnostics: tl.Diagnostics,
 				Diffs:       tl.Diffs,
 			}, true
