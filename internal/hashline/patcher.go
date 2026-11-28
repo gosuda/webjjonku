@@ -1,8 +1,11 @@
 package hashline
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -52,6 +55,7 @@ type stagedSection struct {
 	canonical   string
 	moveDest    string
 	moveDisplay string
+	created     bool
 	removed     bool
 	changed     bool
 	beforeLines []string
@@ -72,6 +76,12 @@ type virtualFile struct {
 // reveal, and Myers stale-tag recovery), writes atomically on success, and
 // commits clipboard/snapshot state only after disk writes succeed.
 func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyResult, error) {
+	return s.ApplyWithOptions(ctx, input, fs, ApplyOptions{})
+}
+
+// ApplyWithOptions behaves like Apply while applying optional edit-boundary hooks
+// such as reversible secret unmasking on PUT payload lines only.
+func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileIO, opts ApplyOptions) (ApplyResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ApplyResult{}, err
 	}
@@ -88,6 +98,25 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 	}
 	if len(patch.Sections) == 0 {
 		return ApplyResult{Warnings: patch.Warnings}, nil
+	}
+
+	// Unmask secret placeholders strictly inside PUT payload lines (never paths or headers).
+	if opts.Unmask != nil {
+		for si := range patch.Sections {
+			for oi := range patch.Sections[si].Ops {
+				op := &patch.Sections[si].Ops[oi]
+				for li, line := range op.Lines {
+					unmasked, uErr := opts.Unmask(line)
+					if uErr != nil {
+						return ApplyResult{}, fmt.Errorf("section %s line %d: %w", patch.Sections[si].Path, op.LineNo, uErr)
+					}
+					if strings.IndexByte(unmasked, 0) >= 0 {
+						return ApplyResult{}, fmt.Errorf("section %s line %d: unmasked content contains NUL byte", patch.Sections[si].Path, op.LineNo)
+					}
+					op.Lines[li] = unmasked
+				}
+			}
+		}
 	}
 
 	s.applyMu.Lock()
@@ -120,6 +149,49 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 			return ApplyResult{}, fmt.Errorf("resolving %q: %w", sec.Path, err)
 		}
 
+		// Handle [PATH#NEW] transactional file creation.
+		if sec.IsNew {
+			if vf, exists := vfs[canonical]; exists {
+				if !vf.removed {
+					return ApplyResult{}, fmt.Errorf("%w: %q (use [%s#%s] to edit)", ErrFileExists, sec.Path, sec.Path, FileHash(vf.raw))
+				}
+			} else {
+				if existingBytes, readErr := fs.ReadFile(canonical); readErr == nil {
+					return ApplyResult{}, fmt.Errorf("%w: %q (read it first and edit with [%s#%s])", ErrFileExists, sec.Path, sec.Path, FileHash(string(existingBytes)))
+				} else if !errors.Is(readErr, os.ErrNotExist) {
+					return ApplyResult{}, fmt.Errorf("checking %q: %w", sec.Path, readErr)
+				}
+			}
+
+			resolved, err := resolveSectionOps(canonical, nil, sec.Ops)
+			if err != nil {
+				return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
+			}
+			if len(unseenBlocks) > 0 {
+				continue
+			}
+
+			afterCells, err := executeResolvedOpsWithEOL(nil, nil, "\n", resolved, workClip)
+			if err != nil {
+				return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
+			}
+			afterLines := cellsToLines(afterCells)
+			afterRaw := formatLineCells(afterCells, false, "\n", len(afterCells) > 0)
+			newTag := FileHash(afterRaw)
+
+			staged = append(staged, stagedSection{
+				displayPath: sec.Path,
+				canonical:   canonical,
+				created:     true,
+				changed:     true,
+				afterLines:  afterLines,
+				afterRaw:    afterRaw,
+				newTag:      newTag,
+			})
+			updateVFS(vfs, canonical, "", afterRaw, false)
+			continue
+		}
+
 		// Load current file content (from virtual overlay if modified earlier in same batch).
 		var rawBytes []byte
 		if vf, exists := vfs[canonical]; exists {
@@ -132,6 +204,10 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 			if err != nil {
 				return ApplyResult{}, fmt.Errorf("reading %q: %w", sec.Path, err)
 			}
+		}
+
+		if bytes.IndexByte(rawBytes, 0) >= 0 {
+			return ApplyResult{}, fmt.Errorf("%w: %q", ErrBinaryFile, sec.Path)
 		}
 
 		rawText := string(rawBytes)
@@ -167,7 +243,7 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 			}
 
 			// If unseen errors already exist in earlier sections, skip mutating clipboard further.
-			rec, recErr := attemptStaleRecovery(canonical, sec, staleSnap, tf.lines, tf.normalized, workClip)
+			rec, recErr := attemptStaleRecovery(canonical, sec, staleSnap, tf, workClip)
 			if recErr != nil {
 				mismatchErr := s.buildMismatchError(canonical, sec.Path, sec.Tag, actualTag, rawText, tf.lines, sec.Ops, recErr.Error(), canSnapshot)
 				return ApplyResult{}, mismatchErr
@@ -180,7 +256,7 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 				continue
 			}
 
-			afterRaw := formatLines(rec.afterLines, tf.hasBOM, tf.hasCRLF, effectiveTrailingNL(tf, rec.afterLines))
+			afterRaw := formatLineCells(rec.afterCells, tf.hasBOM, tf.defaultEOL, effectiveTrailingNL(tf, rec.afterLines))
 			changed := afterRaw != rawText || moveDestCanonical != "" || hasRem
 			newTag := FileHash(afterRaw)
 
@@ -238,12 +314,13 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 			continue
 		}
 
-		afterLines, err := executeResolvedOps(tf.lines, resolved, workClip)
+		afterCells, err := executeResolvedOpsWithEOL(tf.lines, tf.lineEOLs, tf.defaultEOL, resolved, workClip)
 		if err != nil {
 			return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
 		}
+		afterLines := cellsToLines(afterCells)
 
-		afterRaw := formatLines(afterLines, tf.hasBOM, tf.hasCRLF, effectiveTrailingNL(tf, afterLines))
+		afterRaw := formatLineCells(afterCells, tf.hasBOM, tf.defaultEOL, effectiveTrailingNL(tf, afterLines))
 		changed := afterRaw != rawText || moveDestCanonical != "" || hasRem
 		newTag := FileHash(afterRaw)
 
@@ -364,6 +441,7 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 			CanonicalPath: st.canonical,
 			MoveDest:      st.moveDisplay,
 			MoveCanonical: st.moveDest,
+			Created:       st.created,
 			OldTag:        st.oldTag,
 			NewTag:        st.newTag,
 			BeforeLines:   slices.Clone(st.beforeLines),
@@ -381,11 +459,17 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 		res.Modified = append(res.Modified, targetCanonical)
 		res.SectionTags[targetCanonical] = st.newTag
 
-		seenFromPreview := SeenLinesFromBody(preview)
-		if seenFromPreview == nil {
-			seenFromPreview = []int{}
+		if st.created {
+			// Newly created files start with unrestricted provenance (like write_file)
+			// so follow-up edits do not require an extra read_file round-trip.
+			s.RecordSnapshot(targetCanonical, st.afterRaw, nil)
+		} else {
+			seenFromPreview := SeenLinesFromBody(preview)
+			if seenFromPreview == nil {
+				seenFromPreview = []int{}
+			}
+			s.RecordEdit(targetCanonical, st.afterRaw, seenFromPreview)
 		}
-		s.RecordEdit(targetCanonical, st.afterRaw, seenFromPreview)
 	}
 
 	s.mu.Lock()
@@ -474,15 +558,55 @@ func resolveSectionOps(canonical string, lines []string, ops []Operation) ([]res
 // executeResolvedOps runs clipboard operations in authored textual order and
 // applies all line replacements, deletions, and gap insertions against lines.
 func executeResolvedOps(lines []string, ops []resolvedOp, clip *Clipboard) ([]string, error) {
+	cells, err := executeResolvedOpsWithEOL(lines, nil, "\n", ops, clip)
+	if err != nil {
+		return nil, err
+	}
+	return cellsToLines(cells), nil
+}
+
+// executeResolvedOpsWithEOL executes resolved operations while preserving each
+// surviving line's original LF/CRLF terminator and choosing local EOL for edits.
+func executeResolvedOpsWithEOL(lines, lineEOLs []string, defaultEOL string, ops []resolvedOp, clip *Clipboard) ([]lineCell, error) {
+	if defaultEOL == "" {
+		defaultEOL = "\n"
+	}
+	eolAt := func(ln int) string {
+		if ln >= 1 && ln <= len(lineEOLs) && lineEOLs[ln-1] != "" {
+			return lineEOLs[ln-1]
+		}
+		return defaultEOL
+	}
+	rangeEOL := func(start, end int) string {
+		for ln := start; ln <= end; ln++ {
+			if ln >= 1 && ln <= len(lineEOLs) && lineEOLs[ln-1] != "" {
+				return lineEOLs[ln-1]
+			}
+		}
+		return defaultEOL
+	}
+	makeCells := func(texts []string, eol string) []lineCell {
+		out := make([]lineCell, len(texts))
+		for i, t := range texts {
+			out[i] = lineCell{text: t, eol: eol}
+		}
+		return out
+	}
+
 	type replacement struct {
 		start int
 		end   int
-		lines []string
+		cells []lineCell
 	}
 	var replacements []replacement
-	insertsBefore := make(map[int][]string) // 1-based line N (1 = BOF)
-	insertsAfter := make(map[int][]string)  // 1-based line N
-	var insertsEOF []string
+	insertsBefore := make(map[int][]lineCell) // 1-based line N (1 = BOF)
+	insertsAfter := make(map[int][]lineCell)  // 1-based line N
+	var insertsEOF []lineCell
+
+	eofEOL := defaultEOL
+	if len(lineEOLs) > 0 && lineEOLs[len(lineEOLs)-1] != "" {
+		eofEOL = lineEOLs[len(lineEOLs)-1]
+	}
 
 	for _, r := range ops {
 		switch r.op.Kind {
@@ -490,7 +614,7 @@ func executeResolvedOps(lines []string, ops []resolvedOp, clip *Clipboard) ([]st
 			replacements = append(replacements, replacement{
 				start: r.start,
 				end:   r.end,
-				lines: slices.Clone(r.op.Lines),
+				cells: makeCells(r.op.Lines, rangeEOL(r.start, r.end)),
 			})
 		case OpCutRange, OpCutBlock:
 			captured := slices.Clone(lines[r.start-1 : r.end])
@@ -498,7 +622,7 @@ func executeResolvedOps(lines []string, ops []resolvedOp, clip *Clipboard) ([]st
 			replacements = append(replacements, replacement{
 				start: r.start,
 				end:   r.end,
-				lines: nil,
+				cells: nil,
 			})
 		case OpPasteRange, OpPasteBlock:
 			pasted, err := clip.Paste(r.op.Register)
@@ -508,40 +632,40 @@ func executeResolvedOps(lines []string, ops []resolvedOp, clip *Clipboard) ([]st
 			replacements = append(replacements, replacement{
 				start: r.start,
 				end:   r.end,
-				lines: pasted,
+				cells: makeCells(pasted, rangeEOL(r.start, r.end)),
 			})
 		case OpPutBefore:
-			insertsBefore[r.start] = append(insertsBefore[r.start], r.op.Lines...)
+			insertsBefore[r.start] = append(insertsBefore[r.start], makeCells(r.op.Lines, eolAt(r.start))...)
 		case OpPasteBefore:
 			pasted, err := clip.Paste(r.op.Register)
 			if err != nil {
 				return nil, err
 			}
-			insertsBefore[r.start] = append(insertsBefore[r.start], pasted...)
+			insertsBefore[r.start] = append(insertsBefore[r.start], makeCells(pasted, eolAt(r.start))...)
 		case OpPutAfter:
-			insertsAfter[r.start] = append(insertsAfter[r.start], r.op.Lines...)
+			insertsAfter[r.start] = append(insertsAfter[r.start], makeCells(r.op.Lines, eolAt(r.start))...)
 		case OpPasteAfter:
 			pasted, err := clip.Paste(r.op.Register)
 			if err != nil {
 				return nil, err
 			}
-			insertsAfter[r.start] = append(insertsAfter[r.start], pasted...)
+			insertsAfter[r.start] = append(insertsAfter[r.start], makeCells(pasted, eolAt(r.start))...)
 		case OpPutAfterBlock:
-			insertsAfter[r.end] = append(insertsAfter[r.end], r.op.Lines...)
+			insertsAfter[r.end] = append(insertsAfter[r.end], makeCells(r.op.Lines, eolAt(r.end))...)
 		case OpPasteAfterBlock:
 			pasted, err := clip.Paste(r.op.Register)
 			if err != nil {
 				return nil, err
 			}
-			insertsAfter[r.end] = append(insertsAfter[r.end], pasted...)
+			insertsAfter[r.end] = append(insertsAfter[r.end], makeCells(pasted, eolAt(r.end))...)
 		case OpPutEOF:
-			insertsEOF = append(insertsEOF, r.op.Lines...)
+			insertsEOF = append(insertsEOF, makeCells(r.op.Lines, eofEOL)...)
 		case OpPasteEOF:
 			pasted, err := clip.Paste(r.op.Register)
 			if err != nil {
 				return nil, err
 			}
-			insertsEOF = append(insertsEOF, pasted...)
+			insertsEOF = append(insertsEOF, makeCells(pasted, eofEOL)...)
 		case OpRem, OpMove:
 			// Handled at section level after edits.
 		}
@@ -556,10 +680,10 @@ func executeResolvedOps(lines []string, ops []resolvedOp, clip *Clipboard) ([]st
 		repByStart[rep.start] = rep
 	}
 
-	out := make([]string, 0, len(lines)+len(insertsEOF))
+	out := make([]lineCell, 0, len(lines)+len(insertsEOF))
 	n := len(lines)
 
-	// Handle BOF inserts even on empty files.
+	// Handle BOF/EOF inserts even on empty or newly created files.
 	if n == 0 {
 		out = append(out, insertsBefore[1]...)
 		out = append(out, insertsEOF...)
@@ -571,7 +695,7 @@ func executeResolvedOps(lines []string, ops []resolvedOp, clip *Clipboard) ([]st
 			out = append(out, ins...)
 		}
 		if rep, ok := repByStart[ln]; ok {
-			out = append(out, rep.lines...)
+			out = append(out, rep.cells...)
 			// Emit any insertsAfter attached to the end of this replaced range.
 			for k := rep.start; k <= rep.end; k++ {
 				if ins, ok := insertsAfter[k]; ok {
@@ -581,7 +705,13 @@ func executeResolvedOps(lines []string, ops []resolvedOp, clip *Clipboard) ([]st
 			ln = rep.end + 1
 			continue
 		}
-		out = append(out, lines[ln-1])
+		origEOL := ""
+		if ln <= len(lineEOLs) {
+			origEOL = lineEOLs[ln-1]
+		} else {
+			origEOL = defaultEOL
+		}
+		out = append(out, lineCell{text: lines[ln-1], eol: origEOL})
 		if ins, ok := insertsAfter[ln]; ok {
 			out = append(out, ins...)
 		}

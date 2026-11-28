@@ -242,11 +242,19 @@ func PayloadHash(text string) uint64 {
 	return xxh64([]byte(text), 0)
 }
 
+// lineCell pairs a logical line body (without terminator) with its original line ending.
+type lineCell struct {
+	text string
+	eol  string // "\n", "\r\n", or "" (unterminated final line)
+}
+
 // textFormat captures original file encoding details so edits preserve BOM,
-// CRLF, and trailing newline style when writing back to disk.
+// per-line LF/CRLF endings, and trailing newline style when writing back to disk.
 type textFormat struct {
 	hasBOM     bool
 	hasCRLF    bool
+	defaultEOL string
+	lineEOLs   []string
 	trailingNL bool
 	normalized string
 	lines      []string
@@ -255,17 +263,65 @@ type textFormat struct {
 func parseTextFormat(raw string) textFormat {
 	hasBOM := strings.HasPrefix(raw, "\xef\xbb\xbf")
 	s := strings.TrimPrefix(raw, "\xef\xbb\xbf")
-	hasCRLF := strings.Contains(s, "\r\n")
-	if hasCRLF {
-		s = strings.ReplaceAll(s, "\r\n", "\n")
+	if s == "" {
+		return textFormat{
+			hasBOM:     hasBOM,
+			defaultEOL: "\n",
+		}
 	}
-	trailingNL := strings.HasSuffix(s, "\n")
-	lines := splitNormalizedLines(s)
+
+	var lines []string
+	var lineEOLs []string
+	var norm strings.Builder
+	norm.Grow(len(s))
+
+	lfCount := 0
+	crlfCount := 0
+	trailingNL := false
+	start := 0
+
+	for start < len(s) {
+		nl := strings.IndexByte(s[start:], '\n')
+		if nl < 0 {
+			line := s[start:]
+			lines = append(lines, line)
+			lineEOLs = append(lineEOLs, "")
+			norm.WriteString(line)
+			trailingNL = false
+			break
+		}
+		end := start + nl
+		eol := "\n"
+		if end > start && s[end-1] == '\r' {
+			end--
+			eol = "\r\n"
+			crlfCount++
+		} else {
+			lfCount++
+		}
+		line := s[start:end]
+		lines = append(lines, line)
+		lineEOLs = append(lineEOLs, eol)
+		norm.WriteString(line)
+		norm.WriteByte('\n')
+		start = start + nl + 1
+		if start == len(s) {
+			trailingNL = true
+		}
+	}
+
+	defaultEOL := "\n"
+	if crlfCount > lfCount {
+		defaultEOL = "\r\n"
+	}
+
 	return textFormat{
 		hasBOM:     hasBOM,
-		hasCRLF:    hasCRLF,
+		hasCRLF:    crlfCount > 0,
+		defaultEOL: defaultEOL,
+		lineEOLs:   lineEOLs,
 		trailingNL: trailingNL,
-		normalized: s,
+		normalized: norm.String(),
 		lines:      lines,
 	}
 }
@@ -300,4 +356,48 @@ func formatLines(lines []string, hasBOM, hasCRLF, trailingNL bool) string {
 		b.WriteString(sep)
 	}
 	return b.String()
+}
+
+func formatLineCells(cells []lineCell, hasBOM bool, defaultEOL string, trailingNL bool) string {
+	var b strings.Builder
+	if hasBOM {
+		b.WriteString("\xef\xbb\xbf")
+	}
+	if len(cells) == 0 {
+		return b.String()
+	}
+	if defaultEOL == "" {
+		defaultEOL = "\n"
+	}
+	for i, cell := range cells {
+		b.WriteString(cell.text)
+		isLast := i == len(cells)-1
+		if !isLast {
+			eol := cell.eol
+			if eol == "" {
+				eol = defaultEOL
+			}
+			b.WriteString(eol)
+			continue
+		}
+		if trailingNL {
+			eol := cell.eol
+			if eol == "" {
+				eol = defaultEOL
+			}
+			b.WriteString(eol)
+		}
+	}
+	return b.String()
+}
+
+func cellsToLines(cells []lineCell) []string {
+	if len(cells) == 0 {
+		return nil
+	}
+	out := make([]string, len(cells))
+	for i, c := range cells {
+		out[i] = c.text
+	}
+	return out
 }

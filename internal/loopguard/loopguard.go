@@ -82,10 +82,19 @@ func NewGuard() *Guard {
 	}
 }
 
-// CheckLoop records a completed tool invocation in the 32-entry ring buffer and
-// returns a warning banner plus the consecutive repeat count when identical
-// canonicalized calls produce identical outputs two or more times in a row.
+// CheckLoop records a completed tool invocation in the 32-entry epoch ring buffer
+// and returns a warning banner plus the repeat count when identical canonicalized
+// calls produce identical outputs two or more times within the current epoch.
 func (g *Guard) CheckLoop(tool string, args any, resultText string) (warning string, repeatCount int) {
+	return g.RecordCall(tool, args, resultText, false, false)
+}
+
+// RecordCall records a completed tool invocation in the bounded epoch ring buffer.
+// Only a non-repeating successful state mutation (isMutating && succeeded) resets
+// prior epoch history; intermediate read-only calls and failed mutations never reset
+// the repeat detector, catching oscillation loops such as read_file -> failed edit ->
+// read_file -> identical failed edit immediately.
+func (g *Guard) RecordCall(tool string, args any, resultText string, isMutating bool, succeeded bool) (warning string, repeatCount int) {
 	entry := loopEntry{
 		tool:       tool,
 		argsJSON:   canonicalizeArgs(args),
@@ -95,20 +104,32 @@ func (g *Guard) CheckLoop(tool string, args any, resultText string) (warning str
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	prevMatches := 0
+	for i := 0; i < g.ringCount; i++ {
+		idx := (g.ringHead - 1 - i + LoopRingSize) % LoopRingSize
+		if g.ring[idx] == entry {
+			prevMatches++
+		}
+	}
+
+	if isMutating && succeeded && prevMatches == 0 {
+		// Real workspace progress starts a fresh loop-detection epoch.
+		g.ringHead = 0
+		g.ringCount = 0
+	}
+
 	g.ring[g.ringHead] = entry
 	g.ringHead = (g.ringHead + 1) % LoopRingSize
 	if g.ringCount < LoopRingSize {
 		g.ringCount++
 	}
 
-	// Count consecutive identical entries walking backward from most recent.
 	repeatCount = 0
 	for i := 0; i < g.ringCount; i++ {
 		idx := (g.ringHead - 1 - i + LoopRingSize) % LoopRingSize
-		if g.ring[idx] != entry {
-			break
+		if g.ring[idx] == entry {
+			repeatCount++
 		}
-		repeatCount++
 	}
 
 	if repeatCount >= 2 {

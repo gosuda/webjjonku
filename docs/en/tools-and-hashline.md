@@ -79,7 +79,9 @@ This reference documents the MCP wire contract, all 32 native tools (Categories 
 - Every `read_file` response begins with a header like `[internal/app/server.go#4A12]` where `4A12` is the 4-character uppercase hex tag computed from the lower 16 bits of `xxh32` over the file content (BOM-stripped, CRLF-normalized, trailing spaces/tabs per line ignored).
 - `grep` also seeds `EditStore` for matched lines, and every successful `edit` or `write_file` returns the updated `[PATH#NEWTAG]` so you can chain edits without re-reading the file.
 - Files up to `4 MiB` retain full snapshots for seen-line tracking and stale-tag recovery; files from `4 MiB` to `64 MiB` are tagged without retained snapshots; files over `64 MiB` are untagged.
-- On write, `edit` preserves the original file's UTF-8 BOM, CRLF vs LF line endings, and trailing newline style.
+- On write, `edit` preserves the original file's UTF-8 BOM, per-line mixed LF/CRLF line endings, and trailing newline style, and rejects binary files or patches containing NUL bytes.
+- To create a brand-new file inside the same transactional `edit` call (including pasting a `CUT @name` register into the new file), start a section with `[PATH#NEW]` and use `PUT >$:`, `PUT >$ @name`, or `PUT <1:`. `[PATH#NEW]` fails closed if the file already exists (unless removed by an earlier `REM` in the same patch).
+- When `shieldSecrets` is enabled, MCP tool outputs mask single-line secrets using stable reversible placeholders (`{{secret:builtin<i>:<n>}}`). `edit` and `write_file` restore known placeholders strictly at the write boundary (failing closed on unknown placeholders matching masker grammar), while `exec_command` never unmasks placeholders.
 - In multi-mount hubs, reference files outside the active root using their mount alias prefix, such as `[frontend/src/App.tsx#9C04]`.
 
 ### 2. Patch envelope and coordinate rules

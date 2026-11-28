@@ -15,6 +15,7 @@ import (
 	"gosuda.org/webjjonku/internal/lsp"
 	"gosuda.org/webjjonku/internal/memory"
 	"gosuda.org/webjjonku/internal/search"
+	"gosuda.org/webjjonku/internal/secretshield"
 	"gosuda.org/webjjonku/internal/skills"
 	"gosuda.org/webjjonku/internal/snapcompact"
 	"gosuda.org/webjjonku/internal/workspace"
@@ -33,6 +34,7 @@ type Deps struct {
 	Skills               *skills.Registry
 	Artifacts            func() *artifact.Store
 	Guard                *loopguard.Guard
+	Vault                *secretshield.Vault
 	SnapCompact          *snapcompact.Engine
 	SnapDir              func() string
 	OnWorkspaceSwitch    func(ctx context.Context, newRoot string)
@@ -49,13 +51,14 @@ type ModifiedFile struct {
 
 // ToolOutcome represents the result of executing a native tool.
 type ToolOutcome struct {
-	Text          string              `json:"text"`
-	Images        []*mcp.ImageContent `json:"images,omitempty"`
-	IsError       bool                `json:"isError,omitempty"`
-	Structured    any                 `json:"structured,omitempty"`
-	ModifiedFiles []ModifiedFile      `json:"modifiedFiles,omitempty"`
-	Diffs         []hashline.FileDiff `json:"diffs,omitempty"`
-	SkipBudget    bool                `json:"skipBudget,omitempty"`
+	Text            string              `json:"text"`
+	Images          []*mcp.ImageContent `json:"images,omitempty"`
+	IsError         bool                `json:"isError,omitempty"`
+	InternalFailure bool                `json:"-"`
+	Structured      any                 `json:"structured,omitempty"`
+	ModifiedFiles   []ModifiedFile      `json:"modifiedFiles,omitempty"`
+	Diffs           []hashline.FileDiff `json:"diffs,omitempty"`
+	SkipBudget      bool                `json:"skipBudget,omitempty"`
 }
 
 // ToolDef defines a native tool.

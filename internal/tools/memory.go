@@ -353,7 +353,11 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 					} else {
 						packText := res.Markdown
 						if cfg.ShieldSecrets {
-							packText, _ = secretshield.MaskString(packText)
+							if deps.Vault != nil {
+								packText, _ = deps.Vault.MaskString(packText)
+							} else {
+								packText, _ = secretshield.MaskString(packText)
+							}
 						}
 						packOpts := snapcompact.OptionsFromConfig(cfg.SnapCompact)
 						packOpts.Force = true

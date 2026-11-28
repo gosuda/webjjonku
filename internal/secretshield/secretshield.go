@@ -10,11 +10,34 @@ import (
 
 const (
 	redactedPrefix = "[REDACTED:"
+
+	// Stable built-in rule indices for reversible {{secret:builtin<i>:<n>}} placeholders.
+	rulePEMKey        = -1 // Multi-line PEM blocks stay non-reversible.
+	ruleAWSAccessKey  = 0
+	ruleGitHubToken   = 1
+	ruleSlackToken    = 2
+	ruleGoogleAPIKey  = 3
+	ruleAnthropicKey  = 4
+	ruleOpenAIKey     = 5
+	ruleStripeKey     = 6
+	ruleJWT           = 7
+	ruleWebJjonkuTok  = 8
+	ruleAuthHeader    = 9
+	ruleBearerToken   = 10
+	ruleURLCredential = 11
+	ruleQuerySecret   = 12
+	ruleCLISecret     = 13
+	ruleSecretSetting = 14
 )
 
 var (
 	dynMu      sync.RWMutex
 	dynSecrets = map[string]struct{}{}
+
+	// rePlaceholderGrammar matches reversible secret placeholders emitted by Vault
+	// (and compatible dalgona secret placeholder forms) so UnmaskStrict fails closed
+	// on unknown tokens matching this grammar while ignoring unrelated {{...}} templates.
+	rePlaceholderGrammar = regexp.MustCompile(`\{\{secret:(?:builtin[0-9]+:[0-9]+|pattern[0-9]+:[0-9]+|keyword:[0-9]+|auth:[A-Za-z0-9_.-]+(?::(?:access|refresh))?|[A-Z0-9_]+(?:_API_KEY|_TOKEN|_SECRET|_PASSWORD))\}\}`)
 )
 
 // RegisterDynamicSecret registers an exact runtime secret (such as a user-configured
@@ -54,12 +77,21 @@ func snapshotDynamicSecrets() []string {
 }
 
 type span struct {
-	start       int
-	end         int
-	priority    int
-	container   bool
-	quoted      bool
-	replacement string
+	start            int
+	end              int
+	priority         int
+	ruleIdx          int
+	reversible       bool
+	container        bool
+	quoted           bool
+	replacement      string
+	knownPlaceholder string
+}
+
+type knownSecret struct {
+	raw         string
+	placeholder string
+	ruleIdx     int
 }
 
 var (
@@ -84,13 +116,47 @@ var (
 // MaskString redacts secrets from s using Go RE2-safe patterns and returns the
 // masked string together with the number of distinct redacted spans.
 func MaskString(s string) (string, int) {
-	if s == "" {
+	accepted := findAcceptedSpans(s, nil)
+	if len(accepted) == 0 {
 		return s, 0
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	cursor := 0
+	for _, sp := range accepted {
+		b.WriteString(s[cursor:sp.start])
+		b.WriteString(sp.replacement)
+		cursor = sp.end
+	}
+	b.WriteString(s[cursor:])
+	return b.String(), len(accepted)
+}
+
+func findAcceptedSpans(s string, extraKnown []knownSecret) []span {
+	if s == "" {
+		return nil
+	}
+
+	// Never scan inside existing reversible placeholders.
+	var protected [][2]int
+	if strings.Contains(s, "{{secret:") {
+		for _, m := range rePlaceholderGrammar.FindAllStringIndex(s, -1) {
+			protected = append(protected, [2]int{m[0], m[1]})
+		}
+	}
+	overlapsProtected := func(start, end int) bool {
+		for _, p := range protected {
+			if start < p[1] && p[0] < end {
+				return true
+			}
+		}
+		return false
 	}
 
 	var spans []span
 
-	// 1. PEM private keys (RE2 header + literal matching END scan).
+	// 1. PEM private keys (RE2 header + literal matching END scan; always non-reversible).
 	for _, m := range rePEMBegin.FindAllStringSubmatchIndex(s, -1) {
 		headStart, headEnd := m[0], m[1]
 		sub1 := ""
@@ -112,6 +178,8 @@ func MaskString(s string) (string, int) {
 					start:       headStart,
 					end:         headEnd + truncEnd,
 					priority:    1,
+					ruleIdx:     rulePEMKey,
+					reversible:  false,
 					replacement: "[REDACTED: private key]",
 				})
 			}
@@ -127,60 +195,13 @@ func MaskString(s string) (string, int) {
 			start:       headStart,
 			end:         headEnd + relEnd + len(endMarker),
 			priority:    1,
+			ruleIdx:     rulePEMKey,
+			reversible:  false,
 			replacement: "[REDACTED: private key]",
 		})
 	}
 
-	// 2. Anthropic key (matched before OpenAI).
-	for _, m := range reAnthropicKey.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 2, replacement: "[REDACTED: Anthropic key]"})
-	}
-
-	// 3. OpenAI key (explicitly skipping sk-ant-).
-	for _, m := range reOpenAIKey.FindAllStringIndex(s, -1) {
-		if strings.HasPrefix(s[m[0]:m[1]], "sk-ant-") {
-			continue
-		}
-		spans = append(spans, span{start: m[0], end: m[1], priority: 3, replacement: "[REDACTED: OpenAI key]"})
-	}
-
-	// 4. GitHub token.
-	for _, m := range reGitHubToken.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 4, replacement: "[REDACTED: GitHub token]"})
-	}
-
-	// 5. AWS access key.
-	for _, m := range reAWSAccessKey.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 5, replacement: "[REDACTED: AWS access key]"})
-	}
-
-	// 6. Stripe key.
-	for _, m := range reStripeKey.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 6, replacement: "[REDACTED: Stripe key]"})
-	}
-
-	// 7. Slack token.
-	for _, m := range reSlackToken.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 7, replacement: "[REDACTED: Slack token]"})
-	}
-
-	// 8. Google API key (exact 39-char boundary equivalent to (?![0-9A-Za-z_-])).
-	for _, m := range reGoogleAPIKey.FindAllStringIndex(s, -1) {
-		if m[1]-m[0] != 39 || strings.HasPrefix(s[m[1]:], redactedPrefix) {
-			continue
-		}
-		spans = append(spans, span{start: m[0], end: m[1], priority: 8, replacement: "[REDACTED: Google API key]"})
-	}
-
-	// 9. JWT.
-	for _, m := range reJWT.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 9, replacement: "[REDACTED: JWT]"})
-	}
-
-	// 10. WebJjonku token (including Magic Link / Bearer / Approval keys and dynamic static keys).
-	for _, m := range reWebJjonkuTok.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 10, replacement: "[REDACTED: WebJjonku token]"})
-	}
+	// 1b. Live runtime dynamic secrets (Hub auth keys) are always non-reversible and high priority.
 	for _, dyn := range snapshotDynamicSecrets() {
 		searchFrom := 0
 		for searchFrom < len(s) {
@@ -192,11 +213,93 @@ func MaskString(s string) (string, int) {
 			spans = append(spans, span{
 				start:       absStart,
 				end:         absStart + len(dyn),
-				priority:    10,
+				priority:    1,
+				ruleIdx:     ruleWebJjonkuTok,
+				reversible:  false,
 				replacement: "[REDACTED: WebJjonku token]",
 			})
 			searchFrom = absStart + len(dyn)
 		}
+	}
+
+	// 1c. Previously vaulted known single-line secrets (>= 8 bytes, sorted longest-first)
+	// so secrets copied out of context still map back to their stable placeholder.
+	for _, ks := range extraKnown {
+		if ks.raw == "" {
+			continue
+		}
+		searchFrom := 0
+		for searchFrom < len(s) {
+			idx := strings.Index(s[searchFrom:], ks.raw)
+			if idx < 0 {
+				break
+			}
+			absStart := searchFrom + idx
+			absEnd := absStart + len(ks.raw)
+			if !overlapsProtected(absStart, absEnd) {
+				spans = append(spans, span{
+					start:            absStart,
+					end:              absEnd,
+					priority:         2,
+					ruleIdx:          ks.ruleIdx,
+					reversible:       true,
+					replacement:      "[REDACTED: secret setting]",
+					knownPlaceholder: ks.placeholder,
+				})
+			}
+			searchFrom = absEnd
+		}
+	}
+
+	// 2. Anthropic key (matched before OpenAI).
+	for _, m := range reAnthropicKey.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 2, ruleIdx: ruleAnthropicKey, reversible: true, replacement: "[REDACTED: Anthropic key]"})
+	}
+
+	// 3. OpenAI key (explicitly skipping sk-ant-).
+	for _, m := range reOpenAIKey.FindAllStringIndex(s, -1) {
+		if strings.HasPrefix(s[m[0]:m[1]], "sk-ant-") {
+			continue
+		}
+		spans = append(spans, span{start: m[0], end: m[1], priority: 3, ruleIdx: ruleOpenAIKey, reversible: true, replacement: "[REDACTED: OpenAI key]"})
+	}
+
+	// 4. GitHub token.
+	for _, m := range reGitHubToken.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 4, ruleIdx: ruleGitHubToken, reversible: true, replacement: "[REDACTED: GitHub token]"})
+	}
+
+	// 5. AWS access key.
+	for _, m := range reAWSAccessKey.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 5, ruleIdx: ruleAWSAccessKey, reversible: true, replacement: "[REDACTED: AWS access key]"})
+	}
+
+	// 6. Stripe key.
+	for _, m := range reStripeKey.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 6, ruleIdx: ruleStripeKey, reversible: true, replacement: "[REDACTED: Stripe key]"})
+	}
+
+	// 7. Slack token.
+	for _, m := range reSlackToken.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 7, ruleIdx: ruleSlackToken, reversible: true, replacement: "[REDACTED: Slack token]"})
+	}
+
+	// 8. Google API key (exact 39-char boundary equivalent to (?![0-9A-Za-z_-])).
+	for _, m := range reGoogleAPIKey.FindAllStringIndex(s, -1) {
+		if m[1]-m[0] != 39 || strings.HasPrefix(s[m[1]:], redactedPrefix) {
+			continue
+		}
+		spans = append(spans, span{start: m[0], end: m[1], priority: 8, ruleIdx: ruleGoogleAPIKey, reversible: true, replacement: "[REDACTED: Google API key]"})
+	}
+
+	// 9. JWT.
+	for _, m := range reJWT.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 9, ruleIdx: ruleJWT, reversible: true, replacement: "[REDACTED: JWT]"})
+	}
+
+	// 10. WebJjonku token regex (workspace fixtures/configs; dynamic live Hub keys handled above as non-reversible).
+	for _, m := range reWebJjonkuTok.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 10, ruleIdx: ruleWebJjonkuTok, reversible: true, replacement: "[REDACTED: WebJjonku token]"})
 	}
 
 	// 11. Authorization Bearer/Basic header and standalone Bearer token.
@@ -205,14 +308,14 @@ func MaskString(s string) (string, int) {
 		if isPlaceholder(val) || strings.HasPrefix(s[m[5]:], redactedPrefix) {
 			continue
 		}
-		spans = append(spans, span{start: m[4], end: m[5], priority: 11, container: true, replacement: "[REDACTED: auth token]"})
+		spans = append(spans, span{start: m[4], end: m[5], priority: 11, ruleIdx: ruleAuthHeader, reversible: true, container: true, replacement: "[REDACTED: auth token]"})
 	}
 	for _, m := range reBearerToken.FindAllStringSubmatchIndex(s, -1) {
 		val := s[m[4]:m[5]]
 		if isPlaceholder(val) || strings.HasPrefix(s[m[5]:], redactedPrefix) {
 			continue
 		}
-		spans = append(spans, span{start: m[4], end: m[5], priority: 12, container: true, replacement: "[REDACTED: Bearer token]"})
+		spans = append(spans, span{start: m[4], end: m[5], priority: 12, ruleIdx: ruleBearerToken, reversible: true, container: true, replacement: "[REDACTED: Bearer token]"})
 	}
 
 	// 12. Credentialed URL (https?://user:pass@).
@@ -221,10 +324,11 @@ func MaskString(s string) (string, int) {
 		pass := s[m[6]:m[7]]
 		if (isPlaceholder(pass) && isPlaceholder(user)) ||
 			strings.Contains(user, redactedPrefix) ||
-			strings.Contains(pass, redactedPrefix) {
+			strings.Contains(pass, redactedPrefix) ||
+			overlapsProtected(m[4], m[7]) {
 			continue
 		}
-		spans = append(spans, span{start: m[4], end: m[7], priority: 13, container: true, replacement: "[REDACTED: URL credential]"})
+		spans = append(spans, span{start: m[4], end: m[7], priority: 13, ruleIdx: ruleURLCredential, reversible: true, container: true, replacement: "[REDACTED: URL credential]"})
 	}
 
 	// 14a. Query-string signatures & secret query params.
@@ -233,7 +337,7 @@ func MaskString(s string) (string, int) {
 		if isPlaceholder(val) || strings.HasPrefix(s[m[5]:], redactedPrefix) {
 			continue
 		}
-		spans = append(spans, span{start: m[4], end: m[5], priority: 14, container: true, replacement: "[REDACTED: query secret]"})
+		spans = append(spans, span{start: m[4], end: m[5], priority: 14, ruleIdx: ruleQuerySecret, reversible: true, container: true, replacement: "[REDACTED: query secret]"})
 	}
 
 	// 14b. CLI secret flags (--api-key=, --token=, --password=).
@@ -245,14 +349,14 @@ func MaskString(s string) (string, int) {
 		if strings.HasPrefix(innerVal, "-") || isPlaceholder(innerVal) || strings.HasPrefix(s[valEnd:], redactedPrefix) {
 			continue
 		}
-		spans = append(spans, span{start: innerStart, end: innerEnd, priority: 15, container: true, replacement: "[REDACTED: CLI secret]"})
+		spans = append(spans, span{start: innerStart, end: innerEnd, priority: 15, ruleIdx: ruleCLISecret, reversible: true, container: true, replacement: "[REDACTED: CLI secret]"})
 	}
 
 	// 13. Secret-named env/config settings (line-by-line with quote match & PASS: exemption).
 	spans = append(spans, findSecretSettingSpans(s)...)
 
 	if len(spans) == 0 {
-		return s, 0
+		return nil
 	}
 
 	// Accept spans in priority order. When a container span (credentialed URL, auth/Bearer
@@ -271,7 +375,7 @@ func MaskString(s string) (string, int) {
 
 	accepted := make([]span, 0, len(spans))
 	for _, cand := range spans {
-		if cand.start >= cand.end {
+		if cand.start >= cand.end || overlapsProtected(cand.start, cand.end) {
 			continue
 		}
 		var overlapping []span
@@ -316,23 +420,13 @@ func MaskString(s string) (string, int) {
 	}
 
 	if len(accepted) == 0 {
-		return s, 0
+		return nil
 	}
 
 	sort.Slice(accepted, func(i, j int) bool {
 		return accepted[i].start < accepted[j].start
 	})
-
-	var b strings.Builder
-	b.Grow(len(s))
-	cursor := 0
-	for _, sp := range accepted {
-		b.WriteString(s[cursor:sp.start])
-		b.WriteString(sp.replacement)
-		cursor = sp.end
-	}
-	b.WriteString(s[cursor:])
-	return b.String(), len(accepted)
+	return accepted
 }
 
 // MaskJSONValue recursively masks secrets in strings, slices, and maps.
@@ -450,6 +544,8 @@ func findSecretSettingSpans(s string) []span {
 									start:       offset + prefixLen + valRelStart + innerStart,
 									end:         offset + prefixLen + valRelStart + innerEnd,
 									priority:    16,
+									ruleIdx:     ruleSecretSetting,
+									reversible:  true,
 									container:   true,
 									quoted:      quoted,
 									replacement: "[REDACTED: secret setting]",
@@ -674,7 +770,7 @@ func isHarmlessContainerUncovered(s string, cand span, overlapping []span) bool 
 			return true
 		}
 	}
-	if cand.priority >= 15 && len(overlapping) >= 1 && overlapping[0].replacement == "[REDACTED: URL credential]" {
+	if cand.priority >= 15 && len(overlapping) >= 1 && overlapping[0].ruleIdx == ruleURLCredential {
 		p0 := overlapping[0]
 		prefix := strings.ToLower(s[cand.start:p0.start])
 		if (prefix == "http://" || prefix == "https://") &&
@@ -712,10 +808,15 @@ func isCleanlyRedactedSecretValue(s string) bool {
 }
 
 func isSingleRedactedMarker(s string) bool {
-	if !strings.HasPrefix(s, redactedPrefix) || !strings.HasSuffix(s, "]") {
-		return false
+	if strings.HasPrefix(s, redactedPrefix) && strings.HasSuffix(s, "]") {
+		return strings.IndexByte(s, ']') == len(s)-1
 	}
-	return strings.IndexByte(s, ']') == len(s)-1
+	if strings.HasPrefix(s, "{{secret:") && strings.HasSuffix(s, "}}") {
+		if loc := rePlaceholderGrammar.FindStringIndex(s); loc != nil && loc[0] == 0 && loc[1] == len(s) {
+			return true
+		}
+	}
+	return false
 }
 
 func trimAuthSchemePrefix(s string) (string, bool) {
@@ -739,11 +840,15 @@ func isCleanRedactedURLShell(s string) bool {
 	default:
 		return false
 	}
-	const credMarker = "[REDACTED: URL credential]@"
-	if !strings.HasPrefix(rest, credMarker) {
+	atIdx := strings.IndexByte(rest, '@')
+	if atIdx <= 0 {
 		return false
 	}
-	afterAt := rest[len(credMarker):]
+	credPart := rest[:atIdx]
+	if credPart != "[REDACTED: URL credential]" && !isSingleRedactedMarker(credPart) {
+		return false
+	}
+	afterAt := rest[atIdx+1:]
 	return afterAt != "" && !strings.ContainsAny(afterAt, " \t\r\n")
 }
 

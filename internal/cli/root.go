@@ -67,6 +67,7 @@ func NewRootCmd() *cobra.Command {
 	rootCmd.AddCommand(newRevokeCmd(flags))
 	rootCmd.AddCommand(newConfigCmd(flags))
 	rootCmd.AddCommand(newDoctorCmd(flags))
+	rootCmd.AddCommand(newFailuresCmd(flags))
 	rootCmd.AddCommand(newRelayCmd(flags))
 
 	return rootCmd

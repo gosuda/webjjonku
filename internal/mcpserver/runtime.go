@@ -19,6 +19,7 @@ import (
 	"gosuda.org/webjjonku/internal/audit"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/execmgr"
+	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/gitops"
 	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/loopguard"
@@ -27,6 +28,7 @@ import (
 	"gosuda.org/webjjonku/internal/platform"
 	"gosuda.org/webjjonku/internal/prompt"
 	"gosuda.org/webjjonku/internal/search"
+	"gosuda.org/webjjonku/internal/secretshield"
 	"gosuda.org/webjjonku/internal/skills"
 	"gosuda.org/webjjonku/internal/snapcompact"
 	"gosuda.org/webjjonku/internal/tools"
@@ -80,10 +82,13 @@ type Runtime struct {
 	skillsReg         *skills.Registry
 	artifactStore     *artifact.Store
 	guard             *loopguard.Guard
+	vault             *secretshield.Vault
 	auditLogger       *audit.Logger
+	failureStore      *failure.Store
 	snapCompactEngine *snapcompact.Engine
 
-	activeRoot    string
+	lastAuditErrMsg string
+	activeRoot      string
 	forceReadOnly bool
 	schemaCache   *mcp.SchemaCache
 	server        atomic.Pointer[mcp.Server]
@@ -198,6 +203,7 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		ConfigDir:     configDir,
 	})
 	guard := loopguard.NewGuard()
+	vault := secretshield.NewVault()
 
 	auditLogger, err := audit.NewLogger(configDir)
 	if err != nil {
@@ -205,8 +211,20 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("create audit logger: %w", err)
 	}
 
+	failureStore, fErr := failure.NewStore(configDir,
+		failure.WithVersion(version),
+		failure.WithNow(nowFn),
+	)
+	if fErr != nil {
+		logger.Warn().Err(fErr).Msg("failure log unavailable; product failures are not persisted")
+		failureStore = nil
+	}
+
 	snapCompactEngine, err := snapcompact.NewEngine(snapcompact.OptionsFromConfig(cfg.SnapCompact))
 	if err != nil {
+		if failureStore != nil {
+			_ = failureStore.Close()
+		}
 		cleanupInit(execMgr, lspPool, checkpoints, wsMgr, auditLogger)
 		return nil, fmt.Errorf("create snapcompact engine: %w", err)
 	}
@@ -232,7 +250,9 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		skillsReg:         skillsReg,
 		artifactStore:     artifactStore,
 		guard:             guard,
+		vault:             vault,
 		auditLogger:       auditLogger,
+		failureStore:      failureStore,
 		snapCompactEngine: snapCompactEngine,
 		activeRoot:        activeRoot,
 		forceReadOnly:     cfg.ForceReadOnlyAnnotations,
@@ -400,8 +420,40 @@ func (r *Runtime) Artifacts() *artifact.Store {
 }
 
 func (r *Runtime) Guard() *loopguard.Guard          { return r.guard }
+func (r *Runtime) Vault() *secretshield.Vault       { return r.vault }
 func (r *Runtime) Audit() *audit.Logger             { return r.auditLogger }
+func (r *Runtime) Failures() *failure.Store         { return r.failureStore }
 func (r *Runtime) SnapCompact() *snapcompact.Engine { return r.snapCompactEngine }
+
+// RecordFailure persists an internal product failure when the bounded failure store is available.
+func (r *Runtime) RecordFailure(in failure.Input) {
+	if r == nil || r.failureStore == nil {
+		return
+	}
+	if in.Version == "" {
+		in.Version = r.version
+	}
+	r.failureStore.Record(in)
+}
+
+func (r *Runtime) recordAuditErrorOnce(err error) {
+	if r == nil || r.failureStore == nil || err == nil {
+		return
+	}
+	msg := err.Error()
+	r.mu.Lock()
+	if r.lastAuditErrMsg == msg {
+		r.mu.Unlock()
+		return
+	}
+	r.lastAuditErrMsg = msg
+	r.mu.Unlock()
+	r.RecordFailure(failure.Input{
+		Class:     failure.ClassRuntime,
+		Component: "audit",
+		Error:     msg,
+	})
+}
 
 func (r *Runtime) SnapDir() string {
 	active := r.ActiveRoot()
@@ -487,6 +539,7 @@ func (r *Runtime) RebuildServer() (*mcp.Server, error) {
 		Skills:               r.skillsReg,
 		Artifacts:            r.Artifacts,
 		Guard:                r.guard,
+		Vault:                r.vault,
 		SnapCompact:          r.snapCompactEngine,
 		SnapDir:              r.SnapDir,
 		OnWorkspaceSwitch:    r.OnWorkspaceSwitch,
@@ -542,6 +595,7 @@ func (r *Runtime) Close() error {
 	cp := r.checkpoints
 	ws := r.workspace
 	au := r.auditLogger
+	fs := r.failureStore
 	r.mu.Unlock()
 
 	var errs []error
@@ -567,6 +621,11 @@ func (r *Runtime) Close() error {
 	}
 	if au != nil {
 		if err := au.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if fs != nil {
+		if err := fs.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

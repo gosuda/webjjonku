@@ -16,6 +16,8 @@ import (
 	"gosuda.org/webjjonku/internal/artifact"
 	"gosuda.org/webjjonku/internal/audit"
 	"gosuda.org/webjjonku/internal/budget"
+	"gosuda.org/webjjonku/internal/execmgr"
+	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/gitops"
 	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/lsp"
@@ -74,11 +76,13 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 
 		var outcome tools.ToolOutcome
 		var panicVal any
+		var panicStack []failure.Frame
 
 		func() {
 			defer func() {
 				if p := recover(); p != nil {
 					panicVal = p
+					panicStack = failure.CaptureStack(1)
 					r.logger.Error().
 						Str("tool", def.Name).
 						Interface("panic", p).
@@ -122,9 +126,28 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 
 		if panicVal != nil {
 			outcome = tools.ToolOutcome{
-				IsError: true,
-				Text:    fmt.Sprintf("Internal error: tool execution panicked: %v", panicVal),
+				IsError:         true,
+				InternalFailure: true,
+				Text:            fmt.Sprintf("Internal error: tool execution panicked: %v", panicVal),
 			}
+			r.RecordFailure(failure.Input{
+				Class:     failure.ClassPanic,
+				Component: "mcpserver",
+				Tool:      def.Name,
+				CallID:    callID,
+				Error:     fmt.Sprintf("recovered panic: %v", panicVal),
+				Args:      rawArgs,
+				Stack:     panicStack,
+			})
+		} else if outcome.InternalFailure {
+			r.RecordFailure(failure.Input{
+				Class:     failure.ClassToolInternal,
+				Component: "tools",
+				Tool:      def.Name,
+				CallID:    callID,
+				Error:     outcome.Text,
+				Args:      rawArgs,
+			})
 		}
 
 		// Refresh activeRoot in case set_project_root changed the active workspace.
@@ -176,13 +199,16 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			parsedArgs = map[string]any{}
 		}
 
+		didMutate := isMutatingCall(def, parsedArgs)
+		mutatedOK := didMutate && isSuccessfulMutation(def.Name, outcome)
+
 		if r.guard != nil {
-			if warn, _ := r.guard.CheckLoop(def.Name, parsedArgs, text); warn != "" {
+			if warn, _ := r.guard.RecordCall(def.Name, parsedArgs, text, didMutate, mutatedOK); warn != "" {
 				text += "\n\n" + warn
 			}
 		}
 
-		if !outcome.IsError && r.guard != nil && isMutatingCall(def, parsedArgs) {
+		if !outcome.IsError && r.guard != nil && didMutate {
 			hasIncomplete := false
 			if r.memoryStore != nil && activeRoot != "" {
 				hasIncomplete = r.memoryStore.HasIncompletePlan(activeRoot)
@@ -192,11 +218,15 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			}
 		}
 
-		// Step 9: Live RE2 Secret Shield masking and complete TextContent serialization.
+		// Step 9: Live reversible Secret Shield masking and complete TextContent serialization.
 		if cfg.ShieldSecrets {
-			text, _ = secretshield.MaskString(text)
+			if r.vault != nil {
+				text, _ = r.vault.MaskString(text)
+			} else {
+				text, _ = secretshield.MaskString(text)
+			}
 			if outcome.Structured != nil {
-				outcome.Structured = maskStructuredContent(outcome.Structured)
+				outcome.Structured = maskStructuredContent(r.vault, outcome.Structured)
 			}
 		}
 
@@ -232,6 +262,9 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 		}
 		if r.auditLogger != nil {
 			r.auditLogger.Record(ev)
+			if auditErr := r.auditLogger.LastError(); auditErr != nil {
+				r.recordAuditErrorOnce(auditErr)
+			}
 		}
 		r.emitSSE("audit", ev)
 
@@ -246,7 +279,7 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 	}
 }
 
-func maskStructuredContent(v any) any {
+func maskStructuredContent(vault *secretshield.Vault, v any) any {
 	if v == nil {
 		return nil
 	}
@@ -260,8 +293,37 @@ func maskStructuredContent(v any) any {
 	if err := dec.Decode(&normalized); err != nil {
 		return nil
 	}
+	if vault != nil {
+		masked, _ := vault.MaskJSONValue(normalized)
+		return masked
+	}
 	masked, _ := secretshield.MaskJSONValue(normalized)
 	return masked
+}
+
+func isSuccessfulMutation(toolName string, outcome tools.ToolOutcome) bool {
+	if outcome.IsError {
+		return false
+	}
+	switch toolName {
+	case "edit":
+		// Aborted or no-op edit calls did not mutate workspace state.
+		return len(outcome.ModifiedFiles) > 0 || len(outcome.Diffs) > 0
+	case "exec_command", "write_stdin":
+		switch res := outcome.Structured.(type) {
+		case execmgr.ExecResult:
+			if res.Exited && res.ExitCode != nil && *res.ExitCode != 0 {
+				return false
+			}
+		case *execmgr.ExecResult:
+			if res != nil && res.Exited && res.ExitCode != nil && *res.ExitCode != 0 {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
 }
 
 func handlesOwnSpill(toolName string) bool {
@@ -341,6 +403,10 @@ func buildToolLiveEvent(
 	mask := func(s string) string {
 		if !shieldSecrets || s == "" {
 			return s
+		}
+		if r != nil && r.vault != nil {
+			m, _ := r.vault.MaskString(s)
+			return m
 		}
 		m, _ := secretshield.MaskString(s)
 		return m

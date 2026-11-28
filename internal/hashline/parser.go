@@ -89,10 +89,14 @@ type Operation struct {
 	LineNo   int
 }
 
-// Section groups operations targeting a single [PATH#4HEX] file header.
+// NewFileTag is the special section tag used to create a new file inside an edit patch ([PATH#NEW]).
+const NewFileTag = "NEW"
+
+// Section groups operations targeting a single [PATH#4HEX] or [PATH#NEW] file header.
 type Section struct {
 	Path   string
 	Tag    string
+	IsNew  bool
 	Ops    []Operation
 	LineNo int
 }
@@ -127,6 +131,12 @@ type rawBodyRow struct {
 
 // ParsePatch tokenizes and parses a Hashline v2 patch string.
 func ParsePatch(input string) (*Patch, error) {
+	if strings.IndexByte(input, 0) >= 0 {
+		return nil, &ParseError{
+			Code:    "NUL_BYTE",
+			Message: "patch input must not contain NUL bytes",
+		}
+	}
 	input = strings.TrimPrefix(input, "\xef\xbb\xbf")
 	input = strings.ReplaceAll(input, "\r\n", "\n")
 
@@ -249,7 +259,7 @@ func ParsePatch(input string) (*Patch, error) {
 			continue
 		}
 
-		// Check if line is a valid section header [PATH#4HEX].
+		// Check if line is a valid section header [PATH#4HEX] or [PATH#NEW].
 		if path, tag, ok, headerErr := tryParseSectionHeader(trimmed, lineNo); ok {
 			if err := flushSection(); err != nil {
 				return nil, err
@@ -257,6 +267,7 @@ func ParsePatch(input string) (*Patch, error) {
 			curSec = &Section{
 				Path:   path,
 				Tag:    tag,
+				IsNew:  tag == NewFileTag,
 				LineNo: lineNo,
 			}
 			continue
@@ -397,7 +408,7 @@ func finalizeBody(op *Operation, rows []rawBodyRow) ([]string, []string, error) 
 	return out, warns, nil
 }
 
-// tryParseSectionHeader parses [PATH#4HEX].
+// tryParseSectionHeader parses [PATH#4HEX] or [PATH#NEW].
 // Returns (path, tag, true, nil) when valid, ("", "", false, err) when it is
 // clearly a malformed section header (e.g. orphan ']' or bad hex tag), or
 // ("", "", false, nil) when not a section header.
@@ -414,13 +425,14 @@ func tryParseSectionHeader(trimmed string, lineNo int) (string, string, bool, er
 	pathPart := inner[:hashIdx]
 	tagPart := inner[hashIdx+1:]
 
-	if !isFourHexDigits(tagPart) {
+	isNew := strings.EqualFold(tagPart, NewFileTag)
+	if !isNew && !isFourHexDigits(tagPart) {
 		// If pathPart looks like a file path or tagPart looks like a hex attempt, reject as malformed header.
 		if len(tagPart) > 0 && isHexish(tagPart) {
 			return "", "", false, &ParseError{
 				Line:    lineNo,
 				Code:    "INVALID_SECTION_TAG",
-				Message: fmt.Sprintf("section header tag %q must be exactly 4 hex digits", tagPart),
+				Message: fmt.Sprintf("section header tag %q must be 4 hex digits or NEW", tagPart),
 			}
 		}
 		return "", "", false, nil
@@ -441,6 +453,9 @@ func tryParseSectionHeader(trimmed string, lineNo int) (string, string, bool, er
 		}
 	}
 
+	if isNew {
+		return pathPart, NewFileTag, true, nil
+	}
 	return pathPart, strings.ToUpper(tagPart), true, nil
 }
 
@@ -905,6 +920,25 @@ func parseLineRange(s string, lineNo int) (int, int, error) {
 
 func validateAndNormalizeSection(sec *Section) ([]string, error) {
 	var warns []string
+	if sec.IsNew {
+		for _, op := range sec.Ops {
+			switch op.Kind {
+			case OpPutEOF, OpPasteEOF:
+				continue
+			case OpPutBefore, OpPasteBefore:
+				if op.Start == 1 {
+					continue
+				}
+			}
+			return nil, &ParseError{
+				Line:    op.LineNo,
+				Code:    "NEW_FILE_INVALID_OP",
+				Message: fmt.Sprintf("[PATH#NEW] only allows PUT >$:, PUT >$ @reg, or PUT <1: operations, found %s", op.Kind),
+			}
+		}
+		return warns, nil
+	}
+
 	hasRem := false
 	moveCount := 0
 

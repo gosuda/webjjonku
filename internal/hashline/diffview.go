@@ -21,6 +21,7 @@ type FileChange struct {
 	CanonicalPath string
 	MoveDest      string
 	MoveCanonical string
+	Created       bool
 	Removed       bool
 	OldTag        string
 	NewTag        string

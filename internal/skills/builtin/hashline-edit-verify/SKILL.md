@@ -18,7 +18,7 @@ Use this workflow whenever modifying existing files with the `edit` tool to avoi
 
 ## 2. Write a valid Hashline v2 patch
 
-Start each file section with `[PATH#4HEX]` (envelopes `*** Begin Patch` and `*** End Patch` are optional; `*** Abort` cancels the whole patch without writing). All line numbers inside a section are 1-based original coordinates from that `[PATH#4HEX]` snapshot, even when you combine multiple hunks in one section.
+Start each file section with `[PATH#4HEX]` for existing files or `[PATH#NEW]` to create a new file in the same transaction (envelopes `*** Begin Patch` and `*** End Patch` are optional; `*** Abort` cancels the whole patch without writing). All line numbers inside an existing-file section are 1-based original coordinates from that `[PATH#4HEX]` snapshot, even when you combine multiple hunks in one section. `[PATH#NEW]` fails if the file already exists (unless removed by an earlier `REM` in the same patch) and accepts `PUT >$:`, `PUT >$ @name`, or `PUT <1:`.
 
 ### Inline-body commands (end with `:`)
 
@@ -79,8 +79,9 @@ PUT >$ @helper
 
 - Do not partially overlap two range edits (`PUT` / `CUT`) in the same section.
 - Use named `@name` registers whenever you perform more than one `CUT` before pasting, or when moving code across separate `edit` calls (named registers persist after a successful call; the anonymous buffer is cleared per call).
-- Use `write_file` only for brand-new files or intentional full-file rewrites.
-- Preserve indentation exactly after the leading `+` (tabs vs spaces).
+- Use `write_file` for standalone new files or intentional full-file rewrites, or `[PATH#NEW]` inside `edit` when creating a file alongside existing-file edits (or pasting a `CUT @name` register into a new file).
+- Preserve indentation exactly after the leading `+` (tabs vs spaces). `edit` preserves each existing line's original LF or CRLF line ending and rejects files or patches containing NUL bytes.
+- Preserve secret placeholders (`{{secret:builtin...:N}}`) verbatim when editing config or `.env` files. `edit` and `write_file` restore known placeholders strictly at the write boundary and fail closed on unknown placeholders; `exec_command` never unmasks them.
 
 ## 4. Handle errors and verify without re-reading
 

@@ -20,7 +20,18 @@ var (
 	ErrUnseenLines = errors.New("unseen anchor lines")
 	// ErrTagMismatch is wrapped when a file's tag does not match and recovery cannot apply safely.
 	ErrTagMismatch = errors.New("file tag mismatch")
+	// ErrBinaryFile is wrapped when an edit targets a file containing NUL bytes.
+	ErrBinaryFile = errors.New("binary file containing NUL bytes")
+	// ErrFileExists is wrapped when a [PATH#NEW] section targets a file that already exists.
+	ErrFileExists = errors.New("file already exists")
 )
+
+// ApplyOptions configures optional hooks for EditStore.ApplyWithOptions.
+type ApplyOptions struct {
+	// Unmask, when non-nil, restores secret placeholders in PUT payload lines
+	// strictly at the edit boundary (never on paths or directive headers).
+	Unmask func(string) (string, error)
+}
 
 // FileIO abstracts filesystem operations for EditStore.Apply so callers can
 // plug in workspace-confined roots (*os.Root) or in-memory test fakes.
@@ -65,6 +76,9 @@ func (o *OSFileIO) ReadFile(canonical string) ([]byte, error) {
 // it, and atomically renames it over canonical.
 func (o *OSFileIO) WriteFileAtomic(canonical string, data []byte) error {
 	dir := filepath.Dir(canonical)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("creating directory %q: %w", dir, err)
+	}
 	mode := os.FileMode(0o644)
 	if info, err := os.Stat(canonical); err == nil {
 		mode = info.Mode().Perm()

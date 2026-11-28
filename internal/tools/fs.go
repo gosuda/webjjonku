@@ -13,6 +13,7 @@ import (
 	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/lsp"
 	"gosuda.org/webjjonku/internal/search"
+	"gosuda.org/webjjonku/internal/secretshield"
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
@@ -321,12 +322,28 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "path is required"}
 				}
 				if deps == nil || deps.Workspace == nil {
-					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
+					return ToolOutcome{IsError: true, InternalFailure: true, Text: "workspace manager not initialized"}
 				}
 
 				cfg := getConfig(deps)
 				if !cfg.AllowWrite {
 					return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
+				}
+
+				if strings.IndexByte(args.Content, 0) >= 0 {
+					return ToolOutcome{IsError: true, Text: "content must not contain NUL bytes"}
+				}
+
+				writeContent := args.Content
+				if deps.Vault != nil {
+					unmasked, uErr := deps.Vault.UnmaskStrict(writeContent)
+					if uErr != nil {
+						return ToolOutcome{IsError: true, Text: uErr.Error()}
+					}
+					if strings.IndexByte(unmasked, 0) >= 0 {
+						return ToolOutcome{IsError: true, Text: "unmasked content contains NUL byte"}
+					}
+					writeContent = unmasked
 				}
 
 				resolved, err := deps.Workspace.ResolvePath(args.Path)
@@ -374,13 +391,13 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					_ = deps.Checkpoints.RecordPreMutation(ctx, resolved.Root)
 				}
 
-				if err := fileIO.WriteFileAtomic(resolved.AbsPath, []byte(args.Content)); err != nil {
-					return ToolOutcome{IsError: true, Text: err.Error()}
+				if err := fileIO.WriteFileAtomic(resolved.AbsPath, []byte(writeContent)); err != nil {
+					return ToolOutcome{IsError: true, InternalFailure: isInternalFSError(ctx, err), Text: err.Error()}
 				}
 
-				newTag := hashline.FileHash(args.Content)
+				newTag := hashline.FileHash(writeContent)
 				if deps.Edits != nil {
-					newTag = deps.Edits.RecordSnapshot(resolved.AbsPath, args.Content, nil)
+					newTag = deps.Edits.RecordSnapshot(resolved.AbsPath, writeContent, nil)
 				}
 				if deps.Guard != nil {
 					deps.Guard.InvalidatePath(resolved.AbsPath)
@@ -390,7 +407,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				modifiedFiles := []ModifiedFile{{
 					AbsPath: resolved.AbsPath,
 					RelPath: resolved.RelPath,
-					Content: args.Content,
+					Content: writeContent,
 				}}
 
 				diffs := []hashline.FileDiff{
@@ -400,7 +417,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 						beforeTag,
 						newTag,
 						beforeLines,
-						hashline.SplitLines(args.Content),
+						hashline.SplitLines(writeContent),
 						!existed,
 						false,
 						"",
@@ -409,7 +426,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				}
 
 				outText := fmt.Sprintf("Wrote [%s#%s] (%d bytes, %d lines)",
-					filepath.ToSlash(resolved.RelPath), newTag, len(args.Content), countTextLines(args.Content))
+					filepath.ToSlash(resolved.RelPath), newTag, len(writeContent), countTextLines(writeContent))
 
 				if !deps.DeferLSPToMiddleware && deps.LSP != nil {
 					outText = appendInlineLSPDiagnostics(ctx, deps.LSP, resolved.Root, modifiedFiles, outText)
@@ -425,11 +442,11 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 		{
 			Name:  "edit",
 			Title: "Edit File (Hashline v2)",
-			Description: "Edits existing files via Hashline v2 patches. Format: start each file section with `[PATH#4HEX]` (exact tag from latest read_file, grep, or edit; optional `*** Begin Patch` / `*** End Patch`), then one or more 1-based directives referencing that snapshot's line numbers. " +
-				"Directives with inline body end with `:` and EVERY payload line MUST start with `+` (blank line is bare `+`; literal `-` line is `+- ...`; never send unified-diff `-` or unchanged context lines): " +
-				"`PUT N:` or `PUT N.=M:` (replace line N or inclusive N..M; empty body deletes), `PUT N*:` (replace syntactic block starting at line N), `PUT <N:` (insert before N), `PUT >N:` (insert after N), `PUT >N*:` (insert after block at N), `PUT >$:` (append at EOF). " +
-				"Bodyless directives (NO trailing `:`): `CUT N.=M [@name]` or `CUT N* [@name]` (cut lines to anonymous buffer or named `@name` register), `PUT <N @name` / `PUT >N @name` / `PUT >N* @name` / `PUT >$ @name` / `PUT N.=M @name` / `PUT N* @name` (paste register; omit `@name` only for a single pending anonymous gap paste), `REM` (delete file), `MV DEST` (rename file; quote paths with spaces). " +
-				"Batch multiple non-overlapping edits and multiple `[PATH#4HEX]` sections in one call. Example:\n[main.go#4A12]\nPUT 10.=12:\n+func Hello() {\n+\tfmt.Println(\"hi\")\n+}",
+			Description: "Edits existing files and creates new files in one transaction via Hashline v2 patches. Start each section with `[PATH#4HEX]` (from latest read_file, grep, or edit) or `[PATH#NEW]` (new file creation using `PUT >$:` or `PUT >$ @name`; optional `*** Begin Patch`/`*** End Patch`). " +
+				"Inline-body directives end with `:` and EVERY payload line MUST start with `+` (blank line is bare `+`; literal `-` line is `+- ...`; never send unified-diff `-` or context lines): " +
+				"`PUT N:` / `PUT N.=M:` (replace line N or N..M; empty body deletes), `PUT N*:` (replace syntactic block at N), `PUT <N:` (insert before N), `PUT >N:` (insert after N), `PUT >N*:` (insert after block at N), `PUT >$:` (append at EOF). " +
+				"Bodyless directives (no `:`): `CUT N.=M [@name]` / `CUT N* [@name]`, `PUT <N|>`/`PUT >N*`/`PUT >$` `[@name]`, `PUT N.=M @name` / `PUT N* @name`, `REM` (delete), `MV DEST` (rename). " +
+				"Batch multi-file edits and `[PATH#NEW]` creations in one call. Example:\n[main.go#4A12]\nPUT 10.=12:\n+func Hello() {\n+\tfmt.Println(\"hi\")\n+}",
 			ReadOnly:         false,
 			Idempotent:       false,
 			RequiresWrite:    true,
@@ -440,7 +457,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					"input": map[string]any{
 						"type":        "string",
 						"minLength":   1,
-						"description": "Hashline v2 patch text containing one or more `[PATH#4HEX]` sections and directives (`PUT`, `CUT`, `REM`, `MV`). Prefix every replacement or inserted line with `+`.",
+						"description": "Hashline v2 patch text containing one or more `[PATH#4HEX]` or `[PATH#NEW]` sections and directives (`PUT`, `CUT`, `REM`, `MV`). Prefix every replacement or inserted line with `+`.",
 					},
 				},
 				"required":             []string{"input"},
@@ -457,10 +474,10 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "input patch is required"}
 				}
 				if deps == nil || deps.Workspace == nil {
-					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
+					return ToolOutcome{IsError: true, InternalFailure: true, Text: "workspace manager not initialized"}
 				}
 				if deps.Edits == nil {
-					return ToolOutcome{IsError: true, Text: "edit store not initialized"}
+					return ToolOutcome{IsError: true, InternalFailure: true, Text: "edit store not initialized"}
 				}
 
 				cfg := getConfig(deps)
@@ -474,9 +491,13 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				}
 
 				fileIO := newConfinedFileIO(deps.Workspace, cfg.AllowShell)
-				res, err := deps.Edits.Apply(ctx, args.Input, fileIO)
+				var applyOpts hashline.ApplyOptions
+				if deps.Vault != nil {
+					applyOpts.Unmask = deps.Vault.UnmaskStrict
+				}
+				res, err := deps.Edits.ApplyWithOptions(ctx, args.Input, fileIO, applyOpts)
 				if err != nil {
-					return ToolOutcome{IsError: true, Text: err.Error()}
+					return ToolOutcome{IsError: true, InternalFailure: isInternalEditError(ctx, err), Text: err.Error()}
 				}
 
 				seenMod := make(map[string]bool)
@@ -549,7 +570,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 						ch.NewTag,
 						ch.BeforeLines,
 						ch.AfterLines,
-						false,
+						ch.Created,
 						ch.Removed,
 						ch.MoveCanonical,
 						hashline.DefaultDiffMaxLines,
@@ -768,6 +789,57 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 			},
 		},
 	}
+}
+
+func isInternalFSError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, workspace.ErrEmptyPath) ||
+		errors.Is(err, workspace.ErrInvalidPath) ||
+		errors.Is(err, workspace.ErrOutsideWorkspace) ||
+		errors.Is(err, workspace.ErrSensitivePath) ||
+		errors.Is(err, workspace.ErrSymlinkLoop) ||
+		errors.Is(err, workspace.ErrNoActiveRoot) ||
+		errors.Is(err, workspace.ErrRootNotFound) ||
+		errors.Is(err, workspace.ErrWriteDenied) {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "cannot overwrite directory") ||
+		strings.Contains(msg, "refusing to overwrite symlink") ||
+		strings.Contains(msg, "cannot overwrite special file") ||
+		strings.Contains(msg, "target path cannot be directory root") {
+		return false
+	}
+	return true
+}
+
+func isInternalEditError(ctx context.Context, err error) bool {
+	if !isInternalFSError(ctx, err) {
+		return false
+	}
+	var parseErr *hashline.ParseError
+	if errors.As(err, &parseErr) {
+		return false
+	}
+	if errors.Is(err, hashline.ErrUnseenLines) ||
+		errors.Is(err, hashline.ErrTagMismatch) ||
+		errors.Is(err, hashline.ErrNoopStop) ||
+		errors.Is(err, hashline.ErrBinaryFile) ||
+		errors.Is(err, hashline.ErrFileExists) ||
+		errors.Is(err, secretshield.ErrUnknownPlaceholder) {
+		return false
+	}
+	// Only treat commit-stage filesystem write/remove/move errors as internal failures.
+	msg := err.Error()
+	return strings.HasPrefix(msg, "writing ") ||
+		strings.HasPrefix(msg, "removing ") ||
+		strings.HasPrefix(msg, "moving ")
 }
 
 func appendInlineLSPDiagnostics(ctx context.Context, pool *lsp.Pool, root string, files []ModifiedFile, baseText string) string {

@@ -21,6 +21,7 @@ type resolvedOp struct {
 type recoveryOutcome struct {
 	ops          []resolvedOp
 	offset       int
+	afterCells   []lineCell
 	afterLines   []string
 	clipAfter    *Clipboard
 	warnings     []string
@@ -28,17 +29,19 @@ type recoveryOutcome struct {
 }
 
 // attemptStaleRecovery tries to safely remap a section authored against staleSnap
-// onto currentLines/currentText, enforcing all 5 mislanding guards.
+// onto current format tf, enforcing all 5 mislanding guards.
 // On any guard failure it returns a descriptive error so the caller falls through
 // to a tag-mismatch rejection showing current context.
 func attemptStaleRecovery(
 	canonical string,
 	sec Section,
 	staleSnap Snapshot,
-	currentLines []string,
-	currentText string,
+	tf textFormat,
 	clip *Clipboard,
 ) (*recoveryOutcome, error) {
+	currentLines := tf.lines
+	currentText := tf.normalized
+
 	// Bare MV or REM on a stale tag ALWAYS rejects.
 	hasNonRemMove := false
 	hasRemOrMove := false
@@ -66,14 +69,15 @@ func attemptStaleRecovery(
 			resolved[i] = resolvedOp{op: op, start: op.Start, end: op.End}
 		}
 		clipFork := clip.Fork()
-		afterLines, err := executeResolvedOps(currentLines, resolved, clipFork)
+		afterCells, err := executeResolvedOpsWithEOL(currentLines, tf.lineEOLs, tf.defaultEOL, resolved, clipFork)
 		if err != nil {
 			return nil, err
 		}
 		return &recoveryOutcome{
 			ops:          resolved,
 			offset:       0,
-			afterLines:   afterLines,
+			afterCells:   afterCells,
+			afterLines:   cellsToLines(afterCells),
 			clipAfter:    clipFork,
 			warnings:     []string{headTailDriftWarning},
 			headTailOnly: true,
@@ -150,10 +154,11 @@ func attemptStaleRecovery(
 
 	// Execute on a clipboard fork before Guard 5 so clipboard never mutates on syntax regression.
 	clipFork := clip.Fork()
-	afterLines, err := executeResolvedOps(currentLines, remapped, clipFork)
+	afterCells, err := executeResolvedOpsWithEOL(currentLines, tf.lineEOLs, tf.defaultEOL, remapped, clipFork)
 	if err != nil {
 		return nil, fmt.Errorf("applying remapped ops: %w", err)
 	}
+	afterLines := cellsToLines(afterCells)
 
 	// Guard 5: Syntax Regression Check (when offset != 0).
 	if offset != 0 {
@@ -167,6 +172,7 @@ func attemptStaleRecovery(
 	return &recoveryOutcome{
 		ops:        remapped,
 		offset:     offset,
+		afterCells: afterCells,
 		afterLines: afterLines,
 		clipAfter:  clipFork,
 		warnings:   []string{warn},

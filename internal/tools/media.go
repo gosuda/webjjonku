@@ -183,7 +183,11 @@ func RegisterMediaTools(deps *Deps) []ToolDef {
 
 				rawPayload := combinedText.String()
 				if cfg.ShieldSecrets {
-					rawPayload, _ = secretshield.MaskString(rawPayload)
+					if deps.Vault != nil {
+						rawPayload, _ = deps.Vault.MaskString(rawPayload)
+					} else {
+						rawPayload, _ = secretshield.MaskString(rawPayload)
+					}
 				}
 
 				packOpts := snapcompact.OptionsFromConfig(cfg.SnapCompact)

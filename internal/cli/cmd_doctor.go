@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/hub"
 )
 
@@ -61,6 +62,10 @@ func newDoctorCmd(flags *cliFlags) *cobra.Command {
 				checks["hub_port"] = st.Port
 				checks["hub_mounts"] = len(st.Mounts)
 				checks["relay_connected"] = st.RelayConnected
+			}
+
+			if recs, fErr := failure.LoadRecords(configDir, 100, ""); fErr == nil {
+				checks["recorded_failures"] = len(recs)
 			}
 
 			status := "healthy"

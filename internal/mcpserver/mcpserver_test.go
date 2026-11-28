@@ -923,8 +923,8 @@ func TestSecretShieldStructuredContentStructs(t *testing.T) {
 	if strings.Contains(execText, anthropicSecret) {
 		t.Fatalf("exec_command TextContent leaked plaintext secret: %s", execText)
 	}
-	if !strings.Contains(execText, "[REDACTED:") {
-		t.Fatalf("exec_command TextContent missing redaction marker: %s", execText)
+	if !strings.Contains(execText, "{{secret:") {
+		t.Fatalf("exec_command TextContent missing secret placeholder: %s", execText)
 	}
 	if execRes.StructuredContent == nil {
 		t.Fatalf("expected non-nil exec_command StructuredContent")
@@ -936,8 +936,8 @@ func TestSecretShieldStructuredContentStructs(t *testing.T) {
 	if strings.Contains(string(execStructJSON), anthropicSecret) {
 		t.Fatalf("exec_command StructuredContent leaked plaintext secret: %s", string(execStructJSON))
 	}
-	if !strings.Contains(string(execStructJSON), "[REDACTED:") {
-		t.Fatalf("exec_command StructuredContent missing redaction marker: %s", string(execStructJSON))
+	if !strings.Contains(string(execStructJSON), "{{secret:") {
+		t.Fatalf("exec_command StructuredContent missing secret placeholder: %s", string(execStructJSON))
 	}
 
 	// 2. show_diff returns Go struct pointer *gitops.ShowDiffResult in StructuredContent.
@@ -961,8 +961,8 @@ func TestSecretShieldStructuredContentStructs(t *testing.T) {
 	if strings.Contains(diffText, githubSecret) {
 		t.Fatalf("show_diff TextContent leaked plaintext secret: %s", diffText)
 	}
-	if !strings.Contains(diffText, "[REDACTED:") {
-		t.Fatalf("show_diff TextContent missing redaction marker: %s", diffText)
+	if !strings.Contains(diffText, "{{secret:") {
+		t.Fatalf("show_diff TextContent missing secret placeholder: %s", diffText)
 	}
 	if diffRes.StructuredContent == nil {
 		t.Fatalf("expected non-nil show_diff StructuredContent")
@@ -974,8 +974,8 @@ func TestSecretShieldStructuredContentStructs(t *testing.T) {
 	if strings.Contains(string(diffStructJSON), githubSecret) {
 		t.Fatalf("show_diff StructuredContent leaked plaintext secret: %s", string(diffStructJSON))
 	}
-	if !strings.Contains(string(diffStructJSON), "[REDACTED:") {
-		t.Fatalf("show_diff StructuredContent missing redaction marker: %s", string(diffStructJSON))
+	if !strings.Contains(string(diffStructJSON), "{{secret:") {
+		t.Fatalf("show_diff StructuredContent missing secret placeholder: %s", string(diffStructJSON))
 	}
 
 	// Unmarshalable StructuredContent must fail closed to nil instead of leaking raw struct.
@@ -983,8 +983,174 @@ func TestSecretShieldStructuredContentStructs(t *testing.T) {
 		Ch     chan int `json:"ch"`
 		Secret string   `json:"secret"`
 	}
-	if got := maskStructuredContent(unmarshalableResp{Ch: make(chan int), Secret: anthropicSecret}); got != nil {
+	if got := maskStructuredContent(rt.Vault(), unmarshalableResp{Ch: make(chan int), Secret: anthropicSecret}); got != nil {
 		t.Fatalf("expected nil on unmarshalable StructuredContent (fail closed), got %#v", got)
+	}
+}
+
+func TestReversibleSecretPlaceholdersEditBoundaryAndNoExecUnmask(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfgDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	const rawSecret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
+	envPath := filepath.Join(wsDir, ".env")
+	if err := os.WriteFile(envPath, []byte("GITHUB_TOKEN="+rawSecret+"\nMODE=dev\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Roots = []string{wsDir}
+	cfg.ActiveRoot = wsDir
+	cfg.ShieldSecrets = true
+	cfg.AllowWrite = true
+	cfg.AllowShell = true
+
+	rt, err := NewRuntime(ctx, RuntimeOptions{ConfigDir: cfgDir, Config: cfg})
+	if err != nil {
+		t.Fatalf("NewRuntime failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
+	defer cleanup()
+
+	// 1. read_file masks the secret with a stable reversible placeholder.
+	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "read_file",
+		Arguments: map[string]any{"path": ".env"},
+	})
+	if err != nil || readRes.IsError {
+		t.Fatalf("read_file(.env) failed: err=%v res=%v", err, readRes)
+	}
+	readText := firstTextContent(t, readRes)
+	if strings.Contains(readText, rawSecret) {
+		t.Fatalf("read_file leaked raw secret: %s", readText)
+	}
+	phMatch := regexp.MustCompile(`\{\{secret:builtin[0-9]+:[0-9]+\}\}`).FindString(readText)
+	if phMatch == "" {
+		t.Fatalf("read_file missing reversible placeholder: %s", readText)
+	}
+	tagMatch := regexp.MustCompile(`\[\.env#([0-9A-F]{4})\]`).FindStringSubmatch(readText)
+	if len(tagMatch) != 2 {
+		t.Fatalf("read_file missing hashline tag: %s", readText)
+	}
+
+	// 2. edit referencing the placeholder restores the raw secret on disk while masking the reply.
+	patch := fmt.Sprintf("[.env#%s]\nPUT 1.=2:\n+GITHUB_TOKEN=%s\n+MODE=prod\n", tagMatch[1], phMatch)
+	editRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "edit",
+		Arguments: map[string]any{"input": patch},
+	})
+	if err != nil || editRes.IsError {
+		t.Fatalf("edit(.env) failed: err=%v text=%s", err, firstTextContent(t, editRes))
+	}
+	if strings.Contains(firstTextContent(t, editRes), rawSecret) {
+		t.Fatalf("edit response leaked raw secret: %s", firstTextContent(t, editRes))
+	}
+	onDisk, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read .env from disk: %v", err)
+	}
+	wantDisk := "GITHUB_TOKEN=" + rawSecret + "\nMODE=prod\n"
+	if string(onDisk) != wantDisk {
+		t.Fatalf(".env on disk = %q, want %q", string(onDisk), wantDisk)
+	}
+
+	// 3. Unknown placeholder matching masker grammar MUST fail closed on edit and write_file.
+	badEdit, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "edit",
+		Arguments: map[string]any{"input": "[new.env#NEW]\nPUT >$:\n+KEY={{secret:builtin1:999}}\n"},
+	})
+	if err != nil || !badEdit.IsError {
+		t.Fatalf("expected unknown placeholder edit to fail closed, err=%v res=%v", err, badEdit)
+	}
+	if _, statErr := os.Stat(filepath.Join(wsDir, "new.env")); !os.IsNotExist(statErr) {
+		t.Fatalf("new.env should not have been created on unknown placeholder")
+	}
+
+	// 4. exec_command MUST NEVER unmask placeholders.
+	execRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "exec_command",
+		Arguments: map[string]any{"cmd": fmt.Sprintf("printf '%%s' '%s'", phMatch)},
+	})
+	if err != nil || execRes.IsError {
+		t.Fatalf("exec_command failed: err=%v res=%v", err, execRes)
+	}
+	execOut := firstTextContent(t, execRes)
+	if strings.Contains(execOut, rawSecret) || !strings.Contains(execOut, phMatch) {
+		t.Fatalf("exec_command must keep placeholder literal and never unmask: %s", execOut)
+	}
+}
+
+func TestLoopGuardOscillationAndFailureLogSeparation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfgDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(wsDir, "app.txt"), []byte("alpha\nbeta\n"), 0o600); err != nil {
+		t.Fatalf("write app.txt: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Roots = []string{wsDir}
+	cfg.ActiveRoot = wsDir
+	cfg.AllowWrite = true
+
+	rt, err := NewRuntime(ctx, RuntimeOptions{ConfigDir: cfgDir, Config: cfg})
+	if err != nil {
+		t.Fatalf("NewRuntime failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
+	defer cleanup()
+
+	// Oscillation: read_file -> failed edit -> read_file(force) -> identical failed edit.
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_file", Arguments: map[string]any{"path": "app.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	badPatch := "[app.txt#0000]\nPUT 1:\n+changed\n"
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "edit", Arguments: map[string]any{"input": badPatch}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_file", Arguments: map[string]any{"path": "app.txt", "force": true}}); err != nil {
+		t.Fatal(err)
+	}
+	resOsc, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "edit", Arguments: map[string]any{"input": badPatch}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(firstTextContent(t, resOsc), "LOOP WARNING") {
+		t.Fatalf("expected LOOP WARNING on oscillation loop, got: %s", firstTextContent(t, resOsc))
+	}
+
+	// Ordinary tool errors (missing file, tag mismatch) MUST NOT pollute failures.jsonl.
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_file", Arguments: map[string]any{"path": "does_not_exist.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if recs := rt.Failures().Recent(10); len(recs) != 0 {
+		t.Fatalf("ordinary tool errors should not be recorded as product failures, got: %+v", recs)
+	}
+
+	// A recovered panic in middleware MUST be recorded in failures.jsonl as class "panic".
+	panicHandler := BuildMiddlewareHandler(rt, tools.ToolDef{
+		Name: "test_panic_tool",
+		Handler: func(ctx context.Context, rawArgs json.RawMessage) tools.ToolOutcome {
+			panic("synthetic boom")
+		},
+	})
+	panicRes, pErr := panicHandler(ctx, &mcp.CallToolRequest{
+		Params: &mcp.CallToolParamsRaw{Arguments: json.RawMessage(`{"k":"v"}`)},
+	})
+	if pErr != nil || !panicRes.IsError {
+		t.Fatalf("expected recovered panic error result, got res=%+v err=%v", panicRes, pErr)
+	}
+	recs := rt.Failures().Recent(10)
+	if len(recs) != 1 || recs[0].Class != "panic" || recs[0].Tool != "test_panic_tool" || len(recs[0].Stack) == 0 {
+		t.Fatalf("expected 1 panic failure record with stack, got: %+v", recs)
 	}
 }
 

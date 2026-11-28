@@ -21,6 +21,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/auth"
 	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/lock"
 	"gosuda.org/webjjonku/internal/mcpserver"
 	"gosuda.org/webjjonku/internal/platform"
@@ -216,6 +217,24 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		OnHTTPRequest: func(ev transport.HTTPLogEvent) {
 			if cur := hubRef.Load(); cur != nil {
 				cur.broadcast(httpLogToHubEvent(ev))
+				if ev.Status >= 500 {
+					cls := failure.ClassRuntime
+					comp := "transport"
+					if ev.IsOAuth {
+						cls = failure.ClassAuth
+						comp = "auth"
+					}
+					errMsg := ev.Error
+					if errMsg == "" {
+						errMsg = fmt.Sprintf("HTTP %d on %s %s", ev.Status, ev.Method, ev.Path)
+					}
+					cur.runtime.RecordFailure(failure.Input{
+						Class:     cls,
+						Component: comp,
+						Error:     errMsg,
+						Detail:    fmt.Sprintf("%s %s (%dms)", ev.Method, ev.Path, ev.DurationMs),
+					})
+				}
 			}
 		},
 	})
@@ -332,6 +351,14 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 						Summary: "relay connected (" + publicBaseURL + ")",
 					})
 				} else if stateErr != nil {
+					if !errors.Is(stateErr, context.Canceled) {
+						rt.RecordFailure(failure.Input{
+							Class:     failure.ClassRelay,
+							Component: "relay",
+							Error:     stateErr.Error(),
+							Detail:    publicBaseURL,
+						})
+					}
 					h.broadcast(Event{
 						Time:    time.Now().UTC(),
 						Level:   "warn",
@@ -343,6 +370,12 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 			},
 		})
 		if rErr != nil {
+			rt.RecordFailure(failure.Input{
+				Class:     failure.ClassRelay,
+				Component: "relay",
+				Error:     rErr.Error(),
+				Detail:    "relay client init",
+			})
 			logger.Warn().Err(rErr).Msg("failed to initialize relay client")
 		} else {
 			h.wg.Add(1)

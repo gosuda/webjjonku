@@ -57,6 +57,61 @@ func TestCheckLoopCanonicalAndConsecutive(t *testing.T) {
 	}
 }
 
+func TestRecordCallOscillationDetectedAndOnlySuccessfulMutationResets(t *testing.T) {
+	t.Parallel()
+
+	g := NewGuard()
+	badEditArgs := map[string]any{"input": "[a.go#1111]\nPUT 1:\n+x\n"}
+	readArgs := map[string]any{"path": "a.go"}
+
+	// Oscillation: read_file -> failed edit -> read_file -> identical failed edit.
+	if warn, cnt := g.RecordCall("read_file", readArgs, "1:old", false, true); warn != "" || cnt != 1 {
+		t.Fatalf("step 1: got (%q, %d), want (\"\", 1)", warn, cnt)
+	}
+	if warn, cnt := g.RecordCall("edit", badEditArgs, "tag mismatch", true, false); warn != "" || cnt != 1 {
+		t.Fatalf("step 2: got (%q, %d), want (\"\", 1)", warn, cnt)
+	}
+	if warn, cnt := g.RecordCall("read_file", readArgs, "[Unchanged stub]", false, true); warn != "" || cnt != 1 {
+		t.Fatalf("step 3: got (%q, %d), want (\"\", 1)", warn, cnt)
+	}
+	// Step 4 repeats step 2 despite intervening read_file -> must trigger loop warning!
+	warn, cnt := g.RecordCall("edit", badEditArgs, "tag mismatch", true, false)
+	if cnt != 2 || warn == "" {
+		t.Fatalf("step 4 oscillation must warn: got (%q, %d)", warn, cnt)
+	}
+
+	// A failed exec_command must NOT reset prior failure history either.
+	if w, c := g.RecordCall("exec_command", map[string]any{"cmd": "go test"}, "FAIL", true, false); w != "" || c != 1 {
+		t.Fatalf("step 5: got (%q, %d)", w, c)
+	}
+	if w, c := g.RecordCall("edit", badEditArgs, "tag mismatch", true, false); c != 3 || w == "" {
+		t.Fatalf("step 6 after failed exec must still count 3: got (%q, %d)", w, c)
+	}
+
+	// A successful state mutation resets the epoch cleanly.
+	goodEditArgs := map[string]any{"input": "[a.go#2222]\nPUT 1:\n+fixed\n"}
+	if w, c := g.RecordCall("edit", goodEditArgs, "[a.go#3333]\n1:fixed", true, true); w != "" || c != 1 {
+		t.Fatalf("step 7 successful edit: got (%q, %d)", w, c)
+	}
+	// Re-running go test after a real edit is NOT a loop on first run.
+	if w, c := g.RecordCall("exec_command", map[string]any{"cmd": "go test"}, "FAIL", true, false); w != "" || c != 1 {
+		t.Fatalf("step 8 after successful edit should reset to 1: got (%q, %d)", w, c)
+	}
+	// Repeating go test without another successful mutation warns immediately.
+	if w, c := g.RecordCall("exec_command", map[string]any{"cmd": "go test"}, "FAIL", true, false); c != 2 || w == "" {
+		t.Fatalf("step 9 repeat should warn: got (%q, %d)", w, c)
+	}
+
+	// Repeating the exact same successful mutating call with identical output still warns.
+	g2 := NewGuard()
+	if w, c := g2.RecordCall("exec_command", map[string]any{"cmd": "echo ok"}, "ok", true, true); w != "" || c != 1 {
+		t.Fatalf("g2 step 1: got (%q, %d)", w, c)
+	}
+	if w, c := g2.RecordCall("exec_command", map[string]any{"cmd": "echo ok"}, "ok", true, true); c != 2 || w == "" {
+		t.Fatalf("g2 step 2 identical successful exec must warn: got (%q, %d)", w, c)
+	}
+}
+
 func TestCheckLoopRingWrap(t *testing.T) {
 	t.Parallel()
 
