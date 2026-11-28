@@ -272,7 +272,7 @@ func (e *Engine) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 	profile := e.profile
 	e.mu.Unlock()
 
-	renderConsentHTML(w, http.StatusOK, profile, clientLabel, csrfToken, "")
+	renderConsentHTML(w, http.StatusOK, profile, clientLabel, consentFormActionPath(r), csrfToken, "")
 }
 
 func (e *Engine) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
@@ -313,7 +313,7 @@ func (e *Engine) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 			clientLabel = cl.ClientName
 		}
 		e.mu.Unlock()
-		renderConsentHTML(w, http.StatusForbidden, profile, clientLabel, csrfToken, "Invalid approval key.")
+		renderConsentHTML(w, http.StatusForbidden, profile, clientLabel, consentFormActionPath(r), csrfToken, "Invalid approval key.")
 		return
 	}
 
@@ -847,11 +847,26 @@ func redirectOAuthError(w http.ResponseWriter, r *http.Request, redirectURI, cod
 	http.Redirect(w, r, u.String(), http.StatusFound)
 }
 
-func renderConsentHTML(w http.ResponseWriter, status int, profile, clientLabel, csrfToken, errMsg string) {
+func consentFormActionPath(r *http.Request) string {
+	if r != nil && r.URL != nil {
+		p := r.URL.Path
+		if strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") && !strings.ContainsAny(p, "\r\n\\") {
+			return p
+		}
+	}
+	return "/oauth/authorize"
+}
+
+func renderConsentHTML(w http.ResponseWriter, status int, profile, clientLabel, actionPath, csrfToken, errMsg string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+	// Omit form-action intentionally: browsers apply CSP3 form-action across
+	// post-submit 302 redirect chains, which blocks external OAuth callbacks
+	// (e.g. oauth-redirect.googleusercontent.com -> gemini.google.com, chatgpt.com).
+	// Form submission target is pinned via explicit relative action + base-uri 'none',
+	// and redirect targets are strictly allowlisted server-side.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(status)
 
@@ -874,7 +889,7 @@ button{flex:1;padding:10px;border-radius:6px;border:1px solid #222;cursor:pointe
 <h2>WebJjonku MCP Authorization</h2>
 <p>Profile: <strong>%s</strong><br>Client: <strong>%s</strong></p>
 %s
-<form method="POST">
+<form method="POST" action="%s">
 <input type="hidden" name="csrf_token" value="%s">
 <label for="key">Approval Key (printed by <code>webjjonku up</code>)</label>
 <input id="key" name="approval_key" type="password" autocomplete="off" required>
@@ -885,6 +900,7 @@ button{flex:1;padding:10px;border-radius:6px;border:1px solid #222;cursor:pointe
 		html.EscapeString(profile),
 		html.EscapeString(clientLabel),
 		errBlock,
+		html.EscapeString(actionPath),
 		html.EscapeString(csrfToken),
 	)
 	_, _ = w.Write([]byte(page))

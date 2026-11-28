@@ -37,7 +37,7 @@ Each profile (`default`, `work`, `personal`, etc.) runs at most one local Hub pr
 - Pure stdlib cryptography (`crypto/sha256`, `crypto/rand`, `crypto/subtle`); zero `scrypt` or `golang.org/x/crypto` dependency.
 - Implements RFC 9728 (including root-level sub-path forwarding `/.well-known/oauth-protected-resource<basePath>/mcp`), RFC 8414, RFC 7591 (DCR), RFC 7636 (PKCE `S256`), RFC 8707 (resource binding), RFC 7009 (`/oauth/revoke`), and RFC 9700 (refresh-token family replay revocation).
 - Redirect URI allowlist covers Google Gemini Web (`oauth-redirect*.googleusercontent.com`, `vertexaisearch.cloud.google.com`), ChatGPT Web (`chatgpt.com`, `chat.openai.com`), loopback HTTP, and `auth.extraRedirectHosts`.
-- Consent page uses a persistent `wjk_...` approval key (or pinned static key), exact-origin CSP `form-action`, and `csrf_token` protection.
+- Consent page uses a persistent `wjk_...` approval key (or pinned static key), strict CSP (`default-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`, intentionally omitting `form-action` so browsers allow post-submit OAuth callback redirects), an explicit relative form `action`, and `csrf_token` protection.
 
 ---
 

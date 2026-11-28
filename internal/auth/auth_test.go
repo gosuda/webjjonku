@@ -157,9 +157,21 @@ func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 		"scope":                 {"mcp:tools offline_access"},
 	}
 	recGet := httptest.NewRecorder()
-	eng.ServeAuthorize(recGet, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authParams.Encode(), nil))
+	eng.ServeAuthorize(recGet, httptest.NewRequest(http.MethodGet, "/jjonku/work/oauth/authorize?"+authParams.Encode(), nil))
 	if recGet.Code != http.StatusOK {
 		t.Fatalf("authorize GET failed: %d %s", recGet.Code, recGet.Body.String())
+	}
+	csp := recGet.Header().Get("Content-Security-Policy")
+	if strings.Contains(csp, "form-action") {
+		t.Fatalf("consent CSP must omit form-action so browsers follow external OAuth 302 redirects: %q", csp)
+	}
+	for _, wantDirective := range []string{"default-src 'none'", "base-uri 'none'", "frame-ancestors 'none'"} {
+		if !strings.Contains(csp, wantDirective) {
+			t.Fatalf("consent CSP %q missing %q", csp, wantDirective)
+		}
+	}
+	if !strings.Contains(recGet.Body.String(), `<form method="POST" action="/jjonku/work/oauth/authorize">`) {
+		t.Fatalf("consent form missing explicit relative action path: %s", recGet.Body.String())
 	}
 	m := csrfInputRE.FindStringSubmatch(recGet.Body.String())
 	if len(m) < 2 {
@@ -169,11 +181,14 @@ func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 	// Wrong key -> 403
 	badForm := url.Values{"csrf_token": {m[1]}, "action": {"approve"}, "approval_key": {"wrong"}}
 	recBadPost := httptest.NewRecorder()
-	reqBad := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(badForm.Encode()))
+	reqBad := httptest.NewRequest(http.MethodPost, "/jjonku/work/oauth/authorize", strings.NewReader(badForm.Encode()))
 	reqBad.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	eng.ServeAuthorize(recBadPost, reqBad)
 	if recBadPost.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on wrong approval key, got %d", recBadPost.Code)
+	}
+	if badCSP := recBadPost.Header().Get("Content-Security-Policy"); strings.Contains(badCSP, "form-action") {
+		t.Fatalf("403 consent CSP must omit form-action: %q", badCSP)
 	}
 
 	// Correct approval key -> 302 with code
