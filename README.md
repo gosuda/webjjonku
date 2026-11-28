@@ -191,7 +191,7 @@ CGO_ENABLED=0 go test -tags e2e -count=1 ./tests/e2e
 
 Reproducible release artifacts can be built and verified locally with [scripts/repro-build.sh](scripts/repro-build.sh) and [scripts/verify-repro.sh](scripts/verify-repro.sh). After changing Go module dependencies, run `go generate ./internal/licenses` so the embedded license bundle stays in sync.
 
-Pull requests are welcome — run the test suite above and include targeted tests for behavioral changes.
+Pull requests are welcome. Run the test suite above and include targeted tests for behavioral changes.
 
 ## License
 
