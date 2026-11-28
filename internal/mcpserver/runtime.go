@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	defaultServerVersion = "0.2.0"
+	defaultServerVersion = "0.4.0"
 	defaultProfileName   = "default"
 	nativeToolCount      = 32
 )
@@ -52,7 +52,7 @@ type RuntimeOptions struct {
 	ConfigDir       string
 	Profile         string
 	Config          *config.Config // if nil, loaded via config.Load(ConfigDir)
-	Version         string         // default "0.2.0"
+	Version         string         // default "0.4.0"
 	OnServerRebuilt func(*mcp.Server)
 	OnSSEEvent      func(eventType string, payload any)
 	Logger          *zerolog.Logger
@@ -89,10 +89,10 @@ type Runtime struct {
 
 	lastAuditErrMsg string
 	activeRoot      string
-	forceReadOnly bool
-	schemaCache   *mcp.SchemaCache
-	server        atomic.Pointer[mcp.Server]
-	closed        bool
+	forceReadOnly   bool
+	schemaCache     *mcp.SchemaCache
+	server          atomic.Pointer[mcp.Server]
+	closed          bool
 }
 
 // NewRuntime initializes all singleton M1-M4 managers and builds the initial

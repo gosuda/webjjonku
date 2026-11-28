@@ -13,7 +13,7 @@ import (
 )
 
 // Version is the application version reported by the CLI and MCP server.
-var Version = "0.2.0"
+var Version = "0.4.0"
 
 // Commit is the VCS revision injected at build time via ldflags.
 var Commit = "dev"

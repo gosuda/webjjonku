@@ -611,13 +611,13 @@ func (h *Hub) handleAttach(conn net.Conn, reader *bufio.Reader, req *AttachReque
 			h.runtime.OnWorkspaceSwitch(h.ctx, active)
 		}
 		h.broadcast(Event{
-			Time:       time.Now().UTC(),
-			Level:      "info",
-			Kind:       "detach",
-			Workspace:  mt.Root,
-			TargetPath: mt.Root,
+			Time:        time.Now().UTC(),
+			Level:       "info",
+			Kind:        "detach",
+			Workspace:   mt.Root,
+			TargetPath:  mt.Root,
 			TargetExtra: mt.Alias,
-			Summary:    fmt.Sprintf("detached [%s] %s", mt.Alias, mt.Root),
+			Summary:     fmt.Sprintf("detached [%s] %s", mt.Alias, mt.Root),
 		})
 	}()
 
