@@ -859,6 +859,8 @@ func runGitCmd(t *testing.T, dir string, args ...string) {
 func initGitRepo(t *testing.T, dir string, initialFiles map[string]string) {
 	t.Helper()
 	runGitCmd(t, dir, "init")
+	runGitCmd(t, dir, "config", "user.name", "Test User")
+	runGitCmd(t, dir, "config", "user.email", "test@example.com")
 	for rel, content := range initialFiles {
 		full := filepath.Join(dir, rel)
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {

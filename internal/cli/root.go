@@ -13,7 +13,7 @@ import (
 )
 
 // Version is the application version reported by the CLI and MCP server.
-var Version = "0.4.0"
+var Version = "0.4.1"
 
 // Commit is the VCS revision injected at build time via ldflags.
 var Commit = "dev"
@@ -68,6 +68,7 @@ func NewRootCmd() *cobra.Command {
 	rootCmd.AddCommand(newConfigCmd(flags))
 	rootCmd.AddCommand(newDoctorCmd(flags))
 	rootCmd.AddCommand(newFailuresCmd(flags))
+	rootCmd.AddCommand(newLicenseCmd(flags))
 	rootCmd.AddCommand(newRelayCmd(flags))
 
 	return rootCmd

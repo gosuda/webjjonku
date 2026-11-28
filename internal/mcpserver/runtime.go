@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	defaultServerVersion = "0.4.0"
+	defaultServerVersion = "0.4.1"
 	defaultProfileName   = "default"
 	nativeToolCount      = 32
 )
@@ -52,7 +52,7 @@ type RuntimeOptions struct {
 	ConfigDir       string
 	Profile         string
 	Config          *config.Config // if nil, loaded via config.Load(ConfigDir)
-	Version         string         // default "0.4.0"
+	Version         string         // default "0.4.1"
 	OnServerRebuilt func(*mcp.Server)
 	OnSSEEvent      func(eventType string, payload any)
 	Logger          *zerolog.Logger
