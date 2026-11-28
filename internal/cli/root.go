@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -12,11 +13,34 @@ import (
 	"gosuda.org/webjjonku/internal/hub"
 )
 
-// Version is the application version reported by the CLI and MCP server.
-var Version = "0.4.1"
+// Version is the application version injected at build time via ldflags.
+// When not injected externally, init resolves it from Go module build info or falls back to "dev".
+var Version = "dev"
 
 // Commit is the VCS revision injected at build time via ldflags.
 var Commit = "dev"
+
+func init() {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return
+	}
+	if (Version == "" || Version == "dev") && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		Version = strings.TrimPrefix(bi.Main.Version, "v")
+	}
+	if Commit == "" || Commit == "dev" {
+		for _, setting := range bi.Settings {
+			if setting.Key == "vcs.revision" && setting.Value != "" {
+				rev := setting.Value
+				if len(rev) > 7 {
+					rev = rev[:7]
+				}
+				Commit = rev
+				break
+			}
+		}
+	}
+}
 
 // cliFlags holds global persistent flag values scoped to a single NewRootCmd instance.
 type cliFlags struct {

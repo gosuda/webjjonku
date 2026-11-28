@@ -1,0 +1,442 @@
+name: Release (SLSA v1.0 L2)
+
+# A tag push v* builds reproducible webjjonku binaries across all supported
+# OS/Arch targets via scripts/repro-build.sh, packages deterministic archives
+# with embedded and bundled licenses, generates signed SLSA v1.0 Build
+# Provenance (Level 2) via GitHub Artifact Attestations, verifies every asset
+# both online and against the exported Sigstore bundle, and publishes the
+# GitHub Release with direct attestation links.
+#
+# Pull requests touching the release pipeline and manual workflow_dispatch
+# runs execute every build, verification, and attestation check as a dry run
+# without publishing a release.
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/repro-build.sh
+      - scripts/verify-repro.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  verify:
+    name: Verify tests and reproducibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release tag format
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          echo "Verified release tag: $GITHUB_REF_NAME"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: Check zero em-dashes
+        run: |
+          python3 -c '
+          import os, sys
+          hits = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", ".agents", "dist")]
+              for f in files:
+                  p = os.path.join(root, f)
+                  try:
+                      text = open(p, encoding="utf-8").read()
+                  except Exception:
+                      continue
+                  for i, line in enumerate(text.splitlines(), 1):
+                      if "\u2014" in line:
+                          hits.append(f"{p}:{i}: {line}")
+          if hits:
+              print("\n".join(hits))
+              sys.exit(1)
+          '
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Pure Go tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+
+      - name: Race detector tests
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+
+      - name: E2E tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test -tags e2e -count=1 ./tests/e2e
+
+      - name: Verify bit-for-bit reproducible build
+        run: |
+          set -euo pipefail
+          GOOS=linux GOARCH=amd64 ./scripts/verify-repro.sh ./cmd/webjjonku
+
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, want_arch: "GOAMD64=v2" }
+          - { goos: linux, goarch: arm64, want_arch: "GOARM64=v8.0" }
+          - { goos: darwin, goarch: amd64, want_arch: "GOAMD64=v1" }
+          - { goos: darwin, goarch: arm64, want_arch: "GOARM64=v8.4" }
+          - { goos: windows, goarch: amd64, want_arch: "GOAMD64=v2" }
+          - { goos: windows, goarch: arm64, want_arch: "GOARM64=v8.1" }
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      WANT_ARCH: ${{ matrix.want_arch }}
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build and package reproducible archive
+        run: |
+          set -euo pipefail
+          target="${GOOS}-${GOARCH}"
+          name="webjjonku-${GITHUB_REF_NAME}-${target}"
+          [ "$GITHUB_REF_TYPE" = tag ] || name="webjjonku-dryrun-${target}"
+          exe="webjjonku"
+          [ "$GOOS" = windows ] && exe="webjjonku.exe"
+
+          mkdir -p "dist/$name"
+          ./scripts/repro-build.sh "dist/$name/$exe" ./cmd/webjjonku
+
+          # Verify Go BuildInfo stamped exact micro-architecture and clean tag version.
+          version=$(go version -m "dist/$name/$exe" | awk '$1 == "mod" { print $3 }')
+          arch_setting=$(go version -m "dist/$name/$exe" | awk '$1 == "build" && $2 ~ /^GO(AMD64|ARM64)=/ { print $2 }')
+          echo "module version: $version"
+          echo "arch setting:   $arch_setting"
+          if [ "$arch_setting" != "$WANT_ARCH" ]; then
+            echo "arch setting $arch_setting differs from expected $WANT_ARCH" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "module version $version differs from tag $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+
+          # Smoke-test native host binary (linux/amd64).
+          if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "$GOOS/$GOARCH" ]; then
+            ver_out=$("dist/$name/$exe" --version)
+            echo "CLI version:    $ver_out"
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              expected_ver="${GITHUB_REF_NAME#v}"
+              grep -Fq "webjjonku version ${expected_ver} (" <<<"$ver_out"
+            fi
+            lic_out=$("dist/$name/$exe" license --list)
+            grep -Fq "gosuda.org/webjjonku" <<<"$lic_out"
+            grep -Fq "std" <<<"$lic_out"
+          fi
+
+          cp LICENSE README.md THIRD_PARTY_LICENSES.txt "dist/$name/"
+
+          # Deterministic archive packaging pinned to the commit timestamp.
+          source_date_epoch=$(git log -1 --format=%ct HEAD)
+          find "dist/$name" -exec touch -h -d "@${source_date_epoch}" {} +
+
+          cd dist
+          if [ "$GOOS" = windows ]; then
+            TZ=UTC zip -X -q -r "$name.zip" "$name"
+          else
+            tar --sort=name \
+              --mtime="@${source_date_epoch}" \
+              --owner=0 --group=0 --numeric-owner \
+              -cf - "$name" | gzip -n > "$name.tar.gz"
+          fi
+          rm -rf "$name"
+          ls -lh .
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 14
+
+  attest:
+    name: Generate SLSA v1.0 L2 provenance attestation
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      attestation-url: ${{ steps.attest.outputs.attestation-url }}
+      attestation-id: ${{ steps.attest.outputs.attestation-id }}
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum -- webjjonku-* > SHA256SUMS
+          cat SHA256SUMS
+
+      # A pull request from a fork has no OIDC token, so skip attestation there.
+      - name: Attest SLSA v1.0 Build Provenance
+        id: attest
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/webjjonku-*
+            dist/SHA256SUMS
+
+      - name: Stage checksums and Sigstore bundle
+        if: steps.attest.outcome == 'success'
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+          ATTESTATION_ID: ${{ steps.attest.outputs.attestation-id }}
+        run: |
+          set -euo pipefail
+          test -n "$ATTESTATION_URL"
+          test -f "$BUNDLE"
+          bundle_name="webjjonku-dryrun.sigstore.json"
+          [ "$GITHUB_REF_TYPE" = tag ] && bundle_name="webjjonku-${GITHUB_REF_NAME}.sigstore.json"
+          mkdir -p meta
+          cp dist/SHA256SUMS meta/SHA256SUMS
+          cp "$BUNDLE" "meta/$bundle_name"
+          echo "Attestation ID:  $ATTESTATION_ID"
+          echo "Attestation URL: $ATTESTATION_URL"
+          echo "Bundle file:     $bundle_name"
+
+      - name: Upload checksums and Sigstore bundle
+        if: steps.attest.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-metadata
+          path: meta/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 14
+
+  publish:
+    name: Verify SLSA attestation and publish GitHub Release
+    needs: [verify, build, attest]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Download checksums and Sigstore bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-metadata
+          path: dist
+
+      - name: Verify checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+
+      - name: Verify SLSA v1.0 L2 provenance (online API and offline bundle)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundle="dist/webjjonku-dryrun.sigstore.json"
+          [ "$GITHUB_REF_TYPE" = tag ] && bundle="dist/webjjonku-${GITHUB_REF_NAME}.sigstore.json"
+          test -f "$bundle"
+
+          subjects=(dist/webjjonku-*.tar.gz dist/webjjonku-*.zip dist/SHA256SUMS)
+          test "${#subjects[@]}" -eq 7
+          for asset in "${subjects[@]}"; do
+            echo "Verifying online attestation for $asset ..."
+            gh attestation verify "$asset" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --source-digest "$GITHUB_SHA" \
+              --predicate-type "https://slsa.dev/provenance/v1" \
+              --deny-self-hosted-runners
+
+            echo "Verifying offline bundle for $asset ..."
+            gh attestation verify "$asset" \
+              --bundle "$bundle" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --source-digest "$GITHUB_SHA" \
+              --predicate-type "https://slsa.dev/provenance/v1" \
+              --deny-self-hosted-runners
+          done
+
+      - name: Publish GitHub Release with Attestation link
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION_URL: ${{ needs.attest.outputs.attestation-url }}
+          ATTESTATION_ID: ${{ needs.attest.outputs.attestation-id }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          bundle_name="webjjonku-${tag}.sigstore.json"
+          test -n "$ATTESTATION_URL"
+
+          # Verify the pushed tag resolves to the exact commit built in this run.
+          ref_info="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha')"
+          ref_type="${ref_info%% *}"
+          ref_sha="${ref_info##* }"
+          if [ "$ref_type" = "tag" ]; then
+            ref_info="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$ref_sha" --jq '.object.type + " " + .object.sha')"
+            ref_type="${ref_info%% *}"
+            ref_sha="${ref_info##* }"
+          fi
+          if [ "$ref_type" != "commit" ] || [ "$ref_sha" != "$GITHUB_SHA" ]; then
+            echo "Tag $tag resolves to $ref_type $ref_sha, expected commit $GITHUB_SHA" >&2
+            exit 1
+          fi
+
+          generated_notes="$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$tag" \
+            --jq '.body' || true)"
+
+          {
+            cat <<EOF
+          ## Supply Chain Security (SLSA v1.0 Build Level 2)
+
+          All release archives and \`SHA256SUMS\` were built reproducibly on GitHub-hosted runners using \`scripts/repro-build.sh\` and attested with signed SLSA v1.0 Build Provenance.
+
+          - **GitHub Attestation**: [View Attestation #${ATTESTATION_ID}](${ATTESTATION_URL})
+          - **Repository Attestations**: https://github.com/${GITHUB_REPOSITORY}/attestations
+          - **Offline Sigstore Bundle**: \`${bundle_name}\` (attached to this release)
+          - **Predicate Type**: \`https://slsa.dev/provenance/v1\`
+
+          ### Verify Downloaded Release Assets
+
+          Online verification via GitHub Attestations:
+
+          \`\`\`bash
+          gh attestation verify webjjonku-${tag}-<os>-<arch>.tar.gz \\
+            --repo ${GITHUB_REPOSITORY} \\
+            --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml \\
+            --source-ref refs/tags/${tag} \\
+            --predicate-type https://slsa.dev/provenance/v1 \\
+            --deny-self-hosted-runners
+          \`\`\`
+
+          Offline verification with the attached Sigstore bundle:
+
+          \`\`\`bash
+          gh attestation verify webjjonku-${tag}-<os>-<arch>.tar.gz \\
+            --bundle ${bundle_name} \\
+            --repo ${GITHUB_REPOSITORY} \\
+            --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml \\
+            --source-ref refs/tags/${tag} \\
+            --predicate-type https://slsa.dev/provenance/v1 \\
+            --deny-self-hosted-runners
+          \`\`\`
+
+          ### Reproducible Build Verification
+
+          \`\`\`bash
+          git checkout ${tag}
+          GOOS=linux GOARCH=amd64 ./scripts/verify-repro.sh ./cmd/webjjonku
+          \`\`\`
+
+          ## Embedded Licenses
+
+          Every binary embeds the project MIT license, Go standard library notices (\`LICENSE\`, \`PATENTS\`, and \`std/vendor\`), and all transitive Go module licenses. Run \`webjjonku license --list\` or \`webjjonku license\` to inspect them, or read \`THIRD_PARTY_LICENSES.txt\` inside the release archive.
+          EOF
+            if [ -n "$generated_notes" ]; then
+              printf '\n%s\n' "$generated_notes"
+            fi
+          } > release-notes.md
+
+          flags=()
+          case "$tag" in *-*) flags+=(--prerelease) ;; esac
+
+          gh release create "$tag" \
+            --verify-tag \
+            --title "$tag" \
+            --notes-file release-notes.md \
+            "${flags[@]}" \
+            dist/*

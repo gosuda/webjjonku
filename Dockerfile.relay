@@ -13,12 +13,12 @@ COPY internal/ ./internal/
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.4.1
+ARG VERSION=dev
 ARG COMMIT=dev
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath \
-    -ldflags="-s -w -X gosuda.org/webjjonku/internal/cli.Version=${VERSION} -X gosuda.org/webjjonku/internal/cli.Commit=${COMMIT}" \
+    go build -mod=readonly -pgo=off -trimpath -compiler=gc -buildvcs=false \
+    -ldflags="-s -w -buildid= -X gosuda.org/webjjonku/internal/cli.Version=${VERSION} -X gosuda.org/webjjonku/internal/cli.Commit=${COMMIT}" \
     -o /out/webjjonku ./cmd/webjjonku
 
 FROM gcr.io/distroless/static-debian12:nonroot
