@@ -319,51 +319,27 @@ func TestBuildAgentBriefForceReadOnlyToggle(t *testing.T) {
 	}
 }
 
-// Property: GemPromptEN and GemPromptKO provide complete Web Gemini instructions with zero
-// em-dashes, zero reference mentions, and plain natural Korean without banned AI-tell patterns.
-// Fault detected: Em-dash leak, reference mention, or Korean translationese/banned constructs.
+// Property: GemPromptEN provides complete English Web MCP instructions with zero
+// em-dashes and zero non-ASCII Korean text, including Hashline v2 directives.
+// Fault detected: Em-dash leak, non-English prompt drift, or missing core directives.
 func TestGemPromptsCompliance(t *testing.T) {
 	t.Parallel()
 
 	en := GemPromptEN()
-	ko := GemPromptKO()
-
-	for lang, txt := range map[string]string{"en": en, "ko": ko} {
-		if strings.TrimSpace(txt) == "" {
-			t.Fatalf("%s Gem prompt empty", lang)
-		}
-		if strings.Contains(txt, "\u2014") {
-			t.Errorf("%s Gem prompt contains forbidden em-dash", lang)
-		}
-		for _, tok := range []string{"get_agent_brief", ProjectDocSeparator, "edit", "write_file", "exec_command", "write_stdin", "skills_read"} {
-			if !strings.Contains(txt, tok) {
-				t.Errorf("%s Gem prompt missing %q", lang, tok)
-			}
-		}
+	if strings.TrimSpace(en) == "" {
+		t.Fatal("GemPromptEN empty")
 	}
-
-	// Korean prose checks per humanizer-korean-plain (banned constructs & common translationese).
-	bannedKorean := []string{
-		"가 아니라",
-		"이 아니라",
-		"뿐만 아니라",
-		"라기보다는",
-		"되어지",
-		"보여지",
-		"진행합니다",
-		"수행합니다",
-		"상황에 따라 다릅니다",
-		"장단점이 있습니다",
+	if strings.Contains(en, "\u2014") {
+		t.Error("GemPromptEN contains forbidden em-dash")
 	}
-	for _, bad := range bannedKorean {
-		if strings.Contains(ko, bad) {
-			t.Errorf("GemPromptKO contains banned Korean style pattern %q", bad)
+	hangulRE := regexp.MustCompile(`[\x{AC00}-\x{D7A3}]`)
+	if hangulRE.MatchString(en) {
+		t.Error("GemPromptEN must remain English-only")
+	}
+	for _, tok := range []string{"get_agent_brief", ProjectDocSeparator, "edit", "write_file", "exec_command", "write_stdin", "skills_read", "PUT N.=M:", "PUT N*:", "CUT N.=M [@name]", "list_projects"} {
+		if !strings.Contains(en, tok) {
+			t.Errorf("GemPromptEN missing %q", tok)
 		}
-	}
-	// Check there are no Korean slash-paired words (e.g., "읽기/쓰기", "확인/검토").
-	koreanSlash := regexp.MustCompile(`[가-힣]\s*/\s*[가-힣]`)
-	if m := koreanSlash.FindString(ko); m != "" {
-		t.Errorf("GemPromptKO contains forbidden Korean slash pairing %q", m)
 	}
 }
 

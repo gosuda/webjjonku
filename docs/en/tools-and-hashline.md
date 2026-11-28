@@ -70,16 +70,131 @@ This reference documents the MCP wire contract, all 32 native tools (Categories 
 
 ---
 
-## Hashline v2 patch syntax
+## Hashline v2 editing reference (agent guide)
+
+`edit` applies line-anchored patches against tracked file snapshots. It is designed so an AI agent never has to copy unchanged surrounding context lines, never silently overwrites concurrent changes, and can batch multi-hunk or cross-file refactors in a single tool call.
+
+### 1. Snapshot tags (`[PATH#4HEX]`)
+
+- Every `read_file` response begins with a header like `[internal/app/server.go#4A12]` where `4A12` is the 4-character uppercase hex tag computed from the lower 16 bits of `xxh32` over the file content (BOM-stripped, CRLF-normalized, trailing spaces/tabs per line ignored).
+- `grep` also seeds `EditStore` for matched lines, and every successful `edit` or `write_file` returns the updated `[PATH#NEWTAG]` so you can chain edits without re-reading the file.
+- Files up to `4 MiB` retain full snapshots for seen-line tracking and stale-tag recovery; files from `4 MiB` to `64 MiB` are tagged without retained snapshots; files over `64 MiB` are untagged.
+- On write, `edit` preserves the original file's UTF-8 BOM, CRLF vs LF line endings, and trailing newline style.
+- In multi-mount hubs, reference files outside the active root using their mount alias prefix, such as `[frontend/src/App.tsx#9C04]`.
+
+### 2. Patch envelope and coordinate rules
+
+- Envelopes `*** Begin Patch` and `*** End Patch` are optional (blank lines outside `+` payload rows act as separators). Including `*** Abort` cancels the entire patch cleanly without writing anything.
+- Start each target file with `[PATH#4HEX]`, followed by one or more directives (`PUT`, `CUT`, `REM`, `MV`).
+- **Original snapshot coordinates**: Every line number inside a `[PATH#4HEX]` section refers to the 1-based line numbers of that snapshot, even when you put multiple hunks in the same section.
+- **No partial overlap**: Two concrete range operations (`PUT` / `CUT`) in the same section must not partially overlap. (Exact duplicate range hunks coalesce to the last hunk with a warning.)
+- **Transactional staging**: Every section in a multi-file patch is parsed, validated, and staged in memory before any file is written atomically via `*os.Root`. If any section fails, nothing is written to disk.
+
+### 3. Payload line rules (`+` prefix)
+
+All inline-body commands end with a colon (`:`) and read payload lines immediately below the command header:
+
+1. **Prefix EVERY replacement or inserted line with `+`**. Everything after the single leading `+` is written verbatim (including tabs or leading spaces for indentation).
+2. **Blank lines** inside a replacement or insertion MUST be written as a bare `+` line. (A completely empty line with no `+` is treated as a separator between directives, not as a blank payload line.)
+3. **Literal `-` lines** (such as Markdown bullets `- item` or YAML list items) MUST be prefixed with `+`, written as `+- item`.
+4. **Never send unified-diff `-` deletion lines or unchanged context lines**. The anchor (`N.=M`, `<N`, `>N`, `N*`) already defines which lines are replaced or where lines are inserted.
+
+### 4. Complete operation catalog
+
+#### Inline-body commands (require trailing `:`, payload lines prefixed with `+`)
+
+| Command | Behavior |
+| --- | --- |
+| `PUT N:` | Replace single line `N`. If no `+` lines follow, deletes line `N`. |
+| `PUT N.=M:` | Replace inclusive lines `N` through `M` (lenient separators `N..M` and `N-M` are also accepted; prefer `N.=M`). Empty body deletes `N..M`. |
+| `PUT N*:` | Replace the syntactic block starting at line `N`. Empty body deletes the block. |
+| `PUT <N:` | Insert payload lines immediately before line `N` (requires at least one `+` line). |
+| `PUT >N:` | Insert payload lines immediately after line `N` (requires at least one `+` line). |
+| `PUT >N*:` | Insert payload lines immediately after the syntactic block starting at line `N`. |
+| `PUT >$:` | Append payload lines at end of file. |
+
+#### Bodyless commands (NO trailing `:`)
+
+| Command | Behavior |
+| --- | --- |
+| `CUT N.=M [@name]` | Delete inclusive lines `N..M` (or single line `CUT N [@name]`) and store them in the anonymous buffer or named register `@name`. |
+| `CUT N* [@name]` | Delete the syntactic block starting at line `N` and store it in the anonymous buffer or `@name`. |
+| `PUT <N [@name]` | Paste register before line `N`. Omit `@name` only when a single unconsumed anonymous `CUT` is pending in the same call. |
+| `PUT >N [@name]` | Paste register after line `N`. |
+| `PUT >N* [@name]` | Paste register after the syntactic block starting at line `N`. |
+| `PUT >$ [@name]` | Paste register at end of file. |
+| `PUT N.=M @name` | Replace lines `N..M` with `@name` (`@name` is mandatory for range pastes because omitting both `:` and `@name` is a parse error). |
+| `PUT N* @name` | Replace the syntactic block starting at line `N` with `@name` (`@name` is mandatory). |
+| `REM` | Delete the file. Takes no arguments and no `:`. May only be combined with bodyless `CUT` operations in the same section (for moving code out before deleting the file). |
+| `MV DEST` | Rename or move the file within the same workspace root (automatically creates missing parent directories). Wrap `DEST` in single or double quotes if it contains spaces. |
+
+### 5. Syntactic block anchors (`N*`)
+
+When you use `N*` (`PUT N*:`, `PUT >N*:`, `CUT N*`, `PUT N* @reg`), Hashline v2 resolves the inclusive end line automatically by file type:
+
+- **Go (`.go`)**: Parsed with `go/parser`; matches the widest AST construct starting at line `N` (`FuncDecl`, `GenDecl`, `TypeSpec`, `BlockStmt`, `IfStmt`, `ForStmt`, `RangeStmt`, `SwitchStmt`, `SelectStmt`, `CaseClause`, `CompositeLit`, `FuncLit`).
+- **Indentation languages (`.py`, `.pyi`, `.yaml`, `.yml`, `.nim`)**: Line `N` must open an indented block (trailing `:` in Python/Nim, or `:` / leading `-` in YAML) and spans through the last deeper-indented body line.
+- **Markdown (`.md`, `.mdx`)**: Line `N` must be a heading (`#`..`######`) and spans until the next heading of the same or higher level.
+- **Brace languages (JS, TS, Rust, C, C++, Java, etc.)**: Matches balanced `{ ... }` starting on line `N` (or Allman `{` on line `N+1`), skipping comments, strings, and Rust lifetimes.
+- If a block cannot be resolved unambiguously, `edit` fails closed and suggests using an explicit `PUT N.=M:` range.
+
+### 6. Clipboard registers (`@name` vs anonymous)
+
+- Register names match `@[A-Za-z0-9_-]{1,64}`.
+- **Named registers (`@name`)** persist across successful `edit` calls in the Hub session and are rolled back automatically if a patch fails.
+- **Anonymous buffer** (omitting `@name` on `CUT`) is scoped to a single `edit` call and rejects pasting if more than one anonymous `CUT` is unconsumed. Always use named `@name` registers when cutting multiple blocks or moving code across calls.
+
+### 7. Examples
+
+#### Multi-hunk edit inside one file
 
 ```text
 *** Begin Patch
-[main.go#4A12]
+[internal/app/server.go#4A12]
 PUT 10.=12:
-+func Hello() {
-+	fmt.Println("hello, webjjonku")
++func Hello(name string) string {
++	return "hello, " + name
 +}
+PUT >25:
++
++func Ready() bool { return true }
 *** End Patch
 ```
 
-Supported commands: `PUT N.=M:` (replace lines `N..M`), `PUT <N:` (insert before `N`), `PUT >N:` (insert after `N`), `PUT >$:` (append at EOF), `CUT N.=M [@name]`, `PUT <N @name` (paste register), `REM` (delete file), `MV DEST` (rename file).
+#### Cross-file block move and delete old file
+
+```text
+*** Begin Patch
+[internal/legacy/old.go#1F90]
+CUT 15* @migrated
+REM
+
+[internal/app/new.go#7C2B]
+PUT >$:
++
+PUT >$ @migrated
+*** End Patch
+```
+
+#### Editing Markdown bullets (literal `-` prefix)
+
+```text
+[README.md#B304]
+PUT >12:
++- First new item
++- Second new item
+```
+
+### 8. Provenance, unseen-line reveal, and stale-tag recovery
+
+- **Seen-line provenance**: `EditStore` tracks which lines you have observed via `read_file` or `grep`. If you try to edit unseen lines, `edit` rejects the write and reveals up to `40` unseen lines inline (when lines are at most `512` columns wide) while marking them seen so your immediate retry succeeds without an extra `read_file` call.
+- **Myers stale-tag recovery**: If a file changed on disk since `#4HEX` and the old snapshot is still retained, `edit` runs Myers diff recovery guarded by 5 mislanding checks:
+  1. Adjacent context match around anchored lines
+  2. Uniform line offset across all anchors in the section
+  3. Enclosing syntax construct preservation
+  4. Unshifted mislanding check (prevents accidental landing on identical duplicate code)
+  5. Post-edit syntax regression check (`go/parser` for `.go`, balanced delimiters for other languages)
+  - Bare `MV` or `REM` on a stale tag always rejects.
+  - If any guard fails, `edit` returns `TagMismatchError` containing the current `[PATH#ACTUAL]` tag and `+/-2` lines around your referenced anchors so you can retry cleanly.
+- **No-op loop protection**: Submitting the exact same no-op patch 3 times in a row triggers a hard stop to prevent infinite agent loops.
+- **Verify without re-reading**: Every successful `edit` returns `[PATH#NEWTAG]`, a compact diff preview, and inline LSP diagnostics. Use that response directly instead of calling `read_file` again.

@@ -397,9 +397,13 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 			},
 		},
 		{
-			Name:             "edit",
-			Title:            "Edit File (Hashline v2)",
-			Description:      "Hashline v2 patch engine: [PATH#4HEX] sections with PUT N.=M:, PUT <N:, PUT >N:, PUT >$:, CUT N.=M [@name], PUT <N @name, REM, MV DEST.",
+			Name:  "edit",
+			Title: "Edit File (Hashline v2)",
+			Description: "Edits existing files via Hashline v2 patches. Format: start each file section with `[PATH#4HEX]` (exact tag from latest read_file, grep, or edit; optional `*** Begin Patch` / `*** End Patch`), then one or more 1-based directives referencing that snapshot's line numbers. " +
+				"Directives with inline body end with `:` and EVERY payload line MUST start with `+` (blank line is bare `+`; literal `-` line is `+- ...`; never send unified-diff `-` or unchanged context lines): " +
+				"`PUT N:` or `PUT N.=M:` (replace line N or inclusive N..M; empty body deletes), `PUT N*:` (replace syntactic block starting at line N), `PUT <N:` (insert before N), `PUT >N:` (insert after N), `PUT >N*:` (insert after block at N), `PUT >$:` (append at EOF). " +
+				"Bodyless directives (NO trailing `:`): `CUT N.=M [@name]` or `CUT N* [@name]` (cut lines to anonymous buffer or named `@name` register), `PUT <N @name` / `PUT >N @name` / `PUT >N* @name` / `PUT >$ @name` / `PUT N.=M @name` / `PUT N* @name` (paste register; omit `@name` only for a single pending anonymous gap paste), `REM` (delete file), `MV DEST` (rename file; quote paths with spaces). " +
+				"Batch multiple non-overlapping edits and multiple `[PATH#4HEX]` sections in one call. Example:\n[main.go#4A12]\nPUT 10.=12:\n+func Hello() {\n+\tfmt.Println(\"hi\")\n+}",
 			ReadOnly:         false,
 			Idempotent:       false,
 			RequiresWrite:    true,
@@ -407,7 +411,11 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"input": map[string]any{"type": "string", "minLength": 1},
+					"input": map[string]any{
+						"type":        "string",
+						"minLength":   1,
+						"description": "Hashline v2 patch text containing one or more `[PATH#4HEX]` sections and directives (`PUT`, `CUT`, `REM`, `MV`). Prefix every replacement or inserted line with `+`.",
+					},
 				},
 				"required":             []string{"input"},
 				"additionalProperties": false,

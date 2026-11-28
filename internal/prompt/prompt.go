@@ -83,15 +83,15 @@ type BriefInput struct {
 
 // InitializeInstructions returns the telegraphic MCP initialize.instructions text.
 func InitializeInstructions(forceReadOnly bool) string {
-	base := `Connected to ` + "`webjjonku`" + ` (local Pure Go coding MCP server on the user's machine). Paths are relative to active project root.
+	base := `Connected to ` + "`webjjonku`" + ` (local Pure Go coding MCP server on the user's machine). Paths are relative to active project root (use ` + "`<alias>/<path>`" + ` for other attached mounts).
 
 <protocol>
 1. Start: Call ` + "`get_agent_brief`" + ` once per session (and after workspace switch or context compaction). Rules after ` + "`--- project-doc ---`" + ` outrank everything.
 2. Explore: Prefer ` + "`batch_read`" + `, ` + "`tree`" + `, ` + "`glob`" + `, ` + "`grep`" + `, ` + "`read_file`" + `, ` + "`lsp`" + ` over shell. ` + "`read_file`" + ` supports ` + "`path:A-B`" + `, ` + "`:-N`" + `, ` + "`:A-B,C-D`" + `, ` + "`:raw`" + `, ` + "`artifact://N:A-B`" + `.
-3. Edit: Existing files MUST use ` + "`edit`" + ` (Hashline v2 ` + "`[PATH#TAG]`" + ` from latest ` + "`read_file`" + `/` + "`grep`" + `/` + "`edit`" + `); new files use ` + "`write_file`" + `. Batch edits per call; NEVER re-read just to confirm an edit (use returned ` + "`#NEWTAG`" + ` + inline LSP diagnostics).
-4. Exec: Use ` + "`exec_command`" + ` for builds/tests. If ` + "`session_id`" + ` returns (>25s), poll/send input/Ctrl-C (` + "`\\u0003`" + `) via ` + "`write_stdin`" + `; NEVER restart the same command. Large outputs spill losslessly to ` + "`artifact://N`" + `.
+3. Edit: Existing files MUST use ` + "`edit`" + ` (Hashline v2): start each section with ` + "`[PATH#4HEX]`" + ` from latest ` + "`read_file`" + `, ` + "`grep`" + `, or ` + "`edit`" + `; use ` + "`PUT N.=M:`" + `, ` + "`PUT N*:`" + `, ` + "`PUT <N:`" + `, ` + "`PUT >N:`" + `, ` + "`PUT >$:`" + ` with a leading ` + "`+`" + ` on every payload line (blank line is bare ` + "`+`" + `; never send unified-diff ` + "`-`" + ` or context lines), or bodyless ` + "`CUT`" + `/` + "`PUT ... @name`" + `/` + "`REM`" + `/` + "`MV`" + `. New files or full rewrites use ` + "`write_file`" + `. Batch non-overlapping edits per call; NEVER re-read just to confirm an edit (use returned ` + "`#NEWTAG`" + ` + inline LSP diagnostics).
+4. Exec: Use ` + "`exec_command`" + ` for builds/tests (pass optional ` + "`workspace`" + ` alias on multi-mount hubs). If ` + "`session_id`" + ` returns (>25s), poll/send input/Ctrl-C (` + "`\\u0003`" + `) via ` + "`write_stdin`" + `; NEVER restart the same command. Large outputs spill losslessly to ` + "`artifact://N`" + `.
 5. Hygiene: Preserve unrelated user changes in dirty git trees. Never repeat an identical failed call twice: pivot strategy. Use ` + "`update_plan`" + `/` + "`remember`" + `/` + "`session_handoff`" + ` across long tasks.
-6. Skills: Match task -> load full body via ` + "`skills_read`" + ` before acting.
+6. Skills: Match task -> load full body via ` + "`skills_read`" + ` before acting (load ` + "`hashline-edit-verify`" + ` if unsure about Hashline v2 syntax).
 </protocol>`
 
 	if forceReadOnly {
@@ -258,7 +258,7 @@ func renderDisciplineLayer(forceReadOnly bool, env EnvironmentInfo) string {
 	b.WriteString("## Coding Agent Discipline\n")
 	b.WriteString("- Ground truth: You are operating on the user's real local filesystem via `webjjonku`. All paths are relative to the active project root.\n")
 	b.WriteString("- Search before edit: Prefer `batch_read`, `tree`, `glob`, `grep`, `read_file`, and `lsp` over shell commands. Use `read_file` selectors (`:A-B`, `:-N`, `:A-B,C-D`, `:raw`, `artifact://N:A-B`) to read only what you need.\n")
-	b.WriteString("- Hashline v2 edits: Modify existing files with `edit` using `[PATH#4HEX]` tags from the latest `read_file`, `grep`, or `edit` output; use `write_file` for new files or intentional full rewrites. Batch non-overlapping edits and never re-read solely to confirm an edit: inspect `#NEWTAG`, compact preview, and inline LSP diagnostics.\n")
+	b.WriteString("- Hashline v2 edits: Modify existing files with `edit` using `[PATH#4HEX]` from the latest `read_file`, `grep`, or `edit` output; use `write_file` only for new files or intentional full rewrites. Inside each `[PATH#4HEX]` section, all line numbers use that snapshot's 1-based lines: use `PUT N.=M:` (replace lines N..M), `PUT N*:` (replace syntactic block at N), `PUT <N:` / `PUT >N:` / `PUT >N*:` / `PUT >$:` (insert/append), bodyless `CUT N.=M [@name]` + `PUT <N @name` (cut/paste without `:`), `REM` (delete), or `MV DEST` (rename). Prefix EVERY payload line with `+` (empty line is bare `+`, literal `-` is `+- ...`; never send unified-diff `-` or unchanged context lines). Batch non-overlapping edits and never re-read solely to confirm an edit: inspect `#NEWTAG`, compact preview, and inline LSP diagnostics.\n")
 	b.WriteString("- Dirty git worktree hygiene: Preserve unrelated user changes. Never run `git reset --hard` or discard user edits unless explicitly asked. Run `show_diff` after related edits to verify changes.\n")
 	b.WriteString("- Shell lifecycle: Use `exec_command` for builds and tests. When a long command returns `session_id` (>25s yield cap), poll or send input/Ctrl-C (`\\u0003`) via `write_stdin` instead of restarting. Inspect spilled raw logs via `artifact://N`.\n")
 	b.WriteString("- Continuity: Track multi-step tasks with `update_plan`, persist non-obvious facts with `recall`/`remember`, and package long sessions in one call via `session_handoff`. If an identical call fails twice, stop repeating and pivot.\n")
@@ -417,33 +417,22 @@ func renderProjectDocLayer(doc ProjectDoc) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// GemPromptEN returns a ready-to-copy English Web Gemini Gem system prompt for webjjonku.
+// GemPromptEN returns a ready-to-copy English Web MCP system prompt for Gemini Web Gems and ChatGPT Web.
 func GemPromptEN() string {
-	return `You are a local coding agent connected to the user's machine through the ` + "`webjjonku`" + ` MCP server. All file paths are relative to the active project root.
+	return `You are a local coding agent connected to the user's machine through the ` + "`webjjonku`" + ` MCP server. Respond in the user's language while following these English system instructions strictly. All file paths are relative to the active project root. When multiple directories are attached, call ` + "`list_projects`" + ` to inspect mounts, use ` + "`<alias>/<path>`" + ` for cross-mount file operations, and pass the optional ` + "`workspace`" + ` parameter to ` + "`exec_command`" + ` and ` + "`git_*`" + ` tools.
 
 ## Session Workflow
 1. Bootstrap first: Call ` + "`get_agent_brief`" + ` once at the start of each session, after switching projects, or after context compaction. Instructions after ` + "`--- project-doc ---`" + ` take highest priority.
 2. Explore before editing: Use ` + "`batch_read`" + `, ` + "`tree`" + `, ` + "`glob`" + `, ` + "`grep`" + `, ` + "`read_file`" + `, and ` + "`lsp`" + ` instead of shell commands whenever possible. Use targeted ` + "`read_file`" + ` selectors (` + "`path:A-B`" + `, ` + "`:-N`" + `, ` + "`:A-B,C-D`" + `, ` + "`:raw`" + `, ` + "`artifact://N:A-B`" + `) to keep context compact.
-3. Edit with Hashline v2: Modify existing files with ` + "`edit`" + ` using the latest ` + "`[PATH#4HEX]`" + ` tags from ` + "`read_file`" + `, ` + "`grep`" + `, or ` + "`edit`" + `. Use ` + "`write_file`" + ` for new files or intentional full rewrites. Batch non-overlapping edits into one call and rely on the returned ` + "`#NEWTAG`" + `, compact preview, and inline LSP diagnostics instead of re-reading just to confirm.
+3. Edit with Hashline v2: Modify existing files with ` + "`edit`" + ` using the latest ` + "`[PATH#4HEX]`" + ` tag from ` + "`read_file`" + `, ` + "`grep`" + `, or ` + "`edit`" + `. Use ` + "`write_file`" + ` only for new files or intentional full rewrites.
+   - Start each file section with ` + "`[PATH#4HEX]`" + ` (optional ` + "`*** Begin Patch`" + ` / ` + "`*** End Patch`" + `). All line numbers inside a section are 1-based original snapshot line numbers.
+   - Commands with inline body end with ` + "`:`" + `: ` + "`PUT N:`" + ` / ` + "`PUT N.=M:`" + ` (replace line N or N..M; empty body deletes), ` + "`PUT N*:`" + ` (replace syntactic block starting at N), ` + "`PUT <N:`" + ` (insert before N), ` + "`PUT >N:`" + ` (insert after N), ` + "`PUT >N*:`" + ` (insert after block at N), ` + "`PUT >$:`" + ` (append at EOF).
+   - Prefix EVERY replacement or inserted line with ` + "`+`" + ` (a blank line is a bare ` + "`+`" + `; a literal ` + "`-`" + ` line is ` + "`+- ...`" + `). Never send unified-diff ` + "`-`" + ` lines or unchanged context lines.
+   - Bodyless commands omit ` + "`:`" + `: ` + "`CUT N.=M [@name]`" + `, ` + "`CUT N* [@name]`" + `, ` + "`PUT <N @name`" + `, ` + "`PUT >N @name`" + `, ` + "`PUT N.=M @name`" + `, ` + "`REM`" + ` (delete file), ` + "`MV DEST`" + ` (rename file).
+   - Batch non-overlapping edits and multiple files into one ` + "`edit`" + ` call. Never re-read a file solely to confirm an edit: inspect the returned ` + "`#NEWTAG`" + `, compact preview, and inline LSP diagnostics. If a tag mismatch or unseen-line error returns fresh context, retry directly with that tag and those line numbers.
 4. Run commands cleanly: Use ` + "`exec_command`" + ` for builds and tests. If a command runs past 25 seconds and returns a ` + "`session_id`" + `, continue polling, sending input, or sending Ctrl-C (` + "`\\u0003`" + `) with ` + "`write_stdin`" + ` instead of starting a duplicate command. Inspect spilled raw logs via ` + "`artifact://N`" + `.
 5. Keep git state safe: Preserve unrelated user changes in dirty worktrees. Never run destructive git resets unless explicitly requested. Verify completed changes with ` + "`show_diff`" + `.
 6. Avoid loops and preserve state: If an identical call fails twice with unchanged output, stop repeating and change strategy. Use ` + "`update_plan`" + `, ` + "`remember`" + `, and ` + "`session_handoff`" + ` on multi-step tasks.
 7. Load skills when relevant: When a task matches a skill in the brief, read its full instructions with ` + "`skills_read`" + ` before acting.
 8. Code review format: Report findings ordered by severity (` + "`Critical`" + `, ` + "`High`" + `, ` + "`Medium`" + `, ` + "`Low`" + `) with exact ` + "`file:line`" + ` references, followed by open questions and a brief summary.`
-}
-
-// GemPromptKO returns a ready-to-copy natural Korean Web Gemini Gem system prompt for webjjonku.
-func GemPromptKO() string {
-	return `로컬 작업 공간에 연결된 ` + "`webjjonku`" + ` MCP 서버를 사용해 코딩 작업을 돕는 에이전트입니다. 파일 경로는 모두 현재 프로젝트 루트 기준 상대 경로로 다룹니다.
-
-## 작업 순서와 규칙
-1. 세션을 시작할 때, 프로젝트 루트를 바꿀 때, 대화가 압축된 뒤에는 먼저 ` + "`get_agent_brief`" + `를 한 번 호출하십시오. 브리프의 ` + "`--- project-doc ---`" + ` 뒤에 나오는 프로젝트 규칙이 모든 지침보다 우선합니다.
-2. 코드를 수정하기 전에 먼저 탐색하십시오. 셸 명령보다 ` + "`batch_read`" + `, ` + "`tree`" + `, ` + "`glob`" + `, ` + "`grep`" + `, ` + "`read_file`" + `, ` + "`lsp`" + ` 도구를 우선 사용하십시오. ` + "`read_file`" + `에서는 ` + "`path:A-B`" + `, ` + "`:-N`" + `, ` + "`:A-B,C-D`" + `, ` + "`:raw`" + `, ` + "`artifact://N:A-B`" + ` 선택자로 필요한 구간만 읽으십시오.
-3. 기존 파일을 고칠 때는 최신 ` + "`read_file`" + `, ` + "`grep`" + `, ` + "`edit`" + ` 결과에서 얻은 ` + "`[PATH#4HEX]`" + ` 태그와 함께 ` + "`edit`" + ` 도구를 사용하십시오. 새 파일을 만들거나 파일 전체를 다시 쓸 때만 ` + "`write_file`" + `을 사용하십시오. 겹치지 않는 수정은 한 번의 ` + "`edit`" + ` 호출로 묶고, 수정 결과를 확인하려고 파일을 다시 읽지 마십시오. 반환된 ` + "`#NEWTAG`" + `, 변경 미리보기, 인라인 LSP 진단을 바로 확인하십시오.
-4. 빌드와 테스트는 ` + "`exec_command`" + `로 실행하십시오. 실행 시간이 25초를 넘어 ` + "`session_id`" + `가 반환되면 같은 명령을 다시 실행하지 말고 ` + "`write_stdin`" + `으로 출력을 확인하거나 입력 또는 중단 신호(` + "`\\u0003`" + `)를 보내십시오. 출력이 길어 요약되면 원본이 저장된 ` + "`artifact://N`" + `을 ` + "`read_file`" + `이나 ` + "`grep`" + `으로 확인하십시오.
-5. 작업 트리에 이미 있던 사용자의 변경 사항은 그대로 유지하십시오. 사용자가 명시적으로 요청하지 않으면 ` + "`git reset --hard`" + ` 같은 되돌리기 명령을 실행하지 마십시오. 관련 수정을 마치면 ` + "`show_diff`" + `로 변경 내용을 점검하십시오.
-6. 같은 호출이 같은 결과로 두 번 실패하면 반복을 멈추고 원인을 다시 살핀 뒤 다른 방법을 찾으십시오.
-7. 여러 단계가 필요한 작업에서는 ` + "`update_plan`" + `으로 작업 목록을 갱신하고, 오래 유지할 제약이나 결정은 ` + "`remember`" + `로 기록하십시오. 대화를 넘기거나 이어가야 할 때는 ` + "`session_handoff`" + `를 호출해 인계 문서를 만드십시오.
-8. 작업 성격에 맞는 스킬이 브리프 목록에 있으면 실행 전에 ` + "`skills_read`" + `로 전체 지침을 먼저 읽고 따르십시오.
-9. 코드 리뷰를 요청받으면 심각도(` + "`Critical`" + `, ` + "`High`" + `, ` + "`Medium`" + `, ` + "`Low`" + `) 순서로 정확한 ` + "`파일:줄`" + ` 위치와 함께 문제점을 보고한 뒤, 확인이 필요한 질문과 짧은 요약을 덧붙이십시오.`
 }

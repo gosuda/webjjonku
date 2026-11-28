@@ -85,6 +85,7 @@ Full guides are available in English and Korean:
 | Topic | English | 한국어 |
 |-------|---------|--------|
 | Installation, Multi-Attach, profiles, and Web MCP setup | [Getting Started](docs/en/getting-started.md) | [시작하기](docs/ko/getting-started.md) |
+| Ready-to-copy Gemini Web and ChatGPT Web system prompts | [System Prompt Guide](docs/en/system-prompt.md) | [시스템 프롬프트 가이드](docs/ko/system-prompt.md) |
 | Hub architecture, 3-way auth, relay, and security guardrails | [Architecture and Security](docs/en/architecture-and-security.md) | [아키텍처 및 보안](docs/ko/architecture-and-security.md) |
 | 32 native tools, multi-mount routing, skills, and Hashline v2 | [Tools and Hashline v2 Reference](docs/en/tools-and-hashline.md) | [도구 및 Hashline v2 레퍼런스](docs/ko/tools-and-hashline.md) |
 | CLI subcommands, `config.json`, relay server, and `Dockerfile.relay` | [CLI and Relay Reference](docs/en/cli-and-relay.md) | [CLI 및 릴레이 레퍼런스](docs/ko/cli-and-relay.md) |
