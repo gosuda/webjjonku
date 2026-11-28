@@ -35,37 +35,21 @@ const (
 	discoveryProtocolVersion  = "9"
 )
 
-// RelayTLSMode indicates which tenant TLS termination mode matches the selected relay.
-type RelayTLSMode string
-
-const (
-	// TLSModeAutomaticLocal uses local-tls-v1 automatic CSR issuance via POST /v1/tenant-certificate.
-	TLSModeAutomaticLocal RelayTLSMode = "local-tls"
-	// TLSModeManualLocal uses operator-supplied --tls-cert / --tls-key files over local-tls-v1.
-	TLSModeManualLocal RelayTLSMode = "manual-local-tls"
-	// TLSModeKeyless terminates TLS 1.3 locally via portalite/keyless (transcript-bound /v1/sign).
-	TLSModeKeyless RelayTLSMode = "keyless-tls"
-)
-
-// SelectedRelay holds the resolved Portal relay URL and the compatible TLS mode.
-type SelectedRelay struct {
-	URL     string
-	TLSMode RelayTLSMode
-}
-
 type portalState struct {
 	SelectedRelay string    `json:"selectedRelay,omitempty"`
 	UpdatedAt     time.Time `json:"updatedAt,omitempty"`
 }
 
 type probeResult struct {
-	RelayURL    string
-	HostLen     int
-	TLSMode     RelayTLSMode
-	AutoApprove bool
-	RTT         time.Duration
-	Eligible    bool
-	Err         error
+	RelayURL         string
+	HostLen          int
+	AutoApprove      bool
+	RTT              time.Duration
+	Eligible         bool
+	HasLocalTLS      bool
+	IssuanceEnabled  bool
+	IssuanceDisabled bool
+	Err              error
 }
 
 type domainProbePayload struct {
@@ -90,45 +74,32 @@ type discoveryProbePayload struct {
 	} `json:"data"`
 }
 
-// SelectRelay resolves the Portal relay URL using Sticky + Discovery + Capability-aware Parallel Probe:
-//  1. If explicitRelay is non-empty, return it (probing /sdk/domain to select automatic Local TLS vs keyless).
+// SelectRelay resolves a Local TLS-capable Portal relay URL using Sticky +
+// Discovery + Capability-aware Parallel Probe:
+//  1. If explicitRelay is non-empty, return it directly.
 //  2. If state.json has a previously selected sticky relay, probe it first and reuse it
-//     if healthy & capable (preserving a stable hostname across restarts).
+//     if healthy & capable (preserving a stable 4th-level canonical hostname across restarts).
 //  3. Otherwise gather candidates (DefaultRelays + /discovery when candidates is unset),
-//     probe all in parallel, filter to Protocol 10 (+ local-tls-v1 when manualTLS is set),
-//     and rank by:
-//     Tier 1: automatic Local TLS (local-tls-v1 + tenant_certificate_issuance) > keyless TLS 1.3
-//     Tier 2: approval_mode == "auto" > "manual"
-//     Tier 3: lowest RTT (within 30ms tie window, shorter host length wins)
+//     probe all in parallel, filter strictly to Protocol 10 + local-tls-v1
+//     (+ tenant_certificate_issuance when automatic TLS is needed), and rank by:
+//     Tier 1: approval_mode == "auto" > "manual"
+//     Tier 2: lowest RTT (within 30ms tie window, shorter host length wins)
 //  4. Persist the chosen relay to state.json atomically with 0600 permissions.
 func SelectRelay(ctx context.Context, portalDir, explicitRelay string, manualTLS bool, candidates []string, httpClient *http.Client) (string, error) {
-	sel, err := selectRelayWithAvoid(ctx, portalDir, explicitRelay, manualTLS, candidates, nil, httpClient)
-	if err != nil {
-		return "", err
-	}
-	return sel.URL, nil
+	return selectRelayWithAvoid(ctx, portalDir, explicitRelay, manualTLS, candidates, nil, httpClient)
 }
 
-func selectRelayWithAvoid(ctx context.Context, portalDir, explicitRelay string, manualTLS bool, candidates, avoid []string, httpClient *http.Client) (SelectedRelay, error) {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: perRelayProbeTimeout}
-	}
-
+func selectRelayWithAvoid(ctx context.Context, portalDir, explicitRelay string, manualTLS bool, candidates, avoid []string, httpClient *http.Client) (string, error) {
 	if raw := strings.TrimSpace(explicitRelay); raw != "" {
 		norm, err := normalizeRelayURL(raw)
 		if err != nil {
-			return SelectedRelay{}, err
+			return "", err
 		}
-		if manualTLS {
-			return SelectedRelay{URL: norm, TLSMode: TLSModeManualLocal}, nil
-		}
-		res := probeRelay(ctx, httpClient, norm, false)
-		if res.Eligible {
-			return SelectedRelay{URL: norm, TLSMode: res.TLSMode}, nil
-		}
-		// If the explicit relay cannot be probed right now, default to keyless TLS
-		// (supported by all Protocol 10 relays) and let portalite surface exact connect errors.
-		return SelectedRelay{URL: norm, TLSMode: TLSModeKeyless}, nil
+		return norm, nil
+	}
+
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: perRelayProbeTimeout}
 	}
 
 	avoidSet := make(map[string]bool, len(avoid))
@@ -143,7 +114,7 @@ func selectRelayWithAvoid(ctx context.Context, portalDir, explicitRelay string, 
 	if st.SelectedRelay != "" && !avoidSet[st.SelectedRelay] {
 		res := probeRelay(ctx, httpClient, st.SelectedRelay, manualTLS)
 		if res.Eligible {
-			return SelectedRelay{URL: res.RelayURL, TLSMode: res.TLSMode}, nil
+			return res.RelayURL, nil
 		}
 	}
 
@@ -164,7 +135,7 @@ func selectRelayWithAvoid(ctx context.Context, portalDir, explicitRelay string, 
 		}
 	}
 	if len(normCandidates) == 0 {
-		return SelectedRelay{}, errors.New("portal: no candidate relays available")
+		return "", errors.New("portal: no candidate relays available")
 	}
 
 	probeTargets := normCandidates
@@ -182,28 +153,18 @@ func selectRelayWithAvoid(ctx context.Context, portalDir, explicitRelay string, 
 		}
 	}
 
-	eligible, lastErr := probeCandidatesParallel(ctx, httpClient, probeTargets, manualTLS)
+	results := probeCandidatesParallel(ctx, httpClient, probeTargets, manualTLS)
+	eligible := filterEligibleResults(results)
 	if len(eligible) == 0 && usedAvoidFilter {
-		// Fall back to full candidate list if every non-avoided relay was ineligible.
-		eligible, lastErr = probeCandidatesParallel(ctx, httpClient, normCandidates, manualTLS)
+		results = probeCandidatesParallel(ctx, httpClient, normCandidates, manualTLS)
+		eligible = filterEligibleResults(results)
 	}
 	if len(eligible) == 0 {
-		if lastErr != nil {
-			return SelectedRelay{}, fmt.Errorf("portal: no eligible relay found (%w)", lastErr)
-		}
-		if manualTLS {
-			return SelectedRelay{}, errors.New("portal: no eligible Local TLS relay found (requires protocol 10 and local-tls-v1)")
-		}
-		return SelectedRelay{}, errors.New("portal: no eligible Protocol 10 relay found")
+		return "", summarizeSelectionFailure(results, manualTLS)
 	}
 
 	sort.Slice(eligible, func(i, j int) bool {
 		a, b := eligible[i], eligible[j]
-		aLocal := a.TLSMode == TLSModeAutomaticLocal || a.TLSMode == TLSModeManualLocal
-		bLocal := b.TLSMode == TLSModeAutomaticLocal || b.TLSMode == TLSModeManualLocal
-		if aLocal != bLocal {
-			return aLocal
-		}
 		if a.AutoApprove != b.AutoApprove {
 			return a.AutoApprove
 		}
@@ -220,18 +181,15 @@ func selectRelayWithAvoid(ctx context.Context, portalDir, explicitRelay string, 
 		return a.RelayURL < b.RelayURL
 	})
 
-	chosen := SelectedRelay{
-		URL:     eligible[0].RelayURL,
-		TLSMode: eligible[0].TLSMode,
-	}
+	chosen := eligible[0].RelayURL
 	_ = savePortalState(statePath, portalState{
-		SelectedRelay: chosen.URL,
+		SelectedRelay: chosen,
 		UpdatedAt:     time.Now().UTC(),
 	})
 	return chosen, nil
 }
 
-func probeCandidatesParallel(ctx context.Context, httpClient *http.Client, targets []string, manualTLS bool) ([]probeResult, error) {
+func probeCandidatesParallel(ctx context.Context, httpClient *http.Client, targets []string, manualTLS bool) []probeResult {
 	probeCtx, cancel := context.WithTimeout(ctx, overallProbeTimeout)
 	defer cancel()
 
@@ -245,17 +203,48 @@ func probeCandidatesParallel(ctx context.Context, httpClient *http.Client, targe
 		}(i, relayURL)
 	}
 	wg.Wait()
+	return results
+}
 
+func filterEligibleResults(results []probeResult) []probeResult {
 	eligible := make([]probeResult, 0, len(results))
-	var lastErr error
 	for _, r := range results {
 		if r.Eligible {
 			eligible = append(eligible, r)
-		} else if r.Err != nil {
+		}
+	}
+	return eligible
+}
+
+func summarizeSelectionFailure(results []probeResult, manualTLS bool) error {
+	probed := len(results)
+	localTLSCount := 0
+	issuanceCount := 0
+	var lastErr error
+	for _, r := range results {
+		if r.HasLocalTLS {
+			localTLSCount++
+		}
+		if r.IssuanceEnabled {
+			issuanceCount++
+		}
+		if r.Err != nil {
 			lastErr = r.Err
 		}
 	}
-	return eligible, lastErr
+	if !manualTLS && localTLSCount > 0 && issuanceCount == 0 {
+		return fmt.Errorf(
+			"portal: no eligible Local TLS relay found after probing %d relays (%d advertise %s, 0 enable tenant_certificate_issuance); pass --tunnel portal=<url> for a relay with TENANT_CERTIFICATES=true or provide --tunnel-opt portal.tls-cert=... --tunnel-opt portal.tls-key=...",
+			probed, localTLSCount, requiredLocalTLSNamespace,
+		)
+	}
+	if lastErr != nil {
+		return fmt.Errorf("portal: no eligible Local TLS relay found after probing %d relays (%w)", probed, lastErr)
+	}
+	if manualTLS {
+		return fmt.Errorf("portal: no eligible Local TLS relay found after probing %d relays (requires protocol %s and %s)", probed, requiredPortalProtocol, requiredLocalTLSNamespace)
+	}
+	return fmt.Errorf("portal: no eligible Local TLS relay found after probing %d relays (requires protocol %s, %s, and tenant_certificate_issuance)", probed, requiredPortalProtocol, requiredLocalTLSNamespace)
 }
 
 func dedupeNormalizedRelays(raw []string) []string {
@@ -441,17 +430,19 @@ func probeRelay(ctx context.Context, client *http.Client, relayURL string, manua
 		return res
 	}
 
-	hasLocalTLS := slices.Contains(d.Namespaces, requiredLocalTLSNamespace)
-	if manualTLS {
-		if !hasLocalTLS {
-			res.Err = fmt.Errorf("relay %s does not advertise %s", relayURL, requiredLocalTLSNamespace)
-			return res
-		}
-		res.TLSMode = TLSModeManualLocal
-	} else if hasLocalTLS && d.TenantCertificateIssuance != nil && *d.TenantCertificateIssuance {
-		res.TLSMode = TLSModeAutomaticLocal
-	} else {
-		res.TLSMode = TLSModeKeyless
+	res.HasLocalTLS = slices.Contains(d.Namespaces, requiredLocalTLSNamespace)
+	if d.TenantCertificateIssuance != nil {
+		res.IssuanceEnabled = *d.TenantCertificateIssuance
+		res.IssuanceDisabled = !*d.TenantCertificateIssuance
+	}
+
+	if !res.HasLocalTLS {
+		res.Err = fmt.Errorf("relay %s does not advertise %s", relayURL, requiredLocalTLSNamespace)
+		return res
+	}
+	if !manualTLS && !res.IssuanceEnabled {
+		res.Err = fmt.Errorf("relay %s does not enable automatic tenant certificate issuance", relayURL)
+		return res
 	}
 
 	res.AutoApprove = strings.EqualFold(strings.TrimSpace(d.ApprovalMode), "auto") || strings.TrimSpace(d.ApprovalMode) == ""

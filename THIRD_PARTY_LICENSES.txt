@@ -1,5 +1,5 @@
 WebJjonku License and Third-Party Notices
-Built with go1.27.4 | 33 components
+Built with go1.27.4 | 32 components
 
 Components:
 - gosuda.org/webjjonku [project]
@@ -13,7 +13,6 @@ Components:
 - github.com/gofrs/flock (v0.13.2) [module]
 - github.com/google/jsonschema-go (v0.4.3) [module]
 - github.com/gorilla/websocket (v1.5.3) [module]
-- github.com/gosuda/keyless_tls (v0.0.6) [module]
 - github.com/hashicorp/yamux (v0.1.2) [module]
 - github.com/inconshreveable/mousetrap (v1.1.0) [module]
 - github.com/mattn/go-colorable (v0.1.14) [module]
@@ -502,14 +501,6 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-==============================================================================
-Component: github.com/gosuda/keyless_tls (v0.0.6) [module]
-==============================================================================
-
---- File: NOTICE ---
-
-github.com/gosuda/keyless_tls (first-party gosuda module; no standalone LICENSE file in module archive; see https://github.com/gosuda/keyless_tls).
 
 ==============================================================================
 Component: github.com/hashicorp/yamux (v0.1.2) [module]

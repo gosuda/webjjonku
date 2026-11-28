@@ -45,15 +45,6 @@ var releaseTargets = []targetPlatform{
 	{"windows", "arm64"},
 }
 
-// fallbackNotices records explicit notices for sibling modules whose published
-// archive does not yet ship a standalone LICENSE file.
-var fallbackNotices = map[string]licenseFile{
-	"github.com/gosuda/keyless_tls": {
-		Path:    "NOTICE",
-		Content: "github.com/gosuda/keyless_tls (first-party gosuda module; no standalone LICENSE file in module archive; see https://github.com/gosuda/keyless_tls).\n",
-	},
-}
-
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "gen-licenses: %v\n", err)
@@ -341,11 +332,7 @@ func collectModuleEntries(repoRoot string) ([]licenseEntry, error) {
 			return nil, fmt.Errorf("collect licenses for %s@%s: %w", m.path, m.version, err)
 		}
 		if len(files) == 0 {
-			if fb, ok := fallbackNotices[m.path]; ok {
-				files = []licenseFile{fb}
-			} else {
-				return nil, fmt.Errorf("no license files found in module %s@%s (%s)", m.path, m.version, m.dir)
-			}
+			return nil, fmt.Errorf("no license files found in module %s@%s (%s)", m.path, m.version, m.dir)
 		}
 		entries = append(entries, licenseEntry{
 			Module:  m.path,

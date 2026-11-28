@@ -142,17 +142,6 @@
       ]
     },
     {
-      "module": "github.com/gosuda/keyless_tls",
-      "version": "v0.0.6",
-      "kind": "module",
-      "files": [
-        {
-          "path": "NOTICE",
-          "content": "github.com/gosuda/keyless_tls (first-party gosuda module; no standalone LICENSE file in module archive; see https://github.com/gosuda/keyless_tls).\n"
-        }
-      ]
-    },
-    {
       "module": "github.com/hashicorp/yamux",
       "version": "v0.1.2",
       "kind": "module",
