@@ -1,0 +1,839 @@
+package secretshield
+
+import (
+	"errors"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+)
+
+const (
+	redactedPrefix = "[REDACTED:"
+)
+
+var (
+	dynMu      sync.RWMutex
+	dynSecrets = map[string]struct{}{}
+)
+
+// RegisterDynamicSecret registers an exact runtime secret (such as a user-configured
+// static auth key) so MaskString always redacts it even when it has no standard prefix.
+func RegisterDynamicSecret(secret string) {
+	s := strings.TrimSpace(secret)
+	if len(s) < 16 {
+		return
+	}
+	dynMu.Lock()
+	dynSecrets[s] = struct{}{}
+	dynMu.Unlock()
+}
+
+// UnregisterDynamicSecret removes a previously registered runtime secret.
+func UnregisterDynamicSecret(secret string) {
+	s := strings.TrimSpace(secret)
+	if s == "" {
+		return
+	}
+	dynMu.Lock()
+	delete(dynSecrets, s)
+	dynMu.Unlock()
+}
+
+func snapshotDynamicSecrets() []string {
+	dynMu.RLock()
+	defer dynMu.RUnlock()
+	if len(dynSecrets) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(dynSecrets))
+	for k := range dynSecrets {
+		out = append(out, k)
+	}
+	return out
+}
+
+type span struct {
+	start       int
+	end         int
+	priority    int
+	container   bool
+	quoted      bool
+	replacement string
+}
+
+var (
+	rePEMBegin      = regexp.MustCompile(`-----BEGIN ((?:[A-Z0-9]+ )*)PRIVATE KEY( BLOCK)?-----`)
+	reAnthropicKey  = regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{32,}`)
+	reOpenAIKey     = regexp.MustCompile(`\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}`)
+	reGitHubToken   = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b`)
+	reAWSAccessKey  = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	reStripeKey     = regexp.MustCompile(`\b[sr]k_(?:live|test)_[0-9A-Za-z]{20,}\b`)
+	reSlackToken    = regexp.MustCompile(`\bxox[abprs]-[0-9A-Za-z-]{10,}`)
+	reGoogleAPIKey  = regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35,}`)
+	reJWT           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	reWebJjonkuTok  = regexp.MustCompile(`\b(?:wja|wjr|wjsec|wjm|wjb|wjk)_[A-Za-z0-9_-]{16,}`)
+	reAuthHeader    = regexp.MustCompile(`(?i)\b(Authorization[ \t]*:[ \t]*(?:Bearer|Basic)[ \t]+)([A-Za-z0-9._~+/=-]{8,})`)
+	reBearerToken   = regexp.MustCompile(`(?i)\b(Bearer[ \t]+)([A-Za-z0-9._~+/=-]{16,})`)
+	reCredURL       = regexp.MustCompile(`\b(https?://)([^/\s:@]+):([^/\s@]+)@`)
+	reQuerySecret   = regexp.MustCompile(`(?i)([?&](?:x-amz-signature|x-amz-security-token|x-amz-credential|access_token|refresh_token|id_token|api_key|apikey|client_secret|sig|signature|token)=)([^&#\s"'<>]+)`)
+	reCLISecretFlag = regexp.MustCompile(`(?i)((?:^|[\s"'(\[])--?(?:api[-_]?key|token|access[-_]?token|refresh[-_]?token|password|passwd|secret|client[-_]?secret|auth[-_]?token)(?:=|[ \t]+))("[^"\r\n]+"|'[^'\r\n]+'|[^\s"'&;|)]+)`)
+	reSettingLine   = regexp.MustCompile(`^([ \t]*(?:export[ \t]+)?)(["']?)([A-Za-z_][A-Za-z0-9_.-]*)(["']?)([ \t]*[:=][ \t]*)(.*)$`)
+)
+
+// MaskString redacts secrets from s using Go RE2-safe patterns and returns the
+// masked string together with the number of distinct redacted spans.
+func MaskString(s string) (string, int) {
+	if s == "" {
+		return s, 0
+	}
+
+	var spans []span
+
+	// 1. PEM private keys (RE2 header + literal matching END scan).
+	for _, m := range rePEMBegin.FindAllStringSubmatchIndex(s, -1) {
+		headStart, headEnd := m[0], m[1]
+		sub1 := ""
+		if m[2] >= 0 && m[3] >= 0 {
+			sub1 = s[m[2]:m[3]]
+		}
+		sub2 := ""
+		if m[4] >= 0 && m[5] >= 0 {
+			sub2 = s[m[4]:m[5]]
+		}
+		endMarker := "-----END " + sub1 + "PRIVATE KEY" + sub2 + "-----"
+		rest := s[headEnd:]
+		relEnd := strings.Index(rest, endMarker)
+		if relEnd < 0 {
+			// Truncated PEM private key (e.g. cut by read_file range or token budget):
+			// redact contiguous PEM/base64 body lines so key material never leaks.
+			if truncEnd := findTruncatedPEMEnd(rest); truncEnd > 0 {
+				spans = append(spans, span{
+					start:       headStart,
+					end:         headEnd + truncEnd,
+					priority:    1,
+					replacement: "[REDACTED: private key]",
+				})
+			}
+			continue
+		}
+		// Skip unclosed or mismatched BEGIN headers if another BEGIN or END marker
+		// intervenes before the matching END marker.
+		body := rest[:relEnd]
+		if strings.Contains(body, "-----BEGIN ") || strings.Contains(body, "-----END ") {
+			continue
+		}
+		spans = append(spans, span{
+			start:       headStart,
+			end:         headEnd + relEnd + len(endMarker),
+			priority:    1,
+			replacement: "[REDACTED: private key]",
+		})
+	}
+
+	// 2. Anthropic key (matched before OpenAI).
+	for _, m := range reAnthropicKey.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 2, replacement: "[REDACTED: Anthropic key]"})
+	}
+
+	// 3. OpenAI key (explicitly skipping sk-ant-).
+	for _, m := range reOpenAIKey.FindAllStringIndex(s, -1) {
+		if strings.HasPrefix(s[m[0]:m[1]], "sk-ant-") {
+			continue
+		}
+		spans = append(spans, span{start: m[0], end: m[1], priority: 3, replacement: "[REDACTED: OpenAI key]"})
+	}
+
+	// 4. GitHub token.
+	for _, m := range reGitHubToken.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 4, replacement: "[REDACTED: GitHub token]"})
+	}
+
+	// 5. AWS access key.
+	for _, m := range reAWSAccessKey.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 5, replacement: "[REDACTED: AWS access key]"})
+	}
+
+	// 6. Stripe key.
+	for _, m := range reStripeKey.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 6, replacement: "[REDACTED: Stripe key]"})
+	}
+
+	// 7. Slack token.
+	for _, m := range reSlackToken.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 7, replacement: "[REDACTED: Slack token]"})
+	}
+
+	// 8. Google API key (exact 39-char boundary equivalent to (?![0-9A-Za-z_-])).
+	for _, m := range reGoogleAPIKey.FindAllStringIndex(s, -1) {
+		if m[1]-m[0] != 39 || strings.HasPrefix(s[m[1]:], redactedPrefix) {
+			continue
+		}
+		spans = append(spans, span{start: m[0], end: m[1], priority: 8, replacement: "[REDACTED: Google API key]"})
+	}
+
+	// 9. JWT.
+	for _, m := range reJWT.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 9, replacement: "[REDACTED: JWT]"})
+	}
+
+	// 10. WebJjonku token (including Magic Link / Bearer / Approval keys and dynamic static keys).
+	for _, m := range reWebJjonkuTok.FindAllStringIndex(s, -1) {
+		spans = append(spans, span{start: m[0], end: m[1], priority: 10, replacement: "[REDACTED: WebJjonku token]"})
+	}
+	for _, dyn := range snapshotDynamicSecrets() {
+		searchFrom := 0
+		for searchFrom < len(s) {
+			idx := strings.Index(s[searchFrom:], dyn)
+			if idx < 0 {
+				break
+			}
+			absStart := searchFrom + idx
+			spans = append(spans, span{
+				start:       absStart,
+				end:         absStart + len(dyn),
+				priority:    10,
+				replacement: "[REDACTED: WebJjonku token]",
+			})
+			searchFrom = absStart + len(dyn)
+		}
+	}
+
+	// 11. Authorization Bearer/Basic header and standalone Bearer token.
+	for _, m := range reAuthHeader.FindAllStringSubmatchIndex(s, -1) {
+		val := s[m[4]:m[5]]
+		if isPlaceholder(val) || strings.HasPrefix(s[m[5]:], redactedPrefix) {
+			continue
+		}
+		spans = append(spans, span{start: m[4], end: m[5], priority: 11, container: true, replacement: "[REDACTED: auth token]"})
+	}
+	for _, m := range reBearerToken.FindAllStringSubmatchIndex(s, -1) {
+		val := s[m[4]:m[5]]
+		if isPlaceholder(val) || strings.HasPrefix(s[m[5]:], redactedPrefix) {
+			continue
+		}
+		spans = append(spans, span{start: m[4], end: m[5], priority: 12, container: true, replacement: "[REDACTED: Bearer token]"})
+	}
+
+	// 12. Credentialed URL (https?://user:pass@).
+	for _, m := range reCredURL.FindAllStringSubmatchIndex(s, -1) {
+		user := s[m[4]:m[5]]
+		pass := s[m[6]:m[7]]
+		if (isPlaceholder(pass) && isPlaceholder(user)) ||
+			strings.Contains(user, redactedPrefix) ||
+			strings.Contains(pass, redactedPrefix) {
+			continue
+		}
+		spans = append(spans, span{start: m[4], end: m[7], priority: 13, container: true, replacement: "[REDACTED: URL credential]"})
+	}
+
+	// 14a. Query-string signatures & secret query params.
+	for _, m := range reQuerySecret.FindAllStringSubmatchIndex(s, -1) {
+		val := s[m[4]:m[5]]
+		if isPlaceholder(val) || strings.HasPrefix(s[m[5]:], redactedPrefix) {
+			continue
+		}
+		spans = append(spans, span{start: m[4], end: m[5], priority: 14, container: true, replacement: "[REDACTED: query secret]"})
+	}
+
+	// 14b. CLI secret flags (--api-key=, --token=, --password=).
+	for _, m := range reCLISecretFlag.FindAllStringSubmatchIndex(s, -1) {
+		valStart, valEnd := m[4], m[5]
+		rawVal := s[valStart:valEnd]
+		innerStart, innerEnd := stripMatchingQuotesRange(rawVal, valStart, valEnd)
+		innerVal := s[innerStart:innerEnd]
+		if strings.HasPrefix(innerVal, "-") || isPlaceholder(innerVal) || strings.HasPrefix(s[valEnd:], redactedPrefix) {
+			continue
+		}
+		spans = append(spans, span{start: innerStart, end: innerEnd, priority: 15, container: true, replacement: "[REDACTED: CLI secret]"})
+	}
+
+	// 13. Secret-named env/config settings (line-by-line with quote match & PASS: exemption).
+	spans = append(spans, findSecretSettingSpans(s)...)
+
+	if len(spans) == 0 {
+		return s, 0
+	}
+
+	// Accept spans in priority order. When a container span (credentialed URL, auth/Bearer
+	// header, query secret, CLI flag, or secret setting) strictly encloses higher-priority
+	// span(s) and leaves uncovered secret bytes outside them, replace the enclosed spans
+	// with the full container span so zero plaintext secret bytes leak.
+	sort.SliceStable(spans, func(i, j int) bool {
+		if spans[i].priority != spans[j].priority {
+			return spans[i].priority < spans[j].priority
+		}
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+
+	accepted := make([]span, 0, len(spans))
+	for _, cand := range spans {
+		if cand.start >= cand.end {
+			continue
+		}
+		var overlapping []span
+		fullyCovered := false
+		partiallyOutside := false
+		for _, prev := range accepted {
+			if cand.start < prev.end && prev.start < cand.end {
+				if prev.start <= cand.start && cand.end <= prev.end {
+					fullyCovered = true
+					break
+				}
+				if prev.start < cand.start || prev.end > cand.end {
+					partiallyOutside = true
+				}
+				overlapping = append(overlapping, prev)
+			}
+		}
+		if fullyCovered {
+			continue
+		}
+		if len(overlapping) == 0 {
+			accepted = append(accepted, cand)
+			continue
+		}
+		if !cand.container || partiallyOutside {
+			continue
+		}
+		sort.Slice(overlapping, func(i, j int) bool {
+			return overlapping[i].start < overlapping[j].start
+		})
+		if isHarmlessContainerUncovered(s, cand, overlapping) {
+			continue
+		}
+		filtered := accepted[:0]
+		for _, prev := range accepted {
+			if cand.start < prev.end && prev.start < cand.end {
+				continue
+			}
+			filtered = append(filtered, prev)
+		}
+		accepted = append(filtered, cand)
+	}
+
+	if len(accepted) == 0 {
+		return s, 0
+	}
+
+	sort.Slice(accepted, func(i, j int) bool {
+		return accepted[i].start < accepted[j].start
+	})
+
+	var b strings.Builder
+	b.Grow(len(s))
+	cursor := 0
+	for _, sp := range accepted {
+		b.WriteString(s[cursor:sp.start])
+		b.WriteString(sp.replacement)
+		cursor = sp.end
+	}
+	b.WriteString(s[cursor:])
+	return b.String(), len(accepted)
+}
+
+// MaskJSONValue recursively masks secrets in strings, slices, and maps.
+func MaskJSONValue(v any) (any, int) {
+	switch val := v.(type) {
+	case nil:
+		return nil, 0
+	case string:
+		return MaskString(val)
+	case []string:
+		out := make([]string, len(val))
+		total := 0
+		for i, item := range val {
+			m, n := MaskString(item)
+			out[i] = m
+			total += n
+		}
+		return out, total
+	case []any:
+		out := make([]any, len(val))
+		total := 0
+		for i, item := range val {
+			m, n := MaskJSONValue(item)
+			out[i] = m
+			total += n
+		}
+		return out, total
+	case map[string]string:
+		out := make(map[string]string, len(val))
+		total := 0
+		for k, item := range val {
+			m, n := MaskString(item)
+			if isSecretKey(k) && !isPlaceholder(item) && (n == 0 || !isCleanlyRedactedSecretValue(m)) {
+				out[k] = "[REDACTED: secret setting]"
+				total++
+			} else {
+				out[k] = m
+				total += n
+			}
+		}
+		return out, total
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		total := 0
+		for k, item := range val {
+			if str, ok := item.(string); ok {
+				m, n := MaskString(str)
+				if isSecretKey(k) && !isPlaceholder(str) && (n == 0 || !isCleanlyRedactedSecretValue(m)) {
+					out[k] = "[REDACTED: secret setting]"
+					total++
+				} else {
+					out[k] = m
+					total += n
+				}
+				continue
+			}
+			m, n := MaskJSONValue(item)
+			out[k] = m
+			total += n
+		}
+		return out, total
+	default:
+		return v, 0
+	}
+}
+
+// MaskError redacts secrets from err.Error(). If no secrets were found, err is
+// returned unmodified so callers retain error identity. If redaction occurred,
+// a new sanitized error is returned without wrapping the unmasked original.
+func MaskError(err error) error {
+	if err == nil {
+		return nil
+	}
+	masked, n := MaskString(err.Error())
+	if n == 0 {
+		return err
+	}
+	return errors.New(masked)
+}
+
+func findSecretSettingSpans(s string) []span {
+	var spans []span
+	offset := 0
+	for offset <= len(s) {
+		nlIdx := strings.IndexByte(s[offset:], '\n')
+		var lineEnd int
+		var nextOffset int
+		if nlIdx < 0 {
+			lineEnd = len(s)
+			nextOffset = len(s) + 1
+		} else {
+			lineEnd = offset + nlIdx
+			nextOffset = lineEnd + 1
+		}
+		line := s[offset:lineEnd]
+		line = strings.TrimSuffix(line, "\r")
+
+		trimmed := strings.TrimSpace(line)
+		if !isTestPassLine(trimmed) {
+			prefixLen := stripDisplayPrefix(line)
+			effective := line[prefixLen:]
+			if !isTestPassLine(strings.TrimSpace(effective)) {
+				if m := reSettingLine.FindStringSubmatchIndex(effective); m != nil {
+					openQ := effective[m[4]:m[5]]
+					key := effective[m[6]:m[7]]
+					closeQ := effective[m[8]:m[9]]
+					if openQ == closeQ && isSecretKey(key) {
+						valRelStart := m[12]
+						valRaw := effective[valRelStart:]
+						innerStart, innerEnd, quoted, ok := extractSettingValueSpan(valRaw)
+						if ok {
+							valStr := valRaw[innerStart:innerEnd]
+							if !isPlaceholder(valStr) {
+								spans = append(spans, span{
+									start:       offset + prefixLen + valRelStart + innerStart,
+									end:         offset + prefixLen + valRelStart + innerEnd,
+									priority:    16,
+									container:   true,
+									quoted:      quoted,
+									replacement: "[REDACTED: secret setting]",
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if nextOffset > len(s) {
+			break
+		}
+		offset = nextOffset
+	}
+	return spans
+}
+
+// stripDisplayPrefix skips optional read_file/grep line-number prefixes ("\d+:")
+// and/or unified-diff prefixes ("+" or "-", excluding "+++"/"---") and returns
+// the byte offset where the underlying source line starts.
+func stripDisplayPrefix(line string) int {
+	pos := 0
+	if n := matchLineNumPrefix(line); n > 0 {
+		pos = n
+	}
+	rest := line[pos:]
+	if len(rest) > 0 && (rest[0] == '+' || rest[0] == '-') &&
+		!strings.HasPrefix(rest, "+++") && !strings.HasPrefix(rest, "---") {
+		pos++
+		if n := matchLineNumPrefix(line[pos:]); n > 0 {
+			pos += n
+		}
+	}
+	return pos
+}
+
+func matchLineNumPrefix(s string) int {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i > 0 && i < len(s) && s[i] == ':' {
+		return i + 1
+	}
+	return 0
+}
+
+func isTestPassLine(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "PASS:") || strings.HasPrefix(trimmed, "--- PASS:") {
+		return true
+	}
+	return false
+}
+
+func extractSettingValueSpan(valRaw string) (int, int, bool, bool) {
+	trimmedRight := strings.TrimRight(valRaw, " \t")
+	if trimmedRight == "" {
+		return 0, 0, false, false
+	}
+
+	// Quoted value: "..." or '...'
+	if trimmedRight[0] == '"' || trimmedRight[0] == '\'' {
+		quote := trimmedRight[0]
+		for i := 1; i < len(trimmedRight); i++ {
+			if trimmedRight[i] == '\\' && quote == '"' && i+1 < len(trimmedRight) {
+				i++
+				continue
+			}
+			if trimmedRight[i] == quote {
+				return 1, i, true, i > 1
+			}
+		}
+		return 0, 0, false, false
+	}
+
+	// Unquoted value: stop at inline comment (# preceded by space) or trailing comma/semicolon.
+	end := len(trimmedRight)
+	for i := 0; i < len(trimmedRight); i++ {
+		if trimmedRight[i] == '#' && i > 0 && (trimmedRight[i-1] == ' ' || trimmedRight[i-1] == '\t') {
+			end = i
+			break
+		}
+	}
+	candidate := strings.TrimRight(trimmedRight[:end], " \t,;")
+	if candidate == "" {
+		return 0, 0, false, false
+	}
+	return 0, len(candidate), false, true
+}
+
+func stripMatchingQuotesRange(raw string, absStart, absEnd int) (int, int) {
+	if len(raw) >= 2 {
+		if (raw[0] == '"' && raw[len(raw)-1] == '"') || (raw[0] == '\'' && raw[len(raw)-1] == '\'') {
+			return absStart + 1, absEnd - 1
+		}
+	}
+	return absStart, absEnd
+}
+
+var nonSecretKeySuffixes = []string{
+	"_FILE", "_PATH", "_DIR", "_DIRECTORY", "_HOST", "_HOSTNAME", "_PORT",
+	"_USER", "_USERNAME", "_EMAIL", "_NAME", "_TYPE", "_MODE", "_ENABLED",
+	"_DISABLED", "_TIMEOUT", "_TTL", "_EXPIRES", "_EXPIRY", "_LENGTH",
+	"_COUNT", "_LIMIT", "_MAX", "_MIN", "_HEADER", "_ALGO", "_ALGORITHM",
+	"_PREFIX", "_SUFFIX", "_SCOPE", "_SCOPES", "_ISSUER", "_AUDIENCE",
+	"_PUBLIC_KEY", "_PUBKEY", "_ID", "_URL", "_URI", "_ENDPOINT",
+}
+
+func isSecretKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	norm := strings.NewReplacer("-", "_", ".", "_").Replace(upper)
+
+	// Explicitly exempt non-secret metadata keys.
+	if norm == "PUBLIC_KEY" || norm == "PUBKEY" || norm == "PASSTHROUGH" || norm == "PASS" {
+		return false
+	}
+	for _, suf := range nonSecretKeySuffixes {
+		if strings.HasSuffix(norm, suf) {
+			return false
+		}
+	}
+
+	tokens := strings.Split(norm, "_")
+	for _, tok := range tokens {
+		switch tok {
+		case "SECRET", "SECRETS", "TOKEN", "TOKENS", "PASSWORD", "PASSWD", "APIKEY", "PRIVKEY", "CREDENTIAL", "CREDENTIALS":
+			return true
+		}
+	}
+
+	if strings.Contains(norm, "API_KEY") ||
+		strings.Contains(norm, "ACCESS_KEY") ||
+		strings.Contains(norm, "PRIVATE_KEY") ||
+		strings.Contains(norm, "SIGNING_KEY") ||
+		strings.Contains(norm, "AUTH_KEY") ||
+		strings.Contains(norm, "MASTER_KEY") ||
+		strings.Contains(norm, "ENCRYPTION_KEY") ||
+		strings.Contains(norm, "CLIENT_SECRET") {
+		return true
+	}
+
+	return false
+}
+
+func isPlaceholder(val string) bool {
+	v := strings.TrimSpace(val)
+	if len(v) < 4 {
+		return true
+	}
+	if strings.Contains(v, redactedPrefix) {
+		return true
+	}
+	// Template / env-var references.
+	if strings.HasPrefix(v, "$") ||
+		(strings.HasPrefix(v, "<") && strings.HasSuffix(v, ">")) ||
+		(strings.HasPrefix(v, "{{") && strings.HasSuffix(v, "}}")) ||
+		(strings.HasPrefix(v, "${") && strings.HasSuffix(v, "}")) ||
+		(strings.HasPrefix(v, "%") && strings.HasSuffix(v, "%")) {
+		return true
+	}
+
+	// All repeated single char (e.g. "********", "xxxxxxxx", "00000000").
+	allSame := true
+	for i := 1; i < len(v); i++ {
+		if v[i] != v[0] {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		return true
+	}
+
+	lower := strings.ToLower(v)
+	switch lower {
+	case "true", "false", "null", "none", "nil", "undefined", "empty",
+		"redacted", "changeme", "change-me", "change_me", "replace-me", "replace_me",
+		"placeholder", "example", "sample", "dummy", "fake", "mock", "test", "testing",
+		"todo", "fixme", "your-api-key", "your_api_key", "your-token", "your_token",
+		"your-secret", "your_secret", "your-password", "your_password",
+		"insert-here", "insert_here":
+		return true
+	}
+
+	for _, prefix := range []string{
+		"your_", "your-", "example_", "example-", "placeholder", "dummy_", "dummy-",
+		"sample_", "sample-", "changeme", "replace_me", "replace-me", "process.env.", "os.getenv(",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHarmlessContainerUncovered reports whether the bytes inside a container span that
+// are not covered by its enclosed higher-priority span(s) are strictly harmless
+// (exact match, an auth scheme prefix such as "Bearer "/"Basic ", or a credentialed URL
+// shell "https?://<cred>@host/path" with no whitespace).
+func isHarmlessContainerUncovered(s string, cand span, overlapping []span) bool {
+	if len(overlapping) == 1 {
+		p := overlapping[0]
+		prefix := s[cand.start:p.start]
+		suffix := s[p.end:cand.end]
+		if prefix == "" && suffix == "" {
+			return true
+		}
+		if suffix == "" && isAuthSchemePrefixOnly(prefix) {
+			return true
+		}
+		// Unquoted setting line (e.g. log message "token: wja_... end"): if the token
+		// starts at the value start (or after "Bearer "/"Basic ") and trailing text is
+		// separated by whitespace, keep the specific token label and preserve the log prose.
+		if cand.priority == 16 && !cand.quoted &&
+			(prefix == "" || isAuthSchemePrefixOnly(prefix)) &&
+			len(suffix) > 0 && (suffix[0] == ' ' || suffix[0] == '\t') {
+			return true
+		}
+	}
+	if cand.priority >= 15 && len(overlapping) >= 1 && overlapping[0].replacement == "[REDACTED: URL credential]" {
+		p0 := overlapping[0]
+		prefix := strings.ToLower(s[cand.start:p0.start])
+		if (prefix == "http://" || prefix == "https://") &&
+			p0.end < cand.end && s[p0.end] == '@' &&
+			!strings.ContainsAny(s[p0.end:cand.end], " \t\r\n") {
+			return true
+		}
+	}
+	return false
+}
+
+func isAuthSchemePrefixOnly(prefix string) bool {
+	lower := strings.ToLower(prefix)
+	for _, scheme := range []string{"bearer", "basic"} {
+		if strings.HasPrefix(lower, scheme) && len(prefix) > len(scheme) {
+			if strings.Trim(prefix[len(scheme):], " \t") == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isCleanlyRedactedSecretValue reports whether a masked secret-field value has no
+// unredacted secret bytes alongside its redaction marker(s).
+func isCleanlyRedactedSecretValue(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if isSingleRedactedMarker(trimmed) {
+		return true
+	}
+	if rest, ok := trimAuthSchemePrefix(trimmed); ok && isSingleRedactedMarker(rest) {
+		return true
+	}
+	return isCleanRedactedURLShell(trimmed)
+}
+
+func isSingleRedactedMarker(s string) bool {
+	if !strings.HasPrefix(s, redactedPrefix) || !strings.HasSuffix(s, "]") {
+		return false
+	}
+	return strings.IndexByte(s, ']') == len(s)-1
+}
+
+func trimAuthSchemePrefix(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	for _, scheme := range []string{"bearer", "basic"} {
+		if strings.HasPrefix(lower, scheme) && len(s) > len(scheme) && (s[len(scheme)] == ' ' || s[len(scheme)] == '\t') {
+			return strings.TrimLeft(s[len(scheme):], " \t"), true
+		}
+	}
+	return "", false
+}
+
+func isCleanRedactedURLShell(s string) bool {
+	lower := strings.ToLower(s)
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		rest = s[len("https://"):]
+	case strings.HasPrefix(lower, "http://"):
+		rest = s[len("http://"):]
+	default:
+		return false
+	}
+	const credMarker = "[REDACTED: URL credential]@"
+	if !strings.HasPrefix(rest, credMarker) {
+		return false
+	}
+	afterAt := rest[len(credMarker):]
+	return afterAt != "" && !strings.ContainsAny(afterAt, " \t\r\n")
+}
+
+// findTruncatedPEMEnd scans contiguous PEM header/base64 body lines after a
+// -----BEGIN ... PRIVATE KEY----- header when no matching END marker is present
+// (for example after partial read_file ranges or token-budget truncation).
+// Returns the byte length into rest to redact, or 0 if no real key body follows.
+func findTruncatedPEMEnd(rest string) int {
+	pos := 0
+	// Advance past optional line ending immediately after BEGIN header.
+	if strings.HasPrefix(rest, "\r\n") {
+		pos = 2
+	} else if strings.HasPrefix(rest, "\n") {
+		pos = 1
+	} else {
+		return 0
+	}
+
+	b64Chars := 0
+	lastKeyEnd := 0
+	for pos < len(rest) {
+		nl := strings.IndexByte(rest[pos:], '\n')
+		var line string
+		var nextPos int
+		if nl < 0 {
+			line = rest[pos:]
+			nextPos = len(rest)
+		} else {
+			line = rest[pos : pos+nl]
+			nextPos = pos + nl + 1
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			if b64Chars > 0 {
+				break
+			}
+			pos = nextPos
+			continue
+		}
+		if strings.HasPrefix(trimmed, "-----BEGIN ") || strings.HasPrefix(trimmed, "-----END ") {
+			break
+		}
+		// Allow PEM armor headers like "Proc-Type: 4,ENCRYPTED" or "DEK-Info: ..."
+		if b64Chars == 0 && (strings.HasPrefix(trimmed, "Proc-Type:") || strings.HasPrefix(trimmed, "DEK-Info:")) {
+			lastKeyEnd = pos + len(strings.TrimRight(line, "\r"))
+			pos = nextPos
+			continue
+		}
+		// Strip optional display prefixes like "12:" from read_file line-numbered output.
+		candidate := trimmed
+		if colon := strings.IndexByte(candidate, ':'); colon > 0 && colon <= 8 {
+			allDigits := true
+			for i := 0; i < colon; i++ {
+				if candidate[i] < '0' || candidate[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				candidate = strings.TrimSpace(candidate[colon+1:])
+			}
+		}
+		if isPEMBase64Line(candidate) {
+			b64Chars += len(candidate)
+			lastKeyEnd = pos + len(strings.TrimRight(line, "\r"))
+			pos = nextPos
+			continue
+		}
+		break
+	}
+	if b64Chars < 16 {
+		return 0
+	}
+	return lastKeyEnd
+}
+
+func isPEMBase64Line(s string) bool {
+	if len(s) < 4 {
+		return false
+	}
+	trimmed := strings.TrimRight(s, "=")
+	if len(s)-len(trimmed) > 2 || len(trimmed) == 0 {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' {
+			continue
+		}
+		return false
+	}
+	return true
+}

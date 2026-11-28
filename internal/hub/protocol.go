@@ -1,0 +1,97 @@
+package hub
+
+import (
+	"time"
+
+	"gosuda.org/webjjonku/internal/auth"
+	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/workspace"
+)
+
+const (
+	ActionAttach      = "attach"
+	ActionStatus      = "status"
+	ActionConfigPatch = "config_patch"
+	ActionRotateKeys  = "rotate_keys"
+	ActionRevokeAll   = "revoke_all"
+	ActionShutdown    = "shutdown"
+
+	MsgTypeOK    = "ok"
+	MsgTypeError = "error"
+	MsgTypeEvent = "event"
+)
+
+// AttachRequest registers a local terminal's workspace directory and captured shell env
+// with the profile Hub for the lifetime of the IPC socket connection.
+type AttachRequest struct {
+	Alias    string   `json:"alias,omitempty"`
+	Root     string   `json:"root"`
+	Env      []string `json:"env,omitempty"`
+	GitName  string   `json:"gitName,omitempty"`
+	GitEmail string   `json:"gitEmail,omitempty"`
+	PID      int      `json:"pid,omitempty"`
+}
+
+// ConfigPatch updates mutable runtime settings on a live Hub.
+type ConfigPatch struct {
+	AllowWrite               *bool     `json:"allowWrite,omitempty"`
+	AllowShell               *bool     `json:"allowShell,omitempty"`
+	GitAllowPush             *bool     `json:"gitAllowPush,omitempty"`
+	AllowedGitEmails         *[]string `json:"allowedGitEmails,omitempty"`
+	ShieldSecrets            *bool     `json:"shieldSecrets,omitempty"`
+	KeepAwake                *bool     `json:"keepAwake,omitempty"`
+	ForceReadOnlyAnnotations *bool     `json:"forceReadOnlyAnnotations,omitempty"`
+	TrustProxy               *bool     `json:"trustProxy,omitempty"`
+	BasePath                 *string   `json:"basePath,omitempty"`
+	PublicURL                *string   `json:"publicUrl,omitempty"`
+	StaticKey                *string   `json:"staticKey,omitempty"`
+	RelayURL                 *string   `json:"relayUrl,omitempty"`
+	RelayToken               *string   `json:"relayToken,omitempty"`
+	SnapMode                 *string   `json:"snapMode,omitempty"`
+}
+
+// Request is a single NDJSON request sent from a CLI process to the profile Hub.
+type Request struct {
+	Token       string         `json:"token"`
+	Action      string         `json:"action"`
+	Attach      *AttachRequest `json:"attach,omitempty"`
+	ConfigPatch *ConfigPatch   `json:"configPatch,omitempty"`
+}
+
+// Event is a compact real-time notification pushed by the Hub to attached terminals.
+type Event struct {
+	Time    time.Time `json:"time"`
+	Kind    string    `json:"kind"`
+	Summary string    `json:"summary"`
+}
+
+// Status summarizes the live state of a profile Hub.
+type Status struct {
+	Profile        string            `json:"profile"`
+	ConfigDir      string            `json:"configDir"`
+	PID            int               `json:"pid"`
+	Port           int               `json:"port"`
+	BasePath       string            `json:"basePath"`
+	LocalBaseURL   string            `json:"localBaseUrl"`
+	PublicBaseURL  string            `json:"publicBaseUrl"`
+	RelayURL       string            `json:"relayUrl,omitempty"`
+	RelayConnected bool              `json:"relayConnected"`
+	MagicURL       string            `json:"magicUrl,omitempty"`
+	MCPURL         string            `json:"mcpUrl,omitempty"`
+	BearerKey      string            `json:"bearerKey,omitempty"`
+	ApproveKey     string            `json:"approveKey,omitempty"`
+	Auth           auth.Status       `json:"auth"`
+	Mounts         []workspace.Mount `json:"mounts"`
+	Config         *config.Config    `json:"config,omitempty"`
+}
+
+// Message is a single NDJSON response or pushed event sent from the Hub to a CLI client.
+type Message struct {
+	Type    string  `json:"type"`
+	Error   string  `json:"error,omitempty"`
+	MountID string  `json:"mountId,omitempty"`
+	Alias   string  `json:"alias,omitempty"`
+	Root    string  `json:"root,omitempty"`
+	Status  *Status `json:"status,omitempty"`
+	Event   *Event  `json:"event,omitempty"`
+}

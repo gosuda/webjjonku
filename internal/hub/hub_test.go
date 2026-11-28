@@ -1,0 +1,162 @@
+package hub_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/hub"
+)
+
+func TestResolveProfilePriority(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "team", "service")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, hub.ProfileFileName), []byte("# profile\nwork\n"), 0o644); err != nil {
+		t.Fatalf("write .webjjonku-profile: %v", err)
+	}
+
+	// 1. Ancestor .webjjonku-profile auto-detected when flag and env are unset.
+	t.Setenv(hub.ProfileEnvVar, "")
+	p, src, err := hub.ResolveProfile(nested, "")
+	if err != nil || p != "work" || !strings.HasSuffix(src, hub.ProfileFileName) {
+		t.Fatalf("ResolveProfile(file) = (%q, %q, %v), want work", p, src, err)
+	}
+
+	// 2. WEBJJONKU_PROFILE env overrides file.
+	t.Setenv(hub.ProfileEnvVar, "personal")
+	p, src, err = hub.ResolveProfile(nested, "")
+	if err != nil || p != "personal" || !strings.HasPrefix(src, "env:") {
+		t.Fatalf("ResolveProfile(env) = (%q, %q, %v), want personal", p, src, err)
+	}
+
+	// 3. Explicit --profile flag overrides env and file.
+	p, src, err = hub.ResolveProfile(nested, "staging")
+	if err != nil || p != "staging" || src != "flag" {
+		t.Fatalf("ResolveProfile(flag) = (%q, %q, %v), want staging", p, src, err)
+	}
+
+	// 4. Default when none set.
+	t.Setenv(hub.ProfileEnvVar, "")
+	emptyDir := t.TempDir()
+	p, src, err = hub.ResolveProfile(emptyDir, "")
+	if err != nil || p != hub.DefaultProfile || src != "default" {
+		t.Fatalf("ResolveProfile(default) = (%q, %q, %v), want default", p, src, err)
+	}
+}
+
+func TestHubMultiAttachDetachEnvIsolationAndIdleAutoExit(t *testing.T) {
+	t.Parallel()
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("eval temp dir: %v", err)
+	}
+	cfgDir := filepath.Join(base, "cfg-work")
+	dirA := filepath.Join(base, "backend")
+	dirB := filepath.Join(base, "frontend")
+	for _, d := range []string{cfgDir, dirA, dirB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	cfg := config.Default()
+	cfg.Port = 0 // ephemeral port for parallel tests
+	cfg.KeepAwake = false
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h, err := hub.Start(ctx, hub.Options{
+		ConfigDir:   cfgDir,
+		Profile:     "work",
+		Config:      cfg,
+		KeepHub:     false,
+		IdleTimeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("hub.Start: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	doneWait := make(chan error, 1)
+	go func() {
+		doneWait <- h.Wait()
+	}()
+
+	// Attach two concurrent directories with distinct shell envs.
+	sessA, err := hub.Attach(ctx, cfgDir, hub.AttachRequest{
+		Alias:    "backend",
+		Root:     dirA,
+		Env:      []string{"GH_CONFIG_DIR=/tmp/gh-backend"},
+		GitName:  "Alice",
+		GitEmail: "alice@company.com",
+	})
+	if err != nil {
+		t.Fatalf("Attach A: %v", err)
+	}
+	sessB, err := hub.Attach(ctx, cfgDir, hub.AttachRequest{
+		Alias:    "frontend",
+		Root:     dirB,
+		Env:      []string{"GH_CONFIG_DIR=/tmp/gh-frontend"},
+		GitName:  "Alice",
+		GitEmail: "alice@company.com",
+	})
+	if err != nil {
+		t.Fatalf("Attach B: %v", err)
+	}
+
+	// Verify profile URL isolation (/work/m/<key>/mcp) and both mounts registered.
+	if !strings.Contains(sessA.Status.MagicURL, "/work/m/") || !strings.HasSuffix(sessA.Status.MagicURL, "/mcp") {
+		t.Fatalf("unexpected MagicURL: %q", sessA.Status.MagicURL)
+	}
+	st, err := hub.QueryStatus(ctx, cfgDir)
+	if err != nil {
+		t.Fatalf("QueryStatus: %v", err)
+	}
+	if len(st.Mounts) != 2 {
+		t.Fatalf("len(Mounts) = %d, want 2", len(st.Mounts))
+	}
+
+	// Per-directory env is isolated on the Hub's workspace manager.
+	envA := strings.Join(h.Runtime().Workspace().EnvForPath(dirA), "\n")
+	envB := strings.Join(h.Runtime().Workspace().EnvForPath(dirB), "\n")
+	if !strings.Contains(envA, "gh-backend") || strings.Contains(envA, "gh-frontend") {
+		t.Fatalf("envA isolation broken: %s", envA)
+	}
+	if !strings.Contains(envB, "gh-frontend") || strings.Contains(envB, "gh-backend") {
+		t.Fatalf("envB isolation broken: %s", envB)
+	}
+
+	// Closing session A detaches only dirA while Hub stays alive for session B.
+	_ = sessA.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err = hub.QueryStatus(ctx, cfgDir)
+		if err == nil && len(st.Mounts) == 1 && st.Mounts[0].Alias == "frontend" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if len(st.Mounts) != 1 || st.Mounts[0].Alias != "frontend" {
+		t.Fatalf("after detaching A, mounts = %+v, want only frontend", st.Mounts)
+	}
+
+	// Closing session B drops active attachers to 0 -> Hub auto-exits after idleTimeout!
+	_ = sessB.Close()
+	select {
+	case err := <-doneWait:
+		if err != nil {
+			t.Fatalf("hub.Wait returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Hub did not auto-exit after all attachers disconnected")
+	}
+}

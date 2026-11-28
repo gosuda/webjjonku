@@ -1,0 +1,94 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"gosuda.org/webjjonku/internal/artifact"
+	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/execmgr"
+	"gosuda.org/webjjonku/internal/gitops"
+	"gosuda.org/webjjonku/internal/hashline"
+	"gosuda.org/webjjonku/internal/loopguard"
+	"gosuda.org/webjjonku/internal/lsp"
+	"gosuda.org/webjjonku/internal/memory"
+	"gosuda.org/webjjonku/internal/search"
+	"gosuda.org/webjjonku/internal/skills"
+	"gosuda.org/webjjonku/internal/snapcompact"
+	"gosuda.org/webjjonku/internal/workspace"
+)
+
+// Deps holds all injected dependencies for native tools.
+type Deps struct {
+	Config               func() *config.Config
+	Workspace            *workspace.Manager
+	Edits                *hashline.EditStore
+	Search               func() *search.Engine
+	LSP                  *lsp.Pool
+	Exec                 *execmgr.Manager
+	Checkpoints          *gitops.CheckpointManager
+	Memory               *memory.Store
+	Skills               *skills.Registry
+	Artifacts            func() *artifact.Store
+	Guard                *loopguard.Guard
+	SnapCompact          *snapcompact.Engine
+	SnapDir              func() string
+	OnWorkspaceSwitch    func(ctx context.Context, newRoot string)
+	DeferLSPToMiddleware bool
+	Now                  func() time.Time
+}
+
+// ModifiedFile represents a file modified by a tool execution.
+type ModifiedFile struct {
+	AbsPath string `json:"absPath"`
+	RelPath string `json:"relPath"`
+	Content string `json:"content"`
+}
+
+// ToolOutcome represents the result of executing a native tool.
+type ToolOutcome struct {
+	Text          string              `json:"text"`
+	Images        []*mcp.ImageContent `json:"images,omitempty"`
+	IsError       bool                `json:"isError,omitempty"`
+	Structured    any                 `json:"structured,omitempty"`
+	ModifiedFiles []ModifiedFile      `json:"modifiedFiles,omitempty"`
+	SkipBudget    bool                `json:"skipBudget,omitempty"`
+}
+
+// ToolDef defines a native tool.
+type ToolDef struct {
+	Name             string                                                         `json:"name"`
+	Title            string                                                         `json:"title"`
+	Description      string                                                         `json:"description"`
+	InputSchema      map[string]any                                                 `json:"inputSchema"`
+	ReadOnly         bool                                                           `json:"readOnly"`
+	Idempotent       bool                                                           `json:"idempotent"`
+	RequiresWrite    bool                                                           `json:"requiresWrite"`
+	RequiresShell    bool                                                           `json:"requiresShell"`
+	RequiresGitPush  bool                                                           `json:"requiresGitPush"`
+	MutatesWorkspace bool                                                           `json:"mutatesWorkspace"`
+	Handler          func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome `json:"-"`
+}
+
+func ptrBool(b bool) *bool {
+	return &b
+}
+
+// BuildMCPTool converts a ToolDef into an mcp.Tool wire definition.
+func BuildMCPTool(def ToolDef, forceReadOnly bool) *mcp.Tool {
+	ro := def.ReadOnly || forceReadOnly
+	return &mcp.Tool{
+		Name:        def.Name,
+		Description: def.Description,
+		InputSchema: def.InputSchema,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           def.Title,
+			ReadOnlyHint:    ro,
+			IdempotentHint:  def.Idempotent,
+			DestructiveHint: ptrBool(false),
+			OpenWorldHint:   ptrBool(false),
+		},
+	}
+}

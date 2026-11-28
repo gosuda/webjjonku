@@ -1,0 +1,345 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/gitops"
+)
+
+func resolveGitWorkdirAndFilter(deps *Deps, workspaceAlias, rawPath string) (workdir, pathFilter string, err error) {
+	if strings.TrimSpace(rawPath) != "" {
+		resolved, rErr := deps.Workspace.ResolvePathInWorkspace(workspaceAlias, rawPath)
+		if rErr != nil {
+			return "", "", rErr
+		}
+		return resolved.Root, resolved.RelPath, nil
+	}
+	if strings.TrimSpace(workspaceAlias) != "" {
+		root, rErr := deps.Workspace.RootForWorkspace(workspaceAlias)
+		if rErr != nil {
+			return "", "", rErr
+		}
+		return root, "", nil
+	}
+	return deps.Workspace.ActiveRoot(), "", nil
+}
+
+// RegisterGitTools registers Category E tools (17-21):
+// git_status, git_log, show_diff, git_commit, git_push.
+func RegisterGitTools(deps *Deps) []ToolDef {
+	return []ToolDef{
+		{
+			Name:        "git_status",
+			Title:       "Git Status",
+			Description: "Shows git status porcelain v1 and branch info using safe non-interactive git flags.",
+			ReadOnly:    true,
+			Idempotent:  true,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"path":      map[string]any{"type": "string"},
+				},
+				"additionalProperties": false,
+			},
+			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
+				args, err := DecodeArgs[struct {
+					Workspace string `json:"workspace"`
+					Path      string `json:"path"`
+				}](rawArgs)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				if deps == nil || deps.Workspace == nil {
+					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
+				}
+
+				workdir, pathFilter, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				gitCtx := gitops.ContextWithEnv(ctx, deps.Workspace.EnvForPath(workdir))
+				status, err := gitops.Status(gitCtx, workdir, pathFilter)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: fmt.Sprintf("git status failed: %v", err)}
+				}
+				return ToolOutcome{Text: status}
+			},
+		},
+		{
+			Name:        "git_log",
+			Title:       "Git Log",
+			Description: "Shows git commit log with optional count (1..50, default 10), oneline format (default true), and path filter.",
+			ReadOnly:    true,
+			Idempotent:  true,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"count":     map[string]any{"type": "integer", "minimum": 1, "maximum": 50},
+					"oneline":   map[string]any{"type": "boolean"},
+					"path":      map[string]any{"type": "string"},
+				},
+				"additionalProperties": false,
+			},
+			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
+				args, err := DecodeArgs[struct {
+					Workspace string `json:"workspace"`
+					Count     int    `json:"count"`
+					Oneline   *bool  `json:"oneline"`
+					Path      string `json:"path"`
+				}](rawArgs)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				if deps == nil || deps.Workspace == nil {
+					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
+				}
+
+				count := args.Count
+				if count <= 0 {
+					count = 10
+				}
+				oneline := true
+				if args.Oneline != nil {
+					oneline = *args.Oneline
+				}
+
+				workdir, targetPath, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				gitCtx := gitops.ContextWithEnv(ctx, deps.Workspace.EnvForPath(workdir))
+				logOut, err := gitops.Log(gitCtx, workdir, count, oneline, targetPath)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: fmt.Sprintf("git log failed: %v", err)}
+				}
+				return ToolOutcome{Text: logOut}
+			},
+		},
+		{
+			Name:        "show_diff",
+			Title:       "Show Diff",
+			Description: "Shows incremental working-tree diff since last_diff, project_open, or git_head without mutating the repository index.",
+			ReadOnly:    true,
+			Idempotent:  true,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace":     map[string]any{"type": "string"},
+					"since":         map[string]any{"type": "string", "enum": []string{"last_diff", "project_open", "git_head"}},
+					"advance":       map[string]any{"type": "boolean"},
+					"include_patch": map[string]any{"type": "boolean"},
+					"path":          map[string]any{"type": "string"},
+				},
+				"additionalProperties": false,
+			},
+			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
+				args, err := DecodeArgs[struct {
+					Workspace    string `json:"workspace"`
+					Since        string `json:"since"`
+					Advance      *bool  `json:"advance"`
+					IncludePatch *bool  `json:"include_patch"`
+					Path         string `json:"path"`
+				}](rawArgs)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				if deps == nil || deps.Workspace == nil {
+					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
+				}
+				if deps.Checkpoints == nil {
+					return ToolOutcome{IsError: true, Text: "checkpoint manager not initialized"}
+				}
+
+				since := args.Since
+				if since == "" {
+					since = gitops.SinceLastDiff
+				}
+				advance := true
+				if args.Advance != nil {
+					advance = *args.Advance
+				}
+				includePatch := true
+				if args.IncludePatch != nil {
+					includePatch = *args.IncludePatch
+				}
+
+				workdir, targetPath, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				gitCtx := gitops.ContextWithEnv(ctx, deps.Workspace.EnvForPath(workdir))
+				diffRes, err := deps.Checkpoints.ShowDiff(gitCtx, workdir, gitops.ShowDiffRequest{
+					Since:        since,
+					Advance:      &advance,
+					IncludePatch: &includePatch,
+					Path:         targetPath,
+				})
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: fmt.Sprintf("show diff failed: %v", err)}
+				}
+				return ToolOutcome{
+					Text:       diffRes.Text,
+					Structured: diffRes,
+				}
+			},
+		},
+		{
+			Name:             "git_commit",
+			Title:            "Git Commit",
+			Description:      "Validates workspace paths and profile allowedGitEmails, stages specified paths or all changes (stage_all=true), and creates a git commit.",
+			ReadOnly:         false,
+			Idempotent:       false,
+			RequiresWrite:    true,
+			MutatesWorkspace: true,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"message":   map[string]any{"type": "string", "minLength": 1},
+					"paths":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"stage_all": map[string]any{"type": "boolean"},
+				},
+				"required":             []string{"message"},
+				"additionalProperties": false,
+			},
+			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
+				args, err := DecodeArgs[struct {
+					Workspace string   `json:"workspace"`
+					Message   string   `json:"message"`
+					Paths     []string `json:"paths"`
+					StageAll  bool     `json:"stage_all"`
+				}](rawArgs)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				if strings.TrimSpace(args.Message) == "" {
+					return ToolOutcome{IsError: true, Text: "commit message is required"}
+				}
+				if deps == nil || deps.Workspace == nil {
+					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
+				}
+
+				cfg := getConfig(deps)
+				if !cfg.AllowWrite {
+					return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
+				}
+
+				workdir := deps.Workspace.ActiveRoot()
+				if strings.TrimSpace(args.Workspace) != "" {
+					root, rErr := deps.Workspace.RootForWorkspace(args.Workspace)
+					if rErr != nil {
+						return ToolOutcome{IsError: true, Text: rErr.Error()}
+					}
+					workdir = root
+				}
+				relPaths := make([]string, 0, len(args.Paths))
+				for i, p := range args.Paths {
+					if strings.HasPrefix(p, "-") {
+						return ToolOutcome{IsError: true, Text: fmt.Sprintf("invalid flag-like path: %s", p)}
+					}
+					resolved, err := deps.Workspace.ResolvePathInWorkspace(args.Workspace, p)
+					if err != nil {
+						return ToolOutcome{IsError: true, Text: err.Error()}
+					}
+					if i == 0 && strings.TrimSpace(args.Workspace) == "" && resolved.Root != "" {
+						workdir = resolved.Root
+					} else if resolved.Root != workdir {
+						return ToolOutcome{IsError: true, Text: fmt.Sprintf("path %q belongs to different workspace root %q than %q", p, resolved.Root, workdir)}
+					}
+					relPaths = append(relPaths, resolved.RelPath)
+				}
+
+				gitCtx := gitops.ContextWithEnv(ctx, deps.Workspace.EnvForPath(workdir))
+
+				// Enforce profile allowedGitEmails guardrail before committing so work/personal
+				// identities can never cross-contaminate repositories.
+				if len(cfg.Git.AllowedGitEmails) > 0 {
+					_, email := gitops.EffectiveIdentity(gitCtx, workdir)
+					if !config.MatchAllowedGitEmail(email, cfg.Git.AllowedGitEmails) {
+						return ToolOutcome{
+							IsError: true,
+							Text: fmt.Sprintf(
+								"git commit blocked by profile allowedGitEmails: effective git user.email %q is not in %v",
+								email,
+								cfg.Git.AllowedGitEmails,
+							),
+						}
+					}
+				}
+
+				if deps.Checkpoints != nil {
+					_ = deps.Checkpoints.RecordPreMutation(gitCtx, workdir)
+				}
+
+				out, err := gitops.Commit(gitCtx, workdir, gitops.CommitRequest{
+					Message:  args.Message,
+					Paths:    relPaths,
+					StageAll: args.StageAll,
+				})
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: fmt.Sprintf("git commit failed: %v", err)}
+				}
+				return ToolOutcome{Text: out}
+			},
+		},
+		{
+			Name:             "git_push",
+			Title:            "Git Push",
+			Description:      "Validates remote and branch refs and pushes refs/heads/<branch> to remote when git.allowPush is enabled.",
+			ReadOnly:         false,
+			Idempotent:       false,
+			RequiresWrite:    false,
+			RequiresGitPush:  true,
+			MutatesWorkspace: true,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"remote":    map[string]any{"type": "string"},
+					"branch":    map[string]any{"type": "string"},
+				},
+				"additionalProperties": false,
+			},
+			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
+				args, err := DecodeArgs[struct {
+					Workspace string `json:"workspace"`
+					Remote    string `json:"remote"`
+					Branch    string `json:"branch"`
+				}](rawArgs)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				if deps == nil || deps.Workspace == nil {
+					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
+				}
+
+				cfg := getConfig(deps)
+				if !cfg.Git.AllowPush {
+					return ToolOutcome{IsError: true, Text: "git push not allowed by configuration (git.allowPush is false)"}
+				}
+
+				remote := args.Remote
+				if remote == "" {
+					remote = "origin"
+				}
+
+				workdir, _, err := resolveGitWorkdirAndFilter(deps, args.Workspace, "")
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				gitCtx := gitops.ContextWithEnv(ctx, deps.Workspace.EnvForPath(workdir))
+				out, err := gitops.Push(gitCtx, workdir, remote, args.Branch)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: fmt.Sprintf("git push failed: %v", err)}
+				}
+				return ToolOutcome{Text: out}
+			},
+		},
+	}
+}

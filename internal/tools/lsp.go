@@ -1,0 +1,135 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+
+	"gosuda.org/webjjonku/internal/lsp"
+)
+
+// RegisterLSPTool registers Category C tool (14): lsp.
+func RegisterLSPTool(deps *Deps) []ToolDef {
+	return []ToolDef{
+		{
+			Name:             "lsp",
+			Title:            "LSP Operations",
+			Description:      "Semantic code intelligence via LSP pool (diagnostics, definition, type_definition, implementation, references, hover, symbols, rename, code_actions). Resolves 1-based line + symbol#N to UTF-16 column.",
+			ReadOnly:         false,
+			Idempotent:       false,
+			RequiresWrite:    false,
+			MutatesWorkspace: false,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":   map[string]any{"type": "string", "enum": []string{"diagnostics", "definition", "type_definition", "implementation", "references", "hover", "symbols", "rename", "code_actions"}},
+					"path":     map[string]any{"type": "string"},
+					"line":     map[string]any{"type": "integer", "minimum": 1},
+					"symbol":   map[string]any{"type": "string"},
+					"new_name": map[string]any{"type": "string"},
+					"query":    map[string]any{"type": "string"},
+					"apply":    map[string]any{"type": "boolean"},
+				},
+				"required":             []string{"action"},
+				"additionalProperties": false,
+			},
+			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
+				args, err := DecodeArgs[struct {
+					Action  string `json:"action"`
+					Path    string `json:"path"`
+					Line    int    `json:"line"`
+					Symbol  string `json:"symbol"`
+					NewName string `json:"new_name"`
+					Query   string `json:"query"`
+					Apply   bool   `json:"apply"`
+				}](rawArgs)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				if deps == nil || deps.Workspace == nil {
+					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
+				}
+				if deps.LSP == nil {
+					return ToolOutcome{IsError: true, Text: "LSP pool not initialized"}
+				}
+
+				var absPath string
+				var rootPath string
+				if args.Path != "" {
+					resolved, err := deps.Workspace.ResolvePath(args.Path)
+					if err != nil {
+						return ToolOutcome{IsError: true, Text: err.Error()}
+					}
+					absPath = resolved.AbsPath
+					rootPath = resolved.Root
+				} else {
+					rootPath = deps.Workspace.ActiveRoot()
+				}
+
+				cfg := getConfig(deps)
+				if args.Apply && (args.Action == "rename" || args.Action == "code_actions") {
+					if !cfg.AllowWrite {
+						return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
+					}
+					if deps.Checkpoints != nil && rootPath != "" {
+						_ = deps.Checkpoints.RecordPreMutation(ctx, rootPath)
+					}
+				}
+
+				req := lsp.Request{
+					Action:  args.Action,
+					Path:    absPath,
+					Line:    args.Line,
+					Symbol:  args.Symbol,
+					NewName: args.NewName,
+					Query:   args.Query,
+					Apply:   args.Apply,
+				}
+
+				resp, err := deps.LSP.Execute(ctx, rootPath, req)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: fmt.Sprintf("LSP execution failed: %v", err)}
+				}
+
+				var modFiles []ModifiedFile
+				if len(resp.Applied) > 0 {
+					fileIO := newConfinedFileIO(deps.Workspace, cfg.AllowShell)
+					for _, rel := range resp.Applied {
+						candidate := rel
+						if !filepath.IsAbs(candidate) && rootPath != "" {
+							candidate = filepath.Join(rootPath, rel)
+						}
+						resolved, rErr := deps.Workspace.ResolvePath(candidate)
+						if rErr != nil {
+							if deps.Guard != nil {
+								deps.Guard.RecordFileWrite(rel)
+							}
+							continue
+						}
+						if deps.Guard != nil {
+							deps.Guard.InvalidatePath(resolved.AbsPath)
+							deps.Guard.RecordFileWrite(resolved.RelPath)
+						}
+						if data, readErr := fileIO.ReadFile(resolved.AbsPath); readErr == nil {
+							content := string(data)
+							if deps.Edits != nil {
+								deps.Edits.RecordSnapshot(resolved.AbsPath, content, nil)
+							}
+							modFiles = append(modFiles, ModifiedFile{
+								AbsPath: resolved.AbsPath,
+								RelPath: resolved.RelPath,
+								Content: content,
+							})
+						}
+					}
+				}
+
+				return ToolOutcome{
+					Text:          resp.Text,
+					ModifiedFiles: modFiles,
+				}
+			},
+		},
+	}
+}

@@ -1,0 +1,1091 @@
+package hashline
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// UnseenLinesError reports that one or more sections referenced lines not yet
+// recorded in EditStore, optionally carrying inline revealed lines (up to 40).
+type UnseenLinesError struct {
+	Details  string
+	Revealed map[string][]int // canonical path -> revealed lines (only when not wide/truncated)
+	Wide     bool
+}
+
+func (e *UnseenLinesError) Error() string {
+	return e.Details
+}
+
+func (e *UnseenLinesError) Unwrap() error {
+	return ErrUnseenLines
+}
+
+// TagMismatchError reports a file tag mismatch along with actual [PATH#TAG]
+// and +/-2 context lines around referenced anchors.
+type TagMismatchError struct {
+	Path      string
+	Expected  string
+	Actual    string
+	Reason    string
+	ReplyBody string
+}
+
+func (e *TagMismatchError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("tag mismatch for %s (expected #%s, actual #%s; %s)\n%s", e.Path, e.Expected, e.Actual, e.Reason, e.ReplyBody)
+	}
+	return fmt.Sprintf("tag mismatch for %s (expected #%s, actual #%s)\n%s", e.Path, e.Expected, e.Actual, e.ReplyBody)
+}
+
+func (e *TagMismatchError) Unwrap() error {
+	return ErrTagMismatch
+}
+
+type stagedSection struct {
+	displayPath string
+	canonical   string
+	moveDest    string
+	moveDisplay string
+	removed     bool
+	changed     bool
+	beforeLines []string
+	afterLines  []string
+	afterRaw    string
+	newTag      string
+	warnings    []string
+}
+
+type virtualFile struct {
+	raw     string
+	removed bool
+}
+
+// Apply parses input, validates and stages all sections against fs and the
+// store's seen-line provenance (with shifted-anchor rescue, 40-line inline
+// reveal, and Myers stale-tag recovery), writes atomically on success, and
+// commits clipboard/snapshot state only after disk writes succeed.
+func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ApplyResult{}, err
+	}
+	if fs == nil {
+		return ApplyResult{}, fmt.Errorf("nil FileIO")
+	}
+
+	patch, err := ParsePatch(input)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if patch.Aborted {
+		return ApplyResult{Aborted: true}, nil
+	}
+	if len(patch.Sections) == 0 {
+		return ApplyResult{Warnings: patch.Warnings}, nil
+	}
+
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return ApplyResult{}, err
+	}
+
+	// Start transactional clipboard batch from persisted named registers.
+	s.mu.RLock()
+	workClip := s.clipboard.StartBatch()
+	s.mu.RUnlock()
+
+	vfs := make(map[string]virtualFile)
+	staged := make([]stagedSection, 0, len(patch.Sections))
+	allWarnings := slices.Clone(patch.Warnings)
+
+	var unseenBlocks []string
+	revealedMap := make(map[string][]int)
+	anyWide := false
+
+	for _, sec := range patch.Sections {
+		if err := ctx.Err(); err != nil {
+			return ApplyResult{}, err
+		}
+
+		canonical, err := fs.ResolveCanonical(sec.Path)
+		if err != nil {
+			return ApplyResult{}, fmt.Errorf("resolving %q: %w", sec.Path, err)
+		}
+
+		// Load current file content (from virtual overlay if modified earlier in same batch).
+		var rawBytes []byte
+		if vf, exists := vfs[canonical]; exists {
+			if vf.removed {
+				return ApplyResult{}, fmt.Errorf("file %q was removed by an earlier section in this patch", sec.Path)
+			}
+			rawBytes = []byte(vf.raw)
+		} else {
+			rawBytes, err = fs.ReadFile(canonical)
+			if err != nil {
+				return ApplyResult{}, fmt.Errorf("reading %q: %w", sec.Path, err)
+			}
+		}
+
+		rawText := string(rawBytes)
+		actualTag, canSnapshot := FileHashWithCutoff(rawBytes)
+		tf := parseTextFormat(rawText)
+
+		// Validate MV destination canonical path if present.
+		var moveDestCanonical, moveDisplay string
+		hasRem := false
+		for _, op := range sec.Ops {
+			if op.Kind == OpRem {
+				hasRem = true
+			}
+			if op.Kind == OpMove {
+				destCanon, err := fs.ResolveCanonical(op.MoveDest)
+				if err != nil {
+					return ApplyResult{}, fmt.Errorf("resolving MV destination %q: %w", op.MoveDest, err)
+				}
+				if destCanon == canonical {
+					return ApplyResult{}, fmt.Errorf("cannot MV %q to the same canonical path", sec.Path)
+				}
+				moveDestCanonical = destCanon
+				moveDisplay = op.MoveDest
+			}
+		}
+
+		// Handle tag mismatch vs exact match.
+		if actualTag != sec.Tag {
+			staleSnap, hasStale := s.ByHash(canonical, sec.Tag)
+			if !hasStale {
+				mismatchErr := s.buildMismatchError(canonical, sec.Path, sec.Tag, actualTag, rawText, tf.lines, sec.Ops, "no retained snapshot matches expected tag", canSnapshot)
+				return ApplyResult{}, mismatchErr
+			}
+
+			// If unseen errors already exist in earlier sections, skip mutating clipboard further.
+			rec, recErr := attemptStaleRecovery(canonical, sec, staleSnap, tf.lines, tf.normalized, workClip)
+			if recErr != nil {
+				mismatchErr := s.buildMismatchError(canonical, sec.Path, sec.Tag, actualTag, rawText, tf.lines, sec.Ops, recErr.Error(), canSnapshot)
+				return ApplyResult{}, mismatchErr
+			}
+
+			allWarnings = append(allWarnings, rec.warnings...)
+			workClip = rec.clipAfter
+
+			if len(unseenBlocks) > 0 {
+				continue
+			}
+
+			afterRaw := formatLines(rec.afterLines, tf.hasBOM, tf.hasCRLF, effectiveTrailingNL(tf, rec.afterLines))
+			changed := afterRaw != rawText || moveDestCanonical != "" || hasRem
+			newTag := FileHash(afterRaw)
+
+			staged = append(staged, stagedSection{
+				displayPath: sec.Path,
+				canonical:   canonical,
+				moveDest:    moveDestCanonical,
+				moveDisplay: moveDisplay,
+				removed:     hasRem,
+				changed:     changed,
+				beforeLines: tf.lines,
+				afterLines:  rec.afterLines,
+				afterRaw:    afterRaw,
+				newTag:      newTag,
+			})
+			updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
+			continue
+		}
+
+		// Exact tag match: resolve blocks on current file.
+		resolved, err := resolveSectionOps(canonical, tf.lines, sec.Ops)
+		if err != nil {
+			return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
+		}
+
+		// Check seen_lines provenance (with shifted-anchor rescue & 40-line / 512-col inline reveal).
+		if canSnapshot {
+			var restrictedSeen map[int]struct{}
+			if snap, hasSnap := s.ByHash(canonical, actualTag); hasSnap {
+				restrictedSeen = snap.SeenLines
+			} else if retiredSeen, hasRetired := s.seenLinesForContent(canonical, PayloadHash(tf.normalized)); hasRetired {
+				restrictedSeen = retiredSeen
+			}
+			if restrictedSeen != nil {
+				unseen, rescued := s.checkSeenLines(canonical, tf.lines, resolved, restrictedSeen)
+				_ = rescued
+				if len(unseen) > 0 {
+					block, revealed, wide := s.formatUnseenReveal(canonical, sec.Path, actualTag, rawText, tf.lines, unseen)
+					unseenBlocks = append(unseenBlocks, block)
+					if wide {
+						anyWide = true
+					}
+					if len(revealed) > 0 {
+						revealedMap[canonical] = revealed
+					}
+					// Multi-section staging: continue checking subsequent sections so one error reveals all unseen lines!
+					continue
+				}
+			}
+		}
+
+		// If an earlier section had unseen lines, skip applying mutations and continue scanning remaining sections.
+		if len(unseenBlocks) > 0 {
+			continue
+		}
+
+		afterLines, err := executeResolvedOps(tf.lines, resolved, workClip)
+		if err != nil {
+			return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
+		}
+
+		afterRaw := formatLines(afterLines, tf.hasBOM, tf.hasCRLF, effectiveTrailingNL(tf, afterLines))
+		changed := afterRaw != rawText || moveDestCanonical != "" || hasRem
+		newTag := FileHash(afterRaw)
+
+		staged = append(staged, stagedSection{
+			displayPath: sec.Path,
+			canonical:   canonical,
+			moveDest:    moveDestCanonical,
+			moveDisplay: moveDisplay,
+			removed:     hasRem,
+			changed:     changed,
+			beforeLines: tf.lines,
+			afterLines:  afterLines,
+			afterRaw:    afterRaw,
+			newTag:      newTag,
+		})
+		updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
+	}
+
+	if len(unseenBlocks) > 0 {
+		return ApplyResult{}, &UnseenLinesError{
+			Details:  strings.Join(unseenBlocks, "\n\n"),
+			Revealed: revealedMap,
+			Wide:     anyWide,
+		}
+	}
+
+	// Check if the entire patch is a no-op (no content change, move, or remove).
+	anyChanged := false
+	for _, st := range staged {
+		if st.changed {
+			anyChanged = true
+			break
+		}
+	}
+	if !anyChanged {
+		noopKey := fmt.Sprintf("%016x", PayloadHash(strings.TrimSpace(input)))
+		s.mu.Lock()
+		if s.lastNoopKey == noopKey {
+			s.consecutiveNoops++
+		} else {
+			s.lastNoopKey = noopKey
+			s.consecutiveNoops = 1
+		}
+		count := s.consecutiveNoops
+		s.mu.Unlock()
+
+		res := ApplyResult{
+			Output:      "No changes applied (file content already matches target).",
+			Warnings:    allWarnings,
+			NoopCount:   count,
+			SectionTags: make(map[string]string),
+		}
+		for _, st := range staged {
+			res.SectionTags[st.canonical] = st.newTag
+		}
+		if count >= NoopHardLimit {
+			res.Stopped = true
+			return res, fmt.Errorf("%w: identical no-op patch submitted %d times; re-read the file or change approach", ErrNoopStop, count)
+		}
+		return res, nil
+	}
+
+	// Commit disk writes BEFORE committing clipboard or EditStore state.
+	// If any disk operation fails, clipboard and store remain unchanged (transactional rollback).
+	for _, st := range staged {
+		if err := ctx.Err(); err != nil {
+			return ApplyResult{}, err
+		}
+		if st.removed {
+			if err := fs.RemoveFile(st.canonical); err != nil {
+				return ApplyResult{}, fmt.Errorf("removing %q: %w", st.displayPath, err)
+			}
+			continue
+		}
+		if st.changed {
+			if err := fs.WriteFileAtomic(st.canonical, []byte(st.afterRaw)); err != nil {
+				return ApplyResult{}, fmt.Errorf("writing %q: %w", st.displayPath, err)
+			}
+		}
+		if st.moveDest != "" {
+			if err := fs.RenameFile(st.canonical, st.moveDest); err != nil {
+				return ApplyResult{}, fmt.Errorf("moving %q to %q: %w", st.displayPath, st.moveDisplay, err)
+			}
+		}
+	}
+
+	// All disk writes succeeded: build compact previews, commit clipboard, reset no-op state, and update EditStore.
+	res := ApplyResult{
+		Moved:       make(map[string]string),
+		Warnings:    allWarnings,
+		SectionTags: make(map[string]string),
+	}
+
+	var outParts []string
+	for _, st := range staged {
+		if st.removed {
+			res.Removed = append(res.Removed, st.canonical)
+			outParts = append(outParts, fmt.Sprintf("Removed %s", st.displayPath))
+			s.mu.Lock()
+			s.removePathLocked(st.canonical)
+			s.mu.Unlock()
+			continue
+		}
+
+		preview := BuildCompactDiffPreview(st.displayPath, st.newTag, st.moveDisplay, st.beforeLines, st.afterLines)
+		outParts = append(outParts, preview)
+
+		targetCanonical := st.canonical
+		if st.moveDest != "" {
+			res.Moved[st.canonical] = st.moveDest
+			targetCanonical = st.moveDest
+			s.mu.Lock()
+			s.removePathLocked(st.canonical)
+			s.mu.Unlock()
+		}
+		res.Modified = append(res.Modified, targetCanonical)
+		res.SectionTags[targetCanonical] = st.newTag
+
+		seenFromPreview := SeenLinesFromBody(preview)
+		if seenFromPreview == nil {
+			seenFromPreview = []int{}
+		}
+		s.RecordEdit(targetCanonical, st.afterRaw, seenFromPreview)
+	}
+
+	s.mu.Lock()
+	s.clipboard.CommitFrom(workClip)
+	s.lastNoopKey = ""
+	s.consecutiveNoops = 0
+	s.mu.Unlock()
+
+	res.Output = strings.Join(outParts, "\n\n")
+	return res, nil
+}
+
+func updateVFS(vfs map[string]virtualFile, canonical, moveDest, afterRaw string, removed bool) {
+	if removed {
+		vfs[canonical] = virtualFile{removed: true}
+		return
+	}
+	if moveDest != "" {
+		vfs[canonical] = virtualFile{removed: true}
+		vfs[moveDest] = virtualFile{raw: afterRaw}
+		return
+	}
+	vfs[canonical] = virtualFile{raw: afterRaw}
+}
+
+func effectiveTrailingNL(tf textFormat, afterLines []string) bool {
+	if len(afterLines) == 0 {
+		return false
+	}
+	if len(tf.lines) == 0 {
+		return true
+	}
+	return tf.trailingNL
+}
+
+func resolveSectionOps(canonical string, lines []string, ops []Operation) ([]resolvedOp, error) {
+	resolved := make([]resolvedOp, 0, len(ops))
+	for _, op := range ops {
+		r := resolvedOp{op: op, start: op.Start, end: op.End}
+		switch op.Kind {
+		case OpPutBlock, OpCutBlock, OpPasteBlock, OpPutAfterBlock, OpPasteAfterBlock:
+			endLine, err := ResolveBlock(canonical, lines, op.Start)
+			if err != nil {
+				return nil, err
+			}
+			r.start = op.Start
+			r.end = endLine
+			r.hasRange = op.Kind != OpPutAfterBlock && op.Kind != OpPasteAfterBlock
+		case OpPutRange, OpCutRange, OpPasteRange:
+			if op.Start < 1 || op.End > len(lines) {
+				return nil, fmt.Errorf("line %d: range %d.=%d out of bounds (file has %d lines)", op.LineNo, op.Start, op.End, len(lines))
+			}
+			r.hasRange = true
+		case OpPutBefore, OpPasteBefore:
+			if op.Start > 1 && op.Start > len(lines)+1 {
+				return nil, fmt.Errorf("line %d: insert before line %d out of bounds (file has %d lines)", op.LineNo, op.Start, len(lines))
+			}
+		case OpPutAfter, OpPasteAfter:
+			if op.Start < 1 || op.Start > len(lines) {
+				return nil, fmt.Errorf("line %d: insert after line %d out of bounds (file has %d lines)", op.LineNo, op.Start, len(lines))
+			}
+		}
+		resolved = append(resolved, r)
+	}
+
+	// Verify no overlapping ranges after block resolution (exact duplicate PUT ranges already coalesced in parser).
+	type span struct {
+		start, end int
+		lineNo     int
+	}
+	var spans []span
+	for _, r := range resolved {
+		if !r.hasRange {
+			continue
+		}
+		for _, prev := range spans {
+			if r.start <= prev.end && prev.start <= r.end {
+				return nil, fmt.Errorf("line %d: resolved range %d.=%d overlaps with %d.=%d", r.op.LineNo, r.start, r.end, prev.start, prev.end)
+			}
+		}
+		spans = append(spans, span{start: r.start, end: r.end, lineNo: r.op.LineNo})
+	}
+	return resolved, nil
+}
+
+// executeResolvedOps runs clipboard operations in authored textual order and
+// applies all line replacements, deletions, and gap insertions against lines.
+func executeResolvedOps(lines []string, ops []resolvedOp, clip *Clipboard) ([]string, error) {
+	type replacement struct {
+		start int
+		end   int
+		lines []string
+	}
+	var replacements []replacement
+	insertsBefore := make(map[int][]string) // 1-based line N (1 = BOF)
+	insertsAfter := make(map[int][]string)  // 1-based line N
+	var insertsEOF []string
+
+	for _, r := range ops {
+		switch r.op.Kind {
+		case OpPutRange, OpPutBlock:
+			replacements = append(replacements, replacement{
+				start: r.start,
+				end:   r.end,
+				lines: slices.Clone(r.op.Lines),
+			})
+		case OpCutRange, OpCutBlock:
+			captured := slices.Clone(lines[r.start-1 : r.end])
+			clip.Cut(r.op.Register, captured)
+			replacements = append(replacements, replacement{
+				start: r.start,
+				end:   r.end,
+				lines: nil,
+			})
+		case OpPasteRange, OpPasteBlock:
+			pasted, err := clip.Paste(r.op.Register)
+			if err != nil {
+				return nil, err
+			}
+			replacements = append(replacements, replacement{
+				start: r.start,
+				end:   r.end,
+				lines: pasted,
+			})
+		case OpPutBefore:
+			insertsBefore[r.start] = append(insertsBefore[r.start], r.op.Lines...)
+		case OpPasteBefore:
+			pasted, err := clip.Paste(r.op.Register)
+			if err != nil {
+				return nil, err
+			}
+			insertsBefore[r.start] = append(insertsBefore[r.start], pasted...)
+		case OpPutAfter:
+			insertsAfter[r.start] = append(insertsAfter[r.start], r.op.Lines...)
+		case OpPasteAfter:
+			pasted, err := clip.Paste(r.op.Register)
+			if err != nil {
+				return nil, err
+			}
+			insertsAfter[r.start] = append(insertsAfter[r.start], pasted...)
+		case OpPutAfterBlock:
+			insertsAfter[r.end] = append(insertsAfter[r.end], r.op.Lines...)
+		case OpPasteAfterBlock:
+			pasted, err := clip.Paste(r.op.Register)
+			if err != nil {
+				return nil, err
+			}
+			insertsAfter[r.end] = append(insertsAfter[r.end], pasted...)
+		case OpPutEOF:
+			insertsEOF = append(insertsEOF, r.op.Lines...)
+		case OpPasteEOF:
+			pasted, err := clip.Paste(r.op.Register)
+			if err != nil {
+				return nil, err
+			}
+			insertsEOF = append(insertsEOF, pasted...)
+		case OpRem, OpMove:
+			// Handled at section level after edits.
+		}
+	}
+
+	sort.Slice(replacements, func(i, j int) bool {
+		return replacements[i].start < replacements[j].start
+	})
+
+	repByStart := make(map[int]replacement, len(replacements))
+	for _, rep := range replacements {
+		repByStart[rep.start] = rep
+	}
+
+	out := make([]string, 0, len(lines)+len(insertsEOF))
+	n := len(lines)
+
+	// Handle BOF inserts even on empty files.
+	if n == 0 {
+		out = append(out, insertsBefore[1]...)
+		out = append(out, insertsEOF...)
+		return out, nil
+	}
+
+	for ln := 1; ln <= n; {
+		if ins, ok := insertsBefore[ln]; ok {
+			out = append(out, ins...)
+		}
+		if rep, ok := repByStart[ln]; ok {
+			out = append(out, rep.lines...)
+			// Emit any insertsAfter attached to the end of this replaced range.
+			for k := rep.start; k <= rep.end; k++ {
+				if ins, ok := insertsAfter[k]; ok {
+					out = append(out, ins...)
+				}
+			}
+			ln = rep.end + 1
+			continue
+		}
+		out = append(out, lines[ln-1])
+		if ins, ok := insertsAfter[ln]; ok {
+			out = append(out, ins...)
+		}
+		ln++
+	}
+
+	// Handle insertBefore(n+1) if explicitly targeted.
+	if ins, ok := insertsBefore[n+1]; ok {
+		out = append(out, ins...)
+	}
+	out = append(out, insertsEOF...)
+	return out, nil
+}
+
+// checkSeenLines validates every anchor line against seenSet, attempting
+// shifted-anchor rescue before reporting unseen lines.
+func (s *EditStore) checkSeenLines(canonical string, currentLines []string, ops []resolvedOp, seenSet map[int]struct{}) ([]int, int) {
+	rescuedSet := make(map[int]struct{})
+	retained := s.retainedVersions(canonical)
+
+	// Attempt shifted-anchor rescue on replacement ops.
+	for _, r := range ops {
+		if r.op.Kind != OpPutRange && r.op.Kind != OpPutBlock {
+			continue
+		}
+		var opUnseen []int
+		for ln := r.start; ln <= r.end; ln++ {
+			if _, ok := seenSet[ln]; !ok {
+				opUnseen = append(opUnseen, ln)
+			}
+		}
+		if len(opUnseen) == 0 {
+			continue
+		}
+		if rescueShiftedAnchors(currentLines, r, opUnseen, retained) {
+			for _, ln := range opUnseen {
+				rescuedSet[ln] = struct{}{}
+			}
+		}
+	}
+
+	unseenMap := make(map[int]struct{})
+	for _, r := range ops {
+		if !opUsesLineAnchor(r.op) {
+			continue
+		}
+		switch r.op.Kind {
+		case OpPutRange, OpPutBlock, OpCutRange, OpCutBlock, OpPasteRange, OpPasteBlock:
+			for ln := r.start; ln <= r.end; ln++ {
+				if _, ok := seenSet[ln]; !ok {
+					if _, rescued := rescuedSet[ln]; !rescued {
+						unseenMap[ln] = struct{}{}
+					}
+				}
+			}
+		case OpPutAfterBlock, OpPasteAfterBlock:
+			for _, ln := range []int{r.start, r.end} {
+				if _, ok := seenSet[ln]; !ok {
+					unseenMap[ln] = struct{}{}
+				}
+			}
+		default:
+			if _, ok := seenSet[r.start]; !ok {
+				unseenMap[r.start] = struct{}{}
+			}
+		}
+	}
+
+	if len(unseenMap) == 0 {
+		return nil, len(rescuedSet)
+	}
+	unseen := make([]int, 0, len(unseenMap))
+	for ln := range unseenMap {
+		unseen = append(unseen, ln)
+	}
+	sort.Ints(unseen)
+	return unseen, len(rescuedSet)
+}
+
+// rescueShiftedAnchors returns true if every unseen line in the replacement op
+// images a previously-seen line in a retained snapshot via Myers diff AND the
+// replacement body carries unique, token-bounded current content (>= 8 trimmed
+// chars, occurring once in currentLines) of both endpoints (first and last in order).
+func rescueShiftedAnchors(currentLines []string, r resolvedOp, opUnseen []int, retained []Snapshot) bool {
+	if len(r.op.Lines) == 0 || r.start < 1 || r.end > len(currentLines) {
+		return false
+	}
+
+	// First check endpoint unique token-bounded content in replacement body.
+	firstLine := currentLines[r.start-1]
+	lastLine := currentLines[r.end-1]
+
+	firstPos, okFirst := findUniqueEndpointInBody(firstLine, r.op.Lines, currentLines, 0)
+	if !okFirst {
+		return false
+	}
+	startSearch := firstPos
+	if r.start == r.end {
+		// Single-line replacement: first == last already matched at firstPos.
+	} else {
+		_, okLast := findUniqueEndpointInBody(lastLine, r.op.Lines, currentLines, startSearch)
+		if !okLast {
+			return false
+		}
+	}
+
+	// Check whether every unseen anchor images a seen line in at least one retained snapshot.
+	for _, prev := range retained {
+		revMap := BuildReverseLineMap(prev.Lines, currentLines)
+		allMappedAndSeen := true
+		for _, ln := range opUnseen {
+			prevLn, ok := revMap[ln]
+			if !ok {
+				allMappedAndSeen = false
+				break
+			}
+			if prev.SeenLines != nil {
+				if _, seen := prev.SeenLines[prevLn]; !seen {
+					allMappedAndSeen = false
+					break
+				}
+			}
+		}
+		if allMappedAndSeen {
+			return true
+		}
+	}
+	return false
+}
+
+// findUniqueEndpointInBody checks whether body[fromIdx:] contains unique,
+// token-bounded content (>= 8 trimmed chars, occurring once across allLines)
+// derived from targetLine.
+func findUniqueEndpointInBody(targetLine string, body []string, allLines []string, fromIdx int) (int, bool) {
+	trimmed := strings.TrimSpace(targetLine)
+	if len(trimmed) < 8 {
+		return -1, false
+	}
+
+	// Candidate 1: the whole trimmed endpoint line.
+	if countTokenBoundedOccurrences(trimmed, allLines) == 1 {
+		for i := fromIdx; i < len(body); i++ {
+			if containsTokenBounded(body[i], trimmed) {
+				return i, true
+			}
+		}
+	}
+
+	// Candidate 2: token-bounded contiguous sub-spans of trimmed (>= 8 chars) that occur once in allLines.
+	spans := extractTokenSpans(trimmed)
+	for length := len(spans); length >= 1; length-- {
+		for start := 0; start+length <= len(spans); start++ {
+			sub := strings.TrimSpace(trimmed[spans[start].start:spans[start+length-1].end])
+			if len(sub) < 8 {
+				continue
+			}
+			if countTokenBoundedOccurrences(sub, allLines) != 1 {
+				continue
+			}
+			for i := fromIdx; i < len(body); i++ {
+				if containsTokenBounded(body[i], sub) {
+					return i, true
+				}
+			}
+		}
+	}
+	return -1, false
+}
+
+type byteSpan struct{ start, end int }
+
+func extractTokenSpans(s string) []byteSpan {
+	var out []byteSpan
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		start := i
+		if isIdentByte(s[i]) {
+			for i < len(s) && isIdentByte(s[i]) {
+				i++
+			}
+		} else {
+			for i < len(s) && !isIdentByte(s[i]) && s[i] != ' ' && s[i] != '\t' {
+				i++
+			}
+		}
+		out = append(out, byteSpan{start: start, end: i})
+	}
+	return out
+}
+
+func isIdentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func containsTokenBounded(haystack, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	startNeedIdent := isIdentByte(needle[0])
+	endNeedIdent := isIdentByte(needle[len(needle)-1])
+
+	offset := 0
+	for offset <= len(haystack)-len(needle) {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		abs := offset + idx
+		leftOK := !startNeedIdent || abs == 0 || !isIdentByte(haystack[abs-1])
+		rightPos := abs + len(needle)
+		rightOK := !endNeedIdent || rightPos == len(haystack) || !isIdentByte(haystack[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = abs + 1
+	}
+	return false
+}
+
+func countTokenBoundedOccurrences(needle string, lines []string) int {
+	count := 0
+	for _, line := range lines {
+		if containsTokenBounded(line, needle) {
+			count++
+			if count > 1 {
+				return count
+			}
+		}
+	}
+	return count
+}
+
+func (s *EditStore) formatUnseenReveal(canonical, displayPath, tag, rawText string, lines []string, unseen []int) (block string, revealed []int, wide bool) {
+	// Check 512-column rune limit across ALL unseen lines first.
+	for _, ln := range unseen {
+		if ln >= 1 && ln <= len(lines) {
+			if cols := utf8.RuneCountInString(lines[ln-1]); cols > SeenLineRevealMaxColumns {
+				msg := fmt.Sprintf("[%s#%s]\nUnseen anchor line %d is %d columns wide (exceeds %d-column inline reveal limit); inspect with read_file before editing.", displayPath, tag, ln, cols, SeenLineRevealMaxColumns)
+				return msg, nil, true
+			}
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "[%s#%s]\nUnseen anchor lines (must be observed before editing):\n", displayPath, tag)
+
+	truncated := len(unseen) > SeenLineRevealCap
+	limit := len(unseen)
+	if truncated {
+		limit = SeenLineRevealCap
+	}
+
+	shown := unseen[:limit]
+	for i, ln := range shown {
+		if i > 0 && ln > shown[i-1]+1 {
+			b.WriteString("...\n")
+		}
+		if ln >= 1 && ln <= len(lines) {
+			fmt.Fprintf(&b, "%d:%s\n", ln, lines[ln-1])
+		}
+	}
+
+	if truncated {
+		fmt.Fprintf(&b, "... (%d more unseen lines; use read_file to inspect)\n", len(unseen)-limit)
+		return strings.TrimRight(b.String(), "\n"), nil, false
+	}
+
+	// Not truncated: immediately record revealed lines in EditStore so an identical retry succeeds!
+	if _, exists := s.ByHash(canonical, tag); exists {
+		s.RecordSeenLines(canonical, tag, shown)
+	} else {
+		s.RecordSnapshot(canonical, rawText, shown)
+	}
+	b.WriteString("These lines have been recorded as seen; retry the edit if they match your intent.")
+	return b.String(), slices.Clone(shown), false
+}
+
+func (s *EditStore) buildMismatchError(
+	canonical, displayPath, expectedTag, actualTag, rawText string,
+	currentLines []string,
+	ops []Operation,
+	reason string,
+	canSnapshot bool,
+) *TagMismatchError {
+	// Collect anchor lines from ops (clamped to current file bounds).
+	anchorSet := make(map[int]struct{})
+	for _, op := range ops {
+		if !opUsesLineAnchor(op) {
+			continue
+		}
+		if len(currentLines) == 0 {
+			continue
+		}
+		sLn := min(max(op.Start, 1), len(currentLines))
+		eLn := min(max(op.End, 1), len(currentLines))
+		if op.Kind == OpPutRange || op.Kind == OpCutRange || op.Kind == OpPasteRange {
+			anchorSet[sLn] = struct{}{}
+			anchorSet[eLn] = struct{}{}
+		} else {
+			anchorSet[sLn] = struct{}{}
+		}
+	}
+	if len(anchorSet) == 0 && len(currentLines) > 0 {
+		anchorSet[1] = struct{}{}
+	}
+
+	// Build +/- MismatchContextLines windows around each anchor.
+	displaySet := make(map[int]struct{})
+	for a := range anchorSet {
+		lo := max(1, a-MismatchContextLines)
+		hi := min(len(currentLines), a+MismatchContextLines)
+		for ln := lo; ln <= hi; ln++ {
+			displaySet[ln] = struct{}{}
+		}
+	}
+
+	displayLines := make([]int, 0, len(displaySet))
+	for ln := range displaySet {
+		displayLines = append(displayLines, ln)
+	}
+	sort.Ints(displayLines)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "[%s#%s]", displayPath, actualTag)
+	for i, ln := range displayLines {
+		b.WriteByte('\n')
+		if i > 0 && ln > displayLines[i-1]+1 {
+			b.WriteString("...\n")
+		}
+		prefix := " "
+		if _, isAnchor := anchorSet[ln]; isAnchor {
+			prefix = "*"
+		}
+		fmt.Fprintf(&b, "%s%d:%s", prefix, ln, currentLines[ln-1])
+	}
+
+	// Record displayed context lines into EditStore under actualTag.
+	if canSnapshot && actualTag != "" {
+		if _, exists := s.ByHash(canonical, actualTag); exists {
+			s.RecordSeenLines(canonical, actualTag, displayLines)
+		} else {
+			s.RecordSnapshot(canonical, rawText, displayLines)
+		}
+	}
+
+	return &TagMismatchError{
+		Path:      displayPath,
+		Expected:  expectedTag,
+		Actual:    actualTag,
+		Reason:    reason,
+		ReplyBody: b.String(),
+	}
+}
+
+// BuildCompactDiffPreview formats the compact post-edit reply:
+// [PATH#NEWTAG], optional "Moved to <dest>", and changed regions showing
+// NEWLINE:TEXT with +/-20 added-run context (collapsing runs > 41 lines with
+// "..." in the middle) and omitting removed '-' lines.
+func BuildCompactDiffPreview(displayPath, newTag, moveDest string, beforeLines, afterLines []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[%s#%s]", displayPath, newTag)
+	if moveDest != "" {
+		fmt.Fprintf(&b, "\nMoved to %s", moveDest)
+	}
+
+	ops := MyersDiff(beforeLines, afterLines)
+
+	// Mark changed positions and a small +/-2 context around deletions/insertions,
+	// while collapsing long pure-insert runs > 2*ResponseAddedRunContextLines + 1.
+	type emitRow struct {
+		lineNum  int // 0 means ellipsis "..."
+		text     string
+		ellipsis bool
+	}
+
+	// Identify which op indices are edits, and track runs of inserts.
+	const hunkContext = 2
+	nOps := len(ops)
+	keepOp := make([]bool, nOps)
+
+	for i, op := range ops {
+		if op.Kind != DiffEqual {
+			keepOp[i] = true
+			// Include up to hunkContext preceding equal lines.
+			ctx := 0
+			for j := i - 1; j >= 0 && ctx < hunkContext; j-- {
+				if ops[j].Kind == DiffEqual {
+					keepOp[j] = true
+					ctx++
+				} else if ops[j].Kind == DiffInsert {
+					break
+				}
+			}
+			// Include up to hunkContext following equal lines.
+			ctx = 0
+			for j := i + 1; j < nOps && ctx < hunkContext; j++ {
+				if ops[j].Kind == DiffEqual {
+					keepOp[j] = true
+					ctx++
+				} else if ops[j].Kind == DiffInsert {
+					break
+				}
+			}
+		}
+	}
+
+	maxUncollapsedRun := 2*ResponseAddedRunContextLines + 1
+	var rows []emitRow
+	lastEmittedLine := 0
+
+	emitLine := func(lineNum int, text string) {
+		if lastEmittedLine > 0 && lineNum > lastEmittedLine+1 {
+			if len(rows) == 0 || !rows[len(rows)-1].ellipsis {
+				rows = append(rows, emitRow{ellipsis: true})
+			}
+		}
+		rows = append(rows, emitRow{lineNum: lineNum, text: text})
+		lastEmittedLine = lineNum
+	}
+
+	for i := 0; i < nOps; {
+		op := ops[i]
+		if op.Kind == DiffDelete {
+			// Omit '-' removed lines in compact preview.
+			i++
+			continue
+		}
+		if op.Kind == DiffInsert {
+			j := i
+			for j < nOps && ops[j].Kind == DiffInsert {
+				j++
+			}
+			runLen := j - i
+			if runLen > maxUncollapsedRun {
+				for k := i; k < i+ResponseAddedRunContextLines; k++ {
+					emitLine(ops[k].NewLine, ops[k].Text)
+				}
+				rows = append(rows, emitRow{ellipsis: true})
+				lastEmittedLine = ops[j-ResponseAddedRunContextLines].NewLine - 1
+				for k := j - ResponseAddedRunContextLines; k < j; k++ {
+					emitLine(ops[k].NewLine, ops[k].Text)
+				}
+			} else {
+				for k := i; k < j; k++ {
+					emitLine(ops[k].NewLine, ops[k].Text)
+				}
+			}
+			i = j
+			continue
+		}
+		// DiffEqual
+		if keepOp[i] {
+			emitLine(op.NewLine, op.Text)
+		}
+		i++
+	}
+
+	for _, r := range rows {
+		b.WriteByte('\n')
+		if r.ellipsis {
+			b.WriteString("...")
+		} else {
+			fmt.Fprintf(&b, "%d:%s", r.lineNum, r.text)
+		}
+	}
+	return b.String()
+}
+
+// SeenLinesFromBody parses 1-based line numbers from rendered preview or read
+// output lines prefixed with "N:" or "N-M:" (with optional leading space or "*").
+// For folded ranges "N-M:", only the displayed boundary lines N and M are returned.
+func SeenLinesFromBody(rendered string) []int {
+	if rendered == "" {
+		return nil
+	}
+	set := make(map[int]struct{})
+	for line := range strings.SplitSeq(rendered, "\n") {
+		s := strings.TrimLeft(line, " *")
+		colon := strings.IndexByte(s, ':')
+		if colon <= 0 {
+			continue
+		}
+		prefix := s[:colon]
+		if dash := strings.IndexByte(prefix, '-'); dash > 0 {
+			a, okA := parseDigitsPositive(prefix[:dash])
+			b, okB := parseDigitsPositive(prefix[dash+1:])
+			if okA && okB && b >= a {
+				set[a] = struct{}{}
+				set[b] = struct{}{}
+			}
+			continue
+		}
+		if n, ok := parseDigitsPositive(prefix); ok {
+			set[n] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(set))
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func parseDigitsPositive(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
+}

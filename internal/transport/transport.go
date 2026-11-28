@@ -1,0 +1,648 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"mime"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/rs/zerolog"
+
+	"gosuda.org/webjjonku/internal/auth"
+	"gosuda.org/webjjonku/internal/config"
+)
+
+const (
+	// DefaultMaxMCPBodyBytes caps /mcp POST JSON-RPC request payloads at 2 MiB.
+	DefaultMaxMCPBodyBytes int64 = 2 << 20
+
+	defaultReadHeaderTimeout = 10 * time.Second
+	defaultReadTimeout       = 60 * time.Second
+	defaultWriteTimeout      = 120 * time.Second
+	defaultIdleTimeout       = 120 * time.Second
+)
+
+const statelessMethodNotAllowedBody = `{"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not allowed in stateless Streamable HTTP mode"},"id":null}`
+
+// Config configures the Web MCP Streamable HTTP + Auth server.
+type Config struct {
+	Addr              string
+	BoundPort         int
+	BasePath          string // optional sub-path prefix (e.g. "/jjonku/work")
+	PublicBaseURL     string // external URL including BasePath (e.g. "https://my.domain/jjonku/work")
+	TrustProxy        bool
+	Auth              *auth.Engine
+	GetMCPServer      func(*http.Request) *mcp.Server
+	InitialMCPServer  *mcp.Server
+	MaxMCPBodyBytes   int64
+	ReadyCheck        func() bool
+	RateLimits        *RateLimits
+	Logger            *zerolog.Logger
+	Now               func() time.Time
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+}
+
+// Server implements the Web MCP Streamable HTTP endpoint supporting Magic Link,
+// Bearer token, and lightweight OAuth 2.1 over TCP or any custom net.Listener.
+type Server struct {
+	auth              *auth.Engine
+	basePath          string
+	trustProxy        bool
+	mcpServer         atomic.Pointer[mcp.Server]
+	getMCPServer      func(*http.Request) *mcp.Server
+	streamableHandler *mcp.StreamableHTTPHandler
+	publicBaseURL     atomic.Value // stores string
+	boundPort         atomic.Int32
+	readyCheck        func() bool
+	now               func() time.Time
+
+	registerLimiter  *keyedLimiter
+	tokenLimiter     *keyedLimiter
+	authorizeLimiter *keyedLimiter
+	mcpLimiter       *keyedLimiter
+
+	handler http.Handler
+
+	mu         sync.Mutex // guards httpServer, ln, boundAddr, started
+	addr       string
+	httpServer *http.Server
+	ln         net.Listener
+	boundAddr  string
+	started    bool
+	serveDone  chan struct{}
+	serveErr   error
+}
+
+// NewServer constructs the Web MCP HTTP server with sub-path mounting, CORS,
+// rate limiting, Magic Link / Bearer / OAuth auth, and stateless Streamable HTTP.
+func NewServer(cfg Config) (*Server, error) {
+	if cfg.Auth == nil {
+		return nil, errors.New("auth engine is required")
+	}
+
+	basePath, err := config.NormalizeBasePath(cfg.BasePath)
+	if err != nil {
+		return nil, fmt.Errorf("invalid basePath: %w", err)
+	}
+
+	maxBody := cfg.MaxMCPBodyBytes
+	if maxBody <= 0 {
+		maxBody = DefaultMaxMCPBodyBytes
+	}
+
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	limits := DefaultRateLimits()
+	if cfg.RateLimits != nil {
+		limits = *cfg.RateLimits
+	}
+
+	s := &Server{
+		auth:             cfg.Auth,
+		basePath:         basePath,
+		trustProxy:       cfg.TrustProxy,
+		getMCPServer:     cfg.GetMCPServer,
+		readyCheck:       cfg.ReadyCheck,
+		now:              nowFn,
+		addr:             cfg.Addr,
+		registerLimiter:  newKeyedLimiter(limits.Register, limits.MaxKeys),
+		tokenLimiter:     newKeyedLimiter(limits.Token, limits.MaxKeys),
+		authorizeLimiter: newKeyedLimiter(limits.Authorize, limits.MaxKeys),
+		mcpLimiter:       newKeyedLimiter(limits.MCP, limits.MaxKeys),
+	}
+
+	if cfg.InitialMCPServer != nil {
+		s.mcpServer.Store(cfg.InitialMCPServer)
+	}
+
+	port := cfg.BoundPort
+	if port == 0 && cfg.Addr != "" {
+		if _, pStr, err := net.SplitHostPort(cfg.Addr); err == nil {
+			if p, convErr := strconv.Atoi(pStr); convErr == nil && p > 0 {
+				port = p
+			}
+		}
+	}
+	s.boundPort.Store(int32(port))
+
+	baseURL := normalizePublicBase(cfg.PublicBaseURL)
+	if baseURL == "" {
+		baseURL = normalizePublicBase(cfg.Auth.PublicBaseURL())
+	} else {
+		cfg.Auth.SetPublicBaseURL(baseURL)
+	}
+	s.publicBaseURL.Store(baseURL)
+
+	getServerFn := func(r *http.Request) *mcp.Server {
+		if s.getMCPServer != nil {
+			return s.getMCPServer(r)
+		}
+		return s.mcpServer.Load()
+	}
+
+	s.streamableHandler = mcp.NewStreamableHTTPHandler(getServerFn, &mcp.StreamableHTTPOptions{
+		Stateless:                  true,
+		JSONResponse:               true,
+		DisableLocalhostProtection: true,
+		MaxRequestBodyBytes:        maxBody,
+		Logger:                     newSlogBridge(cfg.Logger),
+	})
+
+	s.handler = http.HandlerFunc(s.serveHTTP)
+
+	readHeaderTimeout := cfg.ReadHeaderTimeout
+	if readHeaderTimeout <= 0 {
+		readHeaderTimeout = defaultReadHeaderTimeout
+	}
+	readTimeout := cfg.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultReadTimeout
+	}
+	writeTimeout := cfg.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultWriteTimeout
+	}
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+	}
+
+	s.httpServer = &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           s.handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+
+	return s, nil
+}
+
+// Handler returns the root HTTP handler for testing, reverse proxies, or relay serving.
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+// BasePath returns the normalized sub-path prefix served by this server.
+func (s *Server) BasePath() string {
+	return s.basePath
+}
+
+// SetMCPServer atomically swaps the active cached *mcp.Server instance.
+func (s *Server) SetMCPServer(srv *mcp.Server) {
+	s.mcpServer.Store(srv)
+}
+
+// SetPublicBaseURL atomically updates both the transport server and the auth engine base URL.
+func (s *Server) SetPublicBaseURL(baseURL string) {
+	norm := normalizePublicBase(baseURL)
+	s.publicBaseURL.Store(norm)
+	s.auth.SetPublicBaseURL(norm)
+}
+
+// PublicBaseURL returns the current normalized public base URL.
+func (s *Server) PublicBaseURL() string {
+	if v, ok := s.publicBaseURL.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// Addr returns the bound listener address once started, or the configured address.
+func (s *Server) Addr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.boundAddr != "" {
+		return s.boundAddr
+	}
+	return s.addr
+}
+
+// Start binds the configured TCP address and begins serving HTTP requests in the background.
+func (s *Server) Start(ctx context.Context) error {
+	addr := s.addr
+	if addr == "" {
+		addr = "127.0.0.1:3847"
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listening on %s: %w", addr, err)
+	}
+	if err := s.StartWithListener(ln); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	return nil
+}
+
+// StartWithListener starts serving HTTP requests in the background on an arbitrary
+// net.Listener (local TCP, yamux relay session, or external tunnel listener).
+func (s *Server) StartWithListener(ln net.Listener) error {
+	if ln == nil {
+		return errors.New("listener is nil")
+	}
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return errors.New("transport server already started")
+	}
+	s.ln = ln
+	s.boundAddr = ln.Addr().String()
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		s.boundPort.Store(int32(tcpAddr.Port))
+	}
+	s.started = true
+	done := make(chan struct{})
+	s.serveDone = done
+	srv := s.httpServer
+	s.mu.Unlock()
+
+	go func() {
+		err := srv.Serve(ln)
+		s.mu.Lock()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.serveErr = err
+		}
+		s.mu.Unlock()
+		close(done)
+	}()
+	return nil
+}
+
+// ServeListener serves HTTP requests synchronously on ln until ln closes or server shuts down.
+func (s *Server) ServeListener(ln net.Listener) error {
+	srv := &http.Server{
+		Handler:           s.handler,
+		ReadHeaderTimeout: s.httpServer.ReadHeaderTimeout,
+		ReadTimeout:       s.httpServer.ReadTimeout,
+		WriteTimeout:      s.httpServer.WriteTimeout,
+		IdleTimeout:       s.httpServer.IdleTimeout,
+	}
+	err := srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// ListenAndServe binds the configured address and serves until Shutdown or error.
+func (s *Server) ListenAndServe() error {
+	if err := s.Start(context.Background()); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	done := s.serveDone
+	s.mu.Unlock()
+	<-done
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.serveErr
+}
+
+// Shutdown gracefully stops the HTTP server and waits for active handlers to finish.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	srv := s.httpServer
+	done := s.serveDone
+	started := s.started
+	s.mu.Unlock()
+
+	if !started {
+		return nil
+	}
+	err := srv.Shutdown(ctx)
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return err
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	rawPath := r.URL.Path
+	boundPort := int(s.boundPort.Load())
+	authCfg := s.auth.Config()
+
+	// RFC 9728 root-level discovery compatibility when a reverse proxy forwards
+	// /.well-known/oauth-protected-resource<basePath>/mcp to this server.
+	if s.basePath != "" && authCfg.OAuthEnabled &&
+		(rawPath == "/.well-known/oauth-protected-resource"+s.basePath+"/mcp" ||
+			rawPath == "/.well-known/oauth-protected-resource"+s.basePath) {
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		s.auth.ServeProtectedResource(w, r)
+		return
+	}
+
+	path := rawPath
+	if s.basePath != "" {
+		if !strings.HasPrefix(path, s.basePath+"/") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		path = path[len(s.basePath):]
+	}
+
+	// Magic Link MCP route: /m/<secret>/mcp (POST-only JSON-RPC; GET returns 404).
+	if strings.HasPrefix(path, "/m/") && strings.HasSuffix(path, "/mcp") {
+		keyPart := path[len("/m/") : len(path)-len("/mcp")]
+		if keyPart != "" && !strings.Contains(keyPart, "/") {
+			s.serveMagicMCP(w, r, boundPort, keyPart)
+			return
+		}
+	}
+
+	switch path {
+	case "/healthz":
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+
+	case "/readyz":
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+			return
+		}
+		if s.readyCheck != nil && !s.readyCheck() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+
+	case "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp":
+		if !authCfg.OAuthEnabled {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		s.auth.ServeProtectedResource(w, r)
+
+	case "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp", "/.well-known/openid-configuration":
+		if !authCfg.OAuthEnabled {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		s.auth.ServeAuthServerMetadata(w, r)
+
+	case "/oauth/register":
+		if !authCfg.OAuthEnabled {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !s.checkRateLimit(w, r, s.registerLimiter) {
+			return
+		}
+		s.auth.ServeRegister(w, r)
+
+	case "/oauth/authorize":
+		if !authCfg.OAuthEnabled {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !s.checkRateLimit(w, r, s.authorizeLimiter) {
+			return
+		}
+		s.auth.ServeAuthorize(w, r)
+
+	case "/oauth/token":
+		if !authCfg.OAuthEnabled {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !s.checkRateLimit(w, r, s.tokenLimiter) {
+			return
+		}
+		s.auth.ServeToken(w, r)
+
+	case "/oauth/revoke":
+		if !authCfg.OAuthEnabled {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !s.checkRateLimit(w, r, s.tokenLimiter) {
+			return
+		}
+		s.auth.ServeRevoke(w, r)
+
+	case "/mcp":
+		maybeCors(w, r, boundPort)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !s.checkRateLimit(w, r, s.mcpLimiter) {
+			return
+		}
+		s.serveMCP(w, r)
+
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+	}
+}
+
+func (s *Server) serveMagicMCP(w http.ResponseWriter, r *http.Request, boundPort int, key string) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
+	maybeCors(w, r, boundPort)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// Reject GET / non-POST with 404 so accidental browser visits render nothing and leak no oracle.
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	if !s.checkRateLimit(w, r, s.mcpLimiter) {
+		return
+	}
+	if !s.auth.VerifyMagicKey(key) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	req := normalizeMCPAccept(r)
+	s.streamableHandler.ServeHTTP(w, req)
+}
+
+func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
+	effectiveBase := s.effectivePublicBaseURL(r)
+	if _, err := s.auth.VerifyBearerToken(r.Header.Get("Authorization"), effectiveBase); err != nil {
+		wwwAuth := `Bearer realm="webjjonku"`
+		if s.auth.Config().OAuthEnabled && effectiveBase != "" {
+			metaURL := effectiveBase + "/.well-known/oauth-protected-resource/mcp"
+			wwwAuth = fmt.Sprintf(`Bearer realm="webjjonku", resource_metadata="%s"`, metaURL)
+		}
+		if !errors.Is(err, auth.ErrMissingToken) {
+			wwwAuth += `, error="invalid_token"`
+		}
+		w.Header().Set("WWW-Authenticate", wwwAuth)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		writeJSON(w, http.StatusUnauthorized, map[string]string{
+			"error":             "unauthorized",
+			"error_description": err.Error(),
+		})
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST, OPTIONS")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_, _ = w.Write([]byte(statelessMethodNotAllowedBody))
+		return
+	}
+
+	req := normalizeMCPAccept(r)
+	s.streamableHandler.ServeHTTP(w, req)
+}
+
+func (s *Server) checkRateLimit(w http.ResponseWriter, r *http.Request, limiter *keyedLimiter) bool {
+	if limiter == nil {
+		return true
+	}
+	allowed, retryAfter := limiter.Allow(rateLimitKey(r, s.trustProxy), s.now().UTC())
+	if allowed {
+		return true
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{
+		"error":             "rate_limited",
+		"error_description": "too many requests",
+	})
+	return false
+}
+
+func (s *Server) effectivePublicBaseURL(r *http.Request) string {
+	if base := s.PublicBaseURL(); base != "" {
+		return base
+	}
+	if r == nil || r.Host == "" {
+		return ""
+	}
+	scheme := "http"
+	if r.TLS != nil || (s.trustProxy && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")) {
+		scheme = "https"
+	}
+	return normalizePublicBase(scheme + "://" + r.Host + s.basePath)
+}
+
+func normalizeMCPAccept(r *http.Request) *http.Request {
+	values := r.Header.Values("Accept")
+	combined := strings.TrimSpace(strings.Join(values, ", "))
+	if combined == "" {
+		cloned := r.Clone(r.Context())
+		cloned.Header.Set("Accept", "application/json, text/event-stream")
+		return cloned
+	}
+
+	hasJSON := false
+	hasEventStreamOrWildcard := false
+	for _, part := range strings.Split(combined, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		mediaType, _, err := mime.ParseMediaType(part)
+		if err != nil {
+			continue
+		}
+		switch strings.ToLower(mediaType) {
+		case "*/*", "text/*", "text/event-stream":
+			hasEventStreamOrWildcard = true
+		case "application/json", "application/*":
+			hasJSON = true
+		}
+	}
+
+	if hasJSON && !hasEventStreamOrWildcard {
+		cloned := r.Clone(r.Context())
+		cloned.Header.Set("Accept", combined+", text/event-stream")
+		return cloned
+	}
+	return r
+}
+
+func normalizePublicBase(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal_error"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}

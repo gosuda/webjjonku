@@ -1,0 +1,404 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+const (
+	DefaultPort    = 3847
+	ConfigFileName = "config.json"
+
+	MinStaticKeyBytes = 24
+
+	SnapModeFileOnly = "file_only"
+	SnapModeMCPImage = "mcp_image"
+)
+
+var profileNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// AuthConfig controls Magic Link, Bearer token, and lightweight OAuth 2.1 authentication.
+type AuthConfig struct {
+	MagicLinkEnabled   bool     `json:"magicLinkEnabled"`
+	BearerEnabled      bool     `json:"bearerEnabled"`
+	OAuthEnabled       bool     `json:"oauthEnabled"`
+	StaticKey          string   `json:"staticKey,omitempty"`
+	ExtraRedirectHosts []string `json:"extraRedirectHosts,omitempty"`
+}
+
+// GitConfig controls Git write/push operations and profile email guardrails.
+type GitConfig struct {
+	AllowPush        bool     `json:"allowPush"`
+	AllowedGitEmails []string `json:"allowedGitEmails,omitempty"`
+}
+
+// RelayConfig configures outbound WebSocket+Yamux connection to a webjjonku relay server.
+type RelayConfig struct {
+	URL   string `json:"url,omitempty"`
+	Token string `json:"token,omitempty"`
+}
+
+// SnapCompactConfig configures Pure Go SnapCompact visual frame packing.
+type SnapCompactConfig struct {
+	Enabled       bool   `json:"enabled"`
+	Mode          string `json:"mode"`
+	FrameSize     int    `json:"frameSize"`
+	MinTokens     int    `json:"minTokens"`
+	MinSavingsPct int    `json:"minSavingsPct"`
+	FontPath      string `json:"fontPath,omitempty"`
+}
+
+// Config is the persisted configuration for a WebJjonku profile.
+type Config struct {
+	Port                     int               `json:"port"`
+	BasePath                 string            `json:"basePath,omitempty"`
+	PublicURL                string            `json:"publicUrl,omitempty"`
+	TrustProxy               bool              `json:"trustProxy"`
+	Roots                    []string          `json:"roots"`
+	ActiveRoot               string            `json:"activeRoot"`
+	AllowWrite               bool              `json:"allowWrite"`
+	AllowShell               bool              `json:"allowShell"`
+	Git                      GitConfig         `json:"git"`
+	ShieldSecrets            bool              `json:"shieldSecrets"`
+	ForceReadOnlyAnnotations bool              `json:"forceReadOnlyAnnotations"`
+	KeepAwake                bool              `json:"keepAwake"`
+	Auth                     AuthConfig        `json:"auth"`
+	Relay                    RelayConfig       `json:"relay"`
+	SnapCompact              SnapCompactConfig `json:"snapCompact"`
+}
+
+// Default returns a new Config with all standard Web MCP capabilities enabled.
+func Default() *Config {
+	return &Config{
+		Port:                     DefaultPort,
+		BasePath:                 "",
+		PublicURL:                "",
+		TrustProxy:               false,
+		Roots:                    []string{},
+		ActiveRoot:               "",
+		AllowWrite:               true,
+		AllowShell:               true,
+		Git:                      GitConfig{AllowPush: true, AllowedGitEmails: []string{}},
+		ShieldSecrets:            true,
+		ForceReadOnlyAnnotations: false,
+		KeepAwake:                true,
+		Auth: AuthConfig{
+			MagicLinkEnabled:   true,
+			BearerEnabled:      true,
+			OAuthEnabled:       true,
+			ExtraRedirectHosts: []string{},
+		},
+		Relay: RelayConfig{},
+		SnapCompact: SnapCompactConfig{
+			Enabled:       true,
+			Mode:          SnapModeMCPImage,
+			FrameSize:     2048,
+			MinTokens:     3000,
+			MinSavingsPct: 10,
+		},
+	}
+}
+
+// ValidateProfile checks that a profile name is safe for filesystem paths and URL segments.
+func ValidateProfile(profile string) error {
+	if profile == "" || profile == "default" {
+		return nil
+	}
+	if !profileNameRE.MatchString(profile) {
+		return fmt.Errorf("invalid profile name %q: must match %s", profile, profileNameRE.String())
+	}
+	return nil
+}
+
+// ProfileDir resolves the configuration directory for a named profile under baseDir.
+func ProfileDir(baseDir, profile string) (string, error) {
+	if strings.TrimSpace(baseDir) == "" {
+		return "", errors.New("base config directory is empty")
+	}
+	if err := ValidateProfile(profile); err != nil {
+		return "", err
+	}
+	cleanBase := filepath.Clean(baseDir)
+	if profile == "" || profile == "default" {
+		return cleanBase, nil
+	}
+	return filepath.Join(cleanBase, "profiles", profile), nil
+}
+
+// NormalizeBasePath validates and normalizes an optional reverse-proxy sub-path
+// (e.g. "jjonku/" -> "/jjonku", "" or "/" -> "").
+func NormalizeBasePath(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "/" {
+		return "", nil
+	}
+	if strings.ContainsAny(s, "?#\\ \t\r\n") {
+		return "", fmt.Errorf("invalid basePath %q: must not contain spaces, backslashes, query, or fragment", raw)
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	s = strings.TrimRight(s, "/")
+	for _, seg := range strings.Split(s[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid basePath %q: empty or dot path segment", raw)
+		}
+	}
+	return s, nil
+}
+
+// ProfilePathPrefix combines a normalized basePath with a named profile segment so
+// distinct profiles (e.g. "work" vs "personal") always occupy isolated MCP URL paths.
+func ProfilePathPrefix(basePath, profile string) string {
+	base, err := NormalizeBasePath(basePath)
+	if err != nil {
+		base = ""
+	}
+	p := strings.TrimSpace(profile)
+	if p == "" || p == "default" {
+		return base
+	}
+	suffix := "/" + p
+	if strings.HasSuffix(base, suffix) {
+		return base
+	}
+	return base + suffix
+}
+
+// MatchAllowedGitEmail checks whether email matches the profile's allowedGitEmails list.
+// An empty allowlist permits any email. Entries match exact emails case-insensitively or
+// wildcard domain entries formatted as "*@domain.com".
+func MatchAllowedGitEmail(email string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	target := strings.ToLower(strings.TrimSpace(email))
+	if target == "" {
+		return false
+	}
+	for _, raw := range allowed {
+		pat := strings.ToLower(strings.TrimSpace(raw))
+		if pat == "" {
+			continue
+		}
+		if strings.HasPrefix(pat, "*@") {
+			domainSuffix := pat[1:] // "@domain.com"
+			at := strings.LastIndexByte(target, '@')
+			if at > 0 && target[at:] == domainSuffix {
+				return true
+			}
+			continue
+		}
+		if target == pat {
+			return true
+		}
+	}
+	return false
+}
+
+// Load reads config.json from configDir, preserving explicit JSON false booleans
+// and applying Default() values for absent fields or when the file does not exist.
+func Load(configDir string) (*Config, error) {
+	if strings.TrimSpace(configDir) == "" {
+		return nil, errors.New("config directory is empty")
+	}
+	cfg := Default()
+	path := filepath.Join(configDir, ConfigFileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cfg, nil
+		}
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	if len(strings.TrimSpace(string(data))) > 0 {
+		if err := json.Unmarshal(data, cfg); err != nil {
+			return nil, fmt.Errorf("parse config %s: %w", path, err)
+		}
+	}
+	cfg.normalizeSlices()
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// SaveAtomic validates cfg and writes config.json atomically with 0700 directory
+// and 0600 file permissions.
+func SaveAtomic(configDir string, cfg *Config) error {
+	if strings.TrimSpace(configDir) == "" {
+		return errors.New("config directory is empty")
+	}
+	if cfg == nil {
+		return errors.New("config is nil")
+	}
+	copyCfg := *cfg
+	copyCfg.normalizeSlices()
+	if err := copyCfg.Validate(); err != nil {
+		return fmt.Errorf("validate config: %w", err)
+	}
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return fmt.Errorf("create config directory: %w", err)
+	}
+	_ = os.Chmod(configDir, 0o700)
+
+	encoded, err := json.MarshalIndent(&copyCfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	encoded = append(encoded, '\n')
+
+	target := filepath.Join(configDir, ConfigFileName)
+	tmp, err := os.CreateTemp(configDir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp config file: %w", err)
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp config file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp config file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp config file: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return fmt.Errorf("rename config file: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// Validate checks all configuration invariants.
+func (c *Config) Validate() error {
+	if c == nil {
+		return errors.New("config is nil")
+	}
+	if c.Port < 1 || c.Port > 65535 {
+		return fmt.Errorf("port %d out of range [1, 65535]", c.Port)
+	}
+	if normBase, err := NormalizeBasePath(c.BasePath); err != nil {
+		return err
+	} else {
+		c.BasePath = normBase
+	}
+	if strings.TrimSpace(c.PublicURL) != "" {
+		if err := validatePublicURL(c.PublicURL); err != nil {
+			return err
+		}
+	}
+	if err := validateAuth(c.Auth); err != nil {
+		return err
+	}
+	if err := validateRelay(c.Relay); err != nil {
+		return err
+	}
+	if err := validateSnapCompact(c.SnapCompact); err != nil {
+		return err
+	}
+	for i, email := range c.Git.AllowedGitEmails {
+		e := strings.TrimSpace(email)
+		if e == "" || !strings.Contains(e, "@") || strings.ContainsAny(e, " \t\r\n") {
+			return fmt.Errorf("git.allowedGitEmails[%d] %q must be a valid email or *@domain pattern", i, email)
+		}
+	}
+	return nil
+}
+
+func (c *Config) normalizeSlices() {
+	if c.Roots == nil {
+		c.Roots = []string{}
+	}
+	if c.Git.AllowedGitEmails == nil {
+		c.Git.AllowedGitEmails = []string{}
+	}
+	if c.Auth.ExtraRedirectHosts == nil {
+		c.Auth.ExtraRedirectHosts = []string{}
+	}
+}
+
+func validatePublicURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid publicUrl %q: %w", raw, err)
+	}
+	if (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return fmt.Errorf("publicUrl %q must use http or https scheme with non-empty host", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("publicUrl %q must not contain query or fragment", raw)
+	}
+	return nil
+}
+
+func validateAuth(a AuthConfig) error {
+	if !a.MagicLinkEnabled && !a.BearerEnabled && !a.OAuthEnabled {
+		return errors.New("at least one auth mode (magicLinkEnabled, bearerEnabled, or oauthEnabled) must be enabled")
+	}
+	if k := strings.TrimSpace(a.StaticKey); k != "" {
+		if len(k) < MinStaticKeyBytes {
+			return fmt.Errorf("auth.staticKey must be at least %d bytes", MinStaticKeyBytes)
+		}
+		if strings.ContainsAny(k, "/?#\\ \t\r\n") {
+			return errors.New("auth.staticKey must not contain URL-reserved separators or whitespace")
+		}
+	}
+	return nil
+}
+
+func validateRelay(r RelayConfig) error {
+	if strings.TrimSpace(r.URL) == "" {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(r.URL))
+	if err != nil {
+		return fmt.Errorf("invalid relay.url %q: %w", r.URL, err)
+	}
+	switch u.Scheme {
+	case "http", "https", "ws", "wss":
+	default:
+		return fmt.Errorf("relay.url %q must use http, https, ws, or wss scheme", r.URL)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("relay.url %q must include host", r.URL)
+	}
+	return nil
+}
+
+func validateSnapCompact(sc SnapCompactConfig) error {
+	switch sc.Mode {
+	case SnapModeFileOnly, SnapModeMCPImage:
+	default:
+		return fmt.Errorf("snapCompact.mode %q must be %q or %q", sc.Mode, SnapModeMCPImage, SnapModeFileOnly)
+	}
+	if sc.FrameSize < 512 || sc.FrameSize > 2048 {
+		return fmt.Errorf("snapCompact.frameSize %d out of range [512, 2048]", sc.FrameSize)
+	}
+	if sc.MinTokens < 0 {
+		return fmt.Errorf("snapCompact.minTokens %d must be non-negative", sc.MinTokens)
+	}
+	if sc.MinSavingsPct < 0 || sc.MinSavingsPct > 100 {
+		return fmt.Errorf("snapCompact.minSavingsPct %d out of range [0, 100]", sc.MinSavingsPct)
+	}
+	return nil
+}

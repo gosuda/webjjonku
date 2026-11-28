@@ -1,0 +1,22 @@
+# Local agent & runtime state
+.agents/
+.webjjonku/
+
+# Compiled binaries and release artifacts
+/webjjonku
+/webjjonku.exe
+dist/
+
+# Test and coverage outputs
+*.out
+*.test
+coverage.*
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

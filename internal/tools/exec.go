@@ -1,0 +1,230 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"gosuda.org/webjjonku/internal/execmgr"
+)
+
+// RegisterExecTools registers Category D tools (15-16): exec_command, write_stdin.
+func RegisterExecTools(deps *Deps) []ToolDef {
+	return []ToolDef{
+		{
+			Name:             "exec_command",
+			Title:            "Execute Shell Command",
+			Description:      "Executes a shell command with catastrophic guardrail, env scrubbing, lossless spill-before-minimize (artifact://N), and 25s session yield cap.",
+			ReadOnly:         false,
+			Idempotent:       false,
+			RequiresWrite:    false,
+			RequiresShell:    true,
+			MutatesWorkspace: true,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"cmd":               map[string]any{"type": "string", "minLength": 1},
+					"workspace":         map[string]any{"type": "string"},
+					"workdir":           map[string]any{"type": "string"},
+					"yield_time_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": 25000},
+					"max_output_tokens": map[string]any{"type": "integer", "minimum": 0},
+					"shell":             map[string]any{"type": "string"},
+					"raw":               map[string]any{"type": "boolean"},
+				},
+				"required":             []string{"cmd"},
+				"additionalProperties": false,
+			},
+			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
+				args, err := DecodeArgs[struct {
+					Cmd             string `json:"cmd"`
+					Workspace       string `json:"workspace"`
+					Workdir         string `json:"workdir"`
+					YieldTimeMs     int    `json:"yield_time_ms"`
+					MaxOutputTokens int    `json:"max_output_tokens"`
+					Shell           string `json:"shell"`
+					Raw             bool   `json:"raw"`
+				}](rawArgs)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				if strings.TrimSpace(args.Cmd) == "" {
+					return ToolOutcome{IsError: true, Text: "cmd is required"}
+				}
+
+				cfg := getConfig(deps)
+				if !cfg.AllowShell {
+					return ToolOutcome{IsError: true, Text: "shell execution not allowed by configuration (allowShell is false)"}
+				}
+				if deps == nil || deps.Workspace == nil {
+					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
+				}
+				if deps.Exec == nil {
+					return ToolOutcome{IsError: true, Text: "exec manager not initialized"}
+				}
+
+				rootPath := deps.Workspace.ActiveRoot()
+				if strings.TrimSpace(args.Workspace) != "" {
+					wsRoot, rErr := deps.Workspace.RootForWorkspace(args.Workspace)
+					if rErr != nil {
+						return ToolOutcome{IsError: true, Text: rErr.Error()}
+					}
+					rootPath = wsRoot
+				}
+				workdir := rootPath
+				if args.Workdir != "" {
+					resolved, err := deps.Workspace.ResolvePathInWorkspace(args.Workspace, args.Workdir)
+					if err != nil {
+						return ToolOutcome{IsError: true, Text: err.Error()}
+					}
+					info, statErr := os.Stat(resolved.AbsPath)
+					if statErr != nil {
+						return ToolOutcome{IsError: true, Text: fmt.Sprintf("workdir %q: %v", args.Workdir, statErr)}
+					}
+					if !info.IsDir() {
+						return ToolOutcome{IsError: true, Text: fmt.Sprintf("workdir %q is not a directory", args.Workdir)}
+					}
+					workdir = resolved.AbsPath
+					rootPath = resolved.Root
+				}
+
+				if deps.Checkpoints != nil && rootPath != "" {
+					_ = deps.Checkpoints.RecordPreMutation(ctx, rootPath)
+				}
+
+				res, err := deps.Exec.ExecCommand(ctx, execmgr.ExecRequest{
+					Cmd:             args.Cmd,
+					Workdir:         workdir,
+					YieldTimeMS:     args.YieldTimeMs,
+					MaxOutputTokens: args.MaxOutputTokens,
+					Shell:           args.Shell,
+					Raw:             args.Raw,
+					Env:             deps.Workspace.EnvForPath(rootPath),
+				})
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: fmt.Sprintf("command execution failed: %v", err)}
+				}
+
+				return ToolOutcome{
+					Text:       formatExecResult(res),
+					Structured: res,
+				}
+			},
+		},
+		{
+			Name:             "write_stdin",
+			Title:            "Write to Interactive Session",
+			Description:      "Polls (empty chars), writes stdin, or interrupts (lone \\u0003 / force_kill=true) an active exec_command session_id.",
+			ReadOnly:         false,
+			Idempotent:       false,
+			RequiresWrite:    false,
+			RequiresShell:    true,
+			MutatesWorkspace: true,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id":        map[string]any{"type": "integer", "minimum": 1},
+					"chars":             map[string]any{"type": "string"},
+					"yield_time_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": 25000},
+					"max_output_tokens": map[string]any{"type": "integer", "minimum": 0},
+					"force_kill":        map[string]any{"type": "boolean"},
+				},
+				"required":             []string{"session_id"},
+				"additionalProperties": false,
+			},
+			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
+				args, err := DecodeArgs[struct {
+					SessionID       int    `json:"session_id"`
+					Chars           string `json:"chars"`
+					YieldTimeMs     int    `json:"yield_time_ms"`
+					MaxOutputTokens int    `json:"max_output_tokens"`
+					ForceKill       bool   `json:"force_kill"`
+				}](rawArgs)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				if args.SessionID < 1 {
+					return ToolOutcome{IsError: true, Text: "session_id must be >= 1"}
+				}
+
+				cfg := getConfig(deps)
+				if !cfg.AllowShell {
+					return ToolOutcome{IsError: true, Text: "shell execution not allowed by configuration (allowShell is false)"}
+				}
+				if deps == nil || deps.Exec == nil {
+					return ToolOutcome{IsError: true, Text: "exec manager not initialized"}
+				}
+
+				res, err := deps.Exec.WriteStdin(ctx, execmgr.WriteStdinRequest{
+					SessionID:       args.SessionID,
+					Chars:           args.Chars,
+					YieldTimeMS:     args.YieldTimeMs,
+					MaxOutputTokens: args.MaxOutputTokens,
+					ForceKill:       args.ForceKill,
+				})
+				if err != nil {
+					if errors.Is(err, execmgr.ErrSessionNotFound) {
+						active := deps.Exec.ActiveSessions()
+						if len(active) == 0 {
+							return ToolOutcome{
+								IsError: true,
+								Text:    fmt.Sprintf("exec session %d not found (no active sessions)", args.SessionID),
+							}
+						}
+						ids := make([]string, 0, len(active))
+						for _, s := range active {
+							ids = append(ids, strconv.Itoa(s.SessionID))
+						}
+						return ToolOutcome{
+							IsError: true,
+							Text:    fmt.Sprintf("exec session %d not found; active session_ids: %s", args.SessionID, strings.Join(ids, ", ")),
+						}
+					}
+					return ToolOutcome{IsError: true, Text: fmt.Sprintf("write_stdin failed: %v", err)}
+				}
+
+				return ToolOutcome{
+					Text:       formatExecResult(res),
+					Structured: res,
+				}
+			},
+		},
+	}
+}
+
+func formatExecResult(res execmgr.ExecResult) string {
+	var parts []string
+	if res.Exited {
+		exitCode := 0
+		if res.ExitCode != nil {
+			exitCode = *res.ExitCode
+		}
+		parts = append(parts, fmt.Sprintf("exit_code=%d", exitCode))
+	} else {
+		parts = append(parts, fmt.Sprintf("running session_id=%d", res.SessionID))
+	}
+	parts = append(parts, fmt.Sprintf("duration_ms=%d", res.DurationMS))
+	if res.ArtifactURI != "" {
+		parts = append(parts, fmt.Sprintf("raw=%s", res.ArtifactURI))
+	}
+	if res.Minimized {
+		parts = append(parts, "minimized=true")
+	}
+
+	var sb strings.Builder
+	sb.WriteString("[" + strings.Join(parts, " | ") + "]")
+	if !res.Exited {
+		sb.WriteString(fmt.Sprintf("\nProcess still running. Poll or send input with write_stdin(session_id=%d); send \"\\u0003\" to interrupt.", res.SessionID))
+	}
+	if res.Output != "" {
+		sb.WriteString("\n")
+		sb.WriteString(res.Output)
+	}
+	if res.ArtifactURI != "" && !strings.Contains(res.Output, res.ArtifactURI) {
+		sb.WriteString(fmt.Sprintf("\n[raw: %s]", res.ArtifactURI))
+	}
+	return sb.String()
+}

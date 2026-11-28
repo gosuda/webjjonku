@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.27.4
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Check zero em-dashes
+        run: |
+          python3 -c '
+          import os, sys
+          hits = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", ".agents")]
+              for f in files:
+                  p = os.path.join(root, f)
+                  try:
+                      text = open(p, encoding="utf-8").read()
+                  except Exception:
+                      continue
+                  for i, line in enumerate(text.splitlines(), 1):
+                      if "\u2014" in line:
+                          hits.append(f"{p}:{i}: {line}")
+          if hits:
+              print("\n".join(hits))
+              sys.exit(1)
+          '
+
+      - name: Pure Go build (linux/amd64)
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./...
+
+      - name: Cross-OS build (darwin/arm64)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: darwin
+          GOARCH: arm64
+        run: go build ./...
+
+      - name: Cross-OS build (windows/amd64)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: go build ./...
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Pure Go tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+
+      - name: Race detector tests
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
