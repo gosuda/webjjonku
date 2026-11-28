@@ -182,6 +182,36 @@ func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 		t.Fatalf("unexpected live config patch output:\n%s", patchOut)
 	}
 
+	// Live secret-shield patch must update ShieldSecrets.
+	shieldOut, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "config", "secret-shield", "false", "--json")
+	if err != nil {
+		t.Fatalf("live config secret-shield failed: %v", err)
+	}
+	if !strings.Contains(shieldOut, `"shieldSecrets": false`) {
+		t.Fatalf("expected shieldSecrets=false in live config output:\n%s", shieldOut)
+	}
+
+	// Live config tunnel preserves existing portal options across consecutive calls.
+	if _, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "config", "tunnel", "portal", "--tunnel-opt", "portal.service=my-box"); err != nil {
+		t.Fatalf("live config tunnel portal service failed: %v", err)
+	}
+	tunnelOut, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "config", "tunnel", "portal", "--tunnel-opt", "portal.monitor=false", "--json")
+	if err != nil {
+		t.Fatalf("live config tunnel portal monitor failed: %v", err)
+	}
+	if !strings.Contains(tunnelOut, `"serviceName": "my-box"`) || !strings.Contains(tunnelOut, `"restartRequired": true`) {
+		t.Fatalf("expected preserved portal.service and restartRequired=true:\n%s", tunnelOut)
+	}
+
+	// Switching from portal to relay on a live hub must succeed and hint restart.
+	relayOut, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "config", "relay", "https://relay.example.com", "tok123")
+	if err != nil {
+		t.Fatalf("live config relay switch from portal failed: %v", err)
+	}
+	if !strings.Contains(relayOut, "Restart the hub") {
+		t.Fatalf("expected restart hint in live config relay output:\n%s", relayOut)
+	}
+
 	// Live down via CLI shuts down Hub cleanly.
 	downOut, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "down", "--json")
 	if err != nil {
@@ -201,5 +231,57 @@ func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("hub did not exit after `webjjonku down`")
+	}
+}
+
+func TestOfflinePortalStatusAndRelayMutualExclusivity(t *testing.T) {
+	tmpDir := t.TempDir()
+	run := func(args ...string) string {
+		t.Helper()
+		full := append([]string{"--config-dir", tmpDir, "--profile", "work"}, args...)
+		out, _, err := execCLI(t, full...)
+		if err != nil {
+			t.Fatalf("command %v failed: %v", args, err)
+		}
+		return out
+	}
+
+	run("config", "tunnel", "portal", "--tunnel-opt", "portal.service=quiet-cedar", "--tunnel-opt", "portal.monitor=false")
+
+	// Offline status in portal mode disables Magic Link and mounts at root /mcp (no /work prefix).
+	statusJSON := run("status", "--json")
+	var st struct {
+		Running        bool   `json:"running"`
+		TunnelProvider string `json:"tunnelProvider"`
+		MagicURL       string `json:"magicUrl"`
+		MCPURL         string `json:"mcpUrl"`
+	}
+	if err := json.Unmarshal([]byte(statusJSON), &st); err != nil {
+		t.Fatalf("parse offline portal status: %v\n%s", err, statusJSON)
+	}
+	if st.Running || st.TunnelProvider != config.TunnelProviderPortal || st.MagicURL != "" || !strings.HasSuffix(st.MCPURL, ":3847/mcp") {
+		t.Fatalf("unexpected offline portal status: %+v", st)
+	}
+
+	// Switching from portal to relay offline via `config relay` must succeed.
+	run("config", "relay", "https://relay.example.com", "relay-tok")
+	rawCfg := run("config", "show")
+	var cfg config.Config
+	if err := json.Unmarshal([]byte(rawCfg), &cfg); err != nil {
+		t.Fatalf("parse config show: %v", err)
+	}
+	if cfg.Tunnel.Provider != config.TunnelProviderRelay || cfg.Relay.URL != "https://relay.example.com" {
+		t.Fatalf("unexpected config after switching portal->relay: provider=%q url=%q", cfg.Tunnel.Provider, cfg.Relay.URL)
+	}
+
+	// Clearing relay URL clears tunnel.provider when it was relay.
+	run("config", "relay", "")
+	rawCfg = run("config", "show")
+	var clearedCfg config.Config
+	if err := json.Unmarshal([]byte(rawCfg), &clearedCfg); err != nil {
+		t.Fatalf("parse config show after clear: %v", err)
+	}
+	if clearedCfg.Tunnel.Provider != "" || clearedCfg.Relay.URL != "" || clearedCfg.Relay.Token != "" {
+		t.Fatalf("expected cleared relay config, got provider=%q relay=%+v", clearedCfg.Tunnel.Provider, clearedCfg.Relay)
 	}
 }

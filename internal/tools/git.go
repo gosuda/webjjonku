@@ -56,8 +56,13 @@ func findEnclosingGitRepo(absPath, rootBoundary string) (string, bool) {
 	return "", false
 }
 
-func resolveGitWorkdirAndFilter(deps *Deps, workspaceAlias, rawPath string) (workdir, pathFilter string, err error) {
+func resolveGitWorkdirAndFilter(deps *Deps, workspaceAlias, rawPath, subParam string) (workdir, pathFilter string, err error) {
 	if strings.TrimSpace(rawPath) != "" {
+		if strings.TrimSpace(workspaceAlias) != "" {
+			if _, rErr := deps.Workspace.RootForWorkspaceHint(workspaceAlias, subParam); rErr != nil {
+				return "", "", rErr
+			}
+		}
 		resolved, rErr := deps.Workspace.ResolvePathInWorkspace(workspaceAlias, rawPath)
 		if rErr != nil {
 			return "", "", rErr
@@ -75,7 +80,7 @@ func resolveGitWorkdirAndFilter(deps *Deps, workspaceAlias, rawPath string) (wor
 		return resolved.Root, resolved.RelPath, nil
 	}
 	if strings.TrimSpace(workspaceAlias) != "" {
-		root, rErr := deps.Workspace.RootForWorkspace(workspaceAlias)
+		root, rErr := deps.Workspace.RootForWorkspaceHint(workspaceAlias, subParam)
 		if rErr != nil {
 			return "", "", rErr
 		}
@@ -97,8 +102,8 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"workspace": map[string]any{"type": "string"},
-					"path":      map[string]any{"type": "string"},
+					"workspace": map[string]any{"type": "string", "description": "Attached mount alias from list_projects (for nested git repos under the active root, omit workspace and pass path instead)."},
+					"path":      map[string]any{"type": "string", "description": "Relative path or nested git repository subdirectory inside the workspace."},
 				},
 				"additionalProperties": false,
 			},
@@ -114,7 +119,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
 				}
 
-				workdir, pathFilter, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path)
+				workdir, pathFilter, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path, "path")
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
@@ -135,10 +140,10 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"workspace": map[string]any{"type": "string"},
+					"workspace": map[string]any{"type": "string", "description": "Attached mount alias from list_projects (for nested git repos under the active root, omit workspace and pass path instead)."},
 					"count":     map[string]any{"type": "integer", "minimum": 1, "maximum": 50},
 					"oneline":   map[string]any{"type": "boolean"},
-					"path":      map[string]any{"type": "string"},
+					"path":      map[string]any{"type": "string", "description": "Relative path or nested git repository subdirectory inside the workspace."},
 				},
 				"additionalProperties": false,
 			},
@@ -165,7 +170,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					oneline = *args.Oneline
 				}
 
-				workdir, targetPath, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path)
+				workdir, targetPath, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path, "path")
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
@@ -186,11 +191,11 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"workspace":     map[string]any{"type": "string"},
+					"workspace":     map[string]any{"type": "string", "description": "Attached mount alias from list_projects (for nested git repos under the active root, omit workspace and pass path instead)."},
 					"since":         map[string]any{"type": "string", "enum": []string{"last_diff", "project_open", "git_head"}},
 					"advance":       map[string]any{"type": "boolean"},
 					"include_patch": map[string]any{"type": "boolean"},
-					"path":          map[string]any{"type": "string"},
+					"path":          map[string]any{"type": "string", "description": "Relative path or nested git repository subdirectory inside the workspace."},
 				},
 				"additionalProperties": false,
 			},
@@ -225,7 +230,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					includePatch = *args.IncludePatch
 				}
 
-				workdir, targetPath, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path)
+				workdir, targetPath, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path, "path")
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
@@ -257,8 +262,8 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"workspace": map[string]any{"type": "string"},
-					"workdir":   map[string]any{"type": "string"},
+					"workspace": map[string]any{"type": "string", "description": "Attached mount alias from list_projects (for nested git repos under the active root, omit workspace and pass workdir instead)."},
+					"workdir":   map[string]any{"type": "string", "description": "Relative subdirectory or nested git repository inside the workspace."},
 					"message":   map[string]any{"type": "string", "minLength": 1},
 					"paths":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"stage_all": map[string]any{"type": "boolean"},
@@ -292,14 +297,14 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				workdir := deps.Workspace.ActiveRoot()
 				explicitWorkdir := false
 				if strings.TrimSpace(args.Workdir) != "" {
-					wd, _, wdErr := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Workdir)
+					wd, _, wdErr := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Workdir, "workdir")
 					if wdErr != nil {
 						return ToolOutcome{IsError: true, Text: wdErr.Error()}
 					}
 					workdir = wd
 					explicitWorkdir = true
 				} else if strings.TrimSpace(args.Workspace) != "" {
-					root, rErr := deps.Workspace.RootForWorkspace(args.Workspace)
+					root, rErr := deps.Workspace.RootForWorkspaceHint(args.Workspace, "workdir")
 					if rErr != nil {
 						return ToolOutcome{IsError: true, Text: rErr.Error()}
 					}
@@ -380,8 +385,8 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"workspace": map[string]any{"type": "string"},
-					"workdir":   map[string]any{"type": "string"},
+					"workspace": map[string]any{"type": "string", "description": "Attached mount alias from list_projects (for nested git repos under the active root, omit workspace and pass workdir instead)."},
+					"workdir":   map[string]any{"type": "string", "description": "Relative subdirectory or nested git repository inside the workspace."},
 					"remote":    map[string]any{"type": "string"},
 					"branch":    map[string]any{"type": "string"},
 				},
@@ -411,7 +416,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					remote = "origin"
 				}
 
-				workdir, _, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Workdir)
+				workdir, _, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Workdir, "workdir")
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}

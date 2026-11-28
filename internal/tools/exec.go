@@ -28,8 +28,8 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"cmd":               map[string]any{"type": "string", "minLength": 1},
-					"workspace":         map[string]any{"type": "string"},
-					"workdir":           map[string]any{"type": "string"},
+					"workspace":         map[string]any{"type": "string", "description": "Attached mount alias from list_projects (for nested subdirectories/git repos under the active root, omit workspace and pass workdir instead)."},
+					"workdir":           map[string]any{"type": "string", "description": "Relative working directory or nested repository inside the workspace."},
 					"yield_time_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": 30000},
 					"max_output_tokens": map[string]any{"type": "integer", "minimum": 0},
 					"shell":             map[string]any{"type": "string"},
@@ -68,7 +68,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 
 				rootPath := deps.Workspace.ActiveRoot()
 				if strings.TrimSpace(args.Workspace) != "" {
-					wsRoot, rErr := deps.Workspace.RootForWorkspace(args.Workspace)
+					wsRoot, rErr := deps.Workspace.RootForWorkspaceHint(args.Workspace, "workdir")
 					if rErr != nil {
 						return ToolOutcome{IsError: true, Text: rErr.Error()}
 					}
@@ -91,8 +91,14 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 					rootPath = resolved.Root
 				}
 
-				if deps.Checkpoints != nil && rootPath != "" {
-					_ = deps.Checkpoints.RecordPreMutation(ctx, rootPath)
+				if deps.Checkpoints != nil && workdir != "" {
+					cpRoot := rootPath
+					if subRepo, ok := findEnclosingGitRepo(workdir, rootPath); ok {
+						cpRoot = subRepo
+					}
+					if cpRoot != "" {
+						_ = deps.Checkpoints.RecordPreMutation(ctx, cpRoot)
+					}
 				}
 
 				res, err := deps.Exec.ExecCommand(ctx, execmgr.ExecRequest{

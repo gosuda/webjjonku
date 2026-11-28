@@ -292,3 +292,98 @@ func TestUnseenRevealIncludesShiftHintAfterEarlierEdit(t *testing.T) {
 		t.Fatalf("expected uniform shift hint (+2) in unseen error:\n%s", err.Error())
 	}
 }
+
+func TestResolveGoBlockFromDocComment(t *testing.T) {
+	t.Parallel()
+
+	src := strings.Join([]string{
+		"package demo",
+		"",
+		"// Greet returns a greeting.",
+		"// Second doc line.",
+		"func Greet(name string) string {",
+		"\treturn \"hi \" + name",
+		"}",
+		"",
+		"func Keep() {}",
+		"",
+	}, "\n")
+
+	fs := newMemFileIO(map[string]string{"greet.go": src})
+	store := NewEditStore()
+	tag := store.RecordSnapshot("/greet.go", src, nil)
+
+	// Anchoring PUT 3*: on the leading doc comment line must replace doc comment + FuncDecl cleanly.
+	patch := "[greet.go#" + tag + "]\nPUT 3*:\n+// Greet formats a friendly greeting.\n+func Greet(name string) string {\n+\treturn \"hello \" + name\n+}\n"
+	res, err := store.Apply(context.Background(), patch, fs)
+	if err != nil {
+		t.Fatalf("PUT 3*: from doc comment failed: %v", err)
+	}
+	if strings.Contains(res.Output, "[BOUNDARY WARNING:") {
+		t.Fatalf("unexpected boundary warning:\n%s", res.Output)
+	}
+	got, _ := fs.get("greet.go")
+	if strings.Contains(got, "Second doc line") || !strings.Contains(got, "hello ") || !strings.Contains(got, "func Keep() {}") {
+		t.Fatalf("unexpected file after doc-comment block replace:\n%s", got)
+	}
+}
+
+func TestBoundaryWarningBlockHintAndDroppedLineSummaries(t *testing.T) {
+	t.Parallel()
+
+	goodA := "package demo\n\nfunc A() int {\n\treturn 1\n}\n"
+	goodB := strings.Join([]string{
+		"package demo",
+		"",
+		"type Cfg struct { Shield bool; Tunnel string }",
+		"",
+		"func Patch(c *Cfg, shield *bool, tun *string) {",
+		"\tif tun != nil {",
+		"\t\tc.Tunnel = *tun",
+		"\t}",
+		"\tif shield != nil {",
+		"\t\tc.Shield = *shield",
+		"\t}",
+		"}",
+		"",
+	}, "\n")
+
+	// 1. Syntax-breaking range edit writes normally (non-blocking omp/dalgona style)
+	//    and surfaces concrete parser detail + PUT 6*: enclosing block hint in [BOUNDARY WARNING].
+	fs := newMemFileIO(map[string]string{
+		"a.go": goodA,
+		"b.go": goodB,
+	})
+	store := NewEditStore()
+	tagA := store.RecordSnapshot("/a.go", goodA, nil)
+	tagB := store.RecordSnapshot("/b.go", goodB, nil)
+
+	brokenBatch := "[a.go#" + tagA + "]\nPUT 4:\n+\treturn 2\n\n" +
+		"[b.go#" + tagB + "]\nPUT 6.=8:\n+\tif tun != nil {\n+\t\tc.Tunnel = *tun\n" // dropped closing '}' on line 8
+	warnRes, err := store.Apply(context.Background(), brokenBatch, fs)
+	if err != nil {
+		t.Fatalf("syntax-breaking edit should write with warning instead of blocking, got err: %v", err)
+	}
+	if !strings.Contains(warnRes.Output, "[BOUNDARY WARNING:") || !strings.Contains(warnRes.Output, "PUT 6*:") {
+		t.Fatalf("expected [BOUNDARY WARNING] with PUT 6*: hint in output:\n%s", warnRes.Output)
+	}
+	afterA, _ := fs.get("a.go")
+	afterB, _ := fs.get("b.go")
+	if !strings.Contains(afterA, "return 2") || afterB == goodB {
+		t.Fatalf("expected both files to be written in non-blocking mode:\na.go=%q\nb.go=%q", afterA, afterB)
+	}
+
+	// 2. Silent semantic deletion (dropping c.Shield = *shield while keeping valid syntax)
+	//    MUST surface "- dropped 10 (boundary): ..." in the edit output.
+	fs2 := newMemFileIO(map[string]string{"b.go": goodB})
+	store2 := NewEditStore()
+	tagB2 := store2.RecordSnapshot("/b.go", goodB, nil)
+	silentDrop := "[b.go#" + tagB2 + "]\nPUT 8.=10:\n+\t}\n+\tif shield != nil {\n"
+	res, err := store2.Apply(context.Background(), silentDrop, fs2)
+	if err != nil {
+		t.Fatalf("syntactically valid edit unexpectedly failed: %v", err)
+	}
+	if !strings.Contains(res.Output, `- dropped 10 (boundary): "c.Shield = *shield"`) {
+		t.Fatalf("missing silent-deletion dropped-line summary in output:\n%s", res.Output)
+	}
+}

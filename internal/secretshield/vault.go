@@ -50,15 +50,25 @@ func NewVault() *Vault {
 // ({{secret:builtin<i>:<n>}}) for single-line secrets, while keeping multi-line
 // PEM private keys and live runtime Hub auth secrets non-reversible.
 func (v *Vault) MaskString(s string) (string, int) {
+	return v.maskStringWithContext(s, false)
+}
+
+// MaskStringForPath behaves like MaskString while using filePath's extension to
+// prevent unquoted source-code variable assignments from being over-masked.
+func (v *Vault) MaskStringForPath(filePath, s string) (string, int) {
+	return v.maskStringWithContext(s, isQuotedStringCodePath(filePath))
+}
+
+func (v *Vault) maskStringWithContext(s string, initialInCode bool) (string, int) {
 	if s == "" {
 		return s, 0
 	}
 	if v == nil {
-		return MaskString(s)
+		return maskStringWithContext(s, initialInCode)
 	}
 
 	known := v.snapshotKnownForRescan()
-	accepted := findAcceptedSpans(s, known)
+	accepted := findAcceptedSpansWithContext(s, known, initialInCode)
 	if len(accepted) == 0 {
 		return s, 0
 	}
@@ -221,6 +231,9 @@ func (v *Vault) snapshotKnownForRescan() []knownSecret {
 	out := make([]knownSecret, 0, len(v.byValue))
 	for raw, ent := range v.byValue {
 		if len(raw) < minGlobalRescanBytes {
+			continue
+		}
+		if ent.ruleIdx == ruleSecretSetting && isLowEntropyIdentifierWord(raw) {
 			continue
 		}
 		out = append(out, knownSecret{

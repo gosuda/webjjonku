@@ -391,6 +391,14 @@ func (m *Manager) EnvForPath(absOrRoot string) []string {
 
 // RootForWorkspace resolves a mount alias or allowed canonical path to its root path.
 func (m *Manager) RootForWorkspace(workspaceRef string) (string, error) {
+	return m.RootForWorkspaceHint(workspaceRef, "")
+}
+
+// RootForWorkspaceHint behaves like RootForWorkspace and enriches ErrRootNotFound
+// with available mount aliases and a nested-subdirectory/git-repo parameter hint
+// (subParam such as "path" or "workdir") when workspaceRef matches a subdirectory
+// under the active workspace root.
+func (m *Manager) RootForWorkspaceHint(workspaceRef, subParam string) (string, error) {
 	ref := strings.TrimSpace(workspaceRef)
 	if ref == "" {
 		active := m.ActiveRoot()
@@ -419,6 +427,37 @@ func (m *Manager) RootForWorkspace(workspaceRef string) (string, error) {
 		if r == cleaned {
 			return r, nil
 		}
+	}
+
+	aliases := make([]string, 0, len(m.mounts))
+	for _, mt := range m.mounts {
+		if mt.Alias != "" {
+			aliases = append(aliases, mt.Alias)
+		}
+	}
+
+	var hints []string
+	if len(aliases) > 0 {
+		hints = append(hints, fmt.Sprintf("available workspaces: %s", strings.Join(aliases, ", ")))
+	}
+	if m.activeRoot != "" && !filepath.IsAbs(ref) && !strings.Contains(ref, "..") {
+		cand := filepath.Clean(filepath.Join(m.activeRoot, ref))
+		if _, ok := withinRoot(m.activeRoot, cand, isCaseInsensitiveOS(m.env.goos)); ok {
+			if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
+				kind := "subdirectory"
+				if _, gitErr := os.Stat(filepath.Join(cand, ".git")); gitErr == nil {
+					kind = "nested git repository"
+				}
+				paramHint := fmt.Sprintf("path=%q or workdir=%q", ref, ref)
+				if strings.TrimSpace(subParam) != "" {
+					paramHint = fmt.Sprintf("%s=%q", strings.TrimSpace(subParam), ref)
+				}
+				hints = append(hints, fmt.Sprintf("%q is a %s under active root; omit workspace and pass %s instead", ref, kind, paramHint))
+			}
+		}
+	}
+	if len(hints) > 0 {
+		return "", fmt.Errorf("workspace %q: %w (%s)", workspaceRef, ErrRootNotFound, strings.Join(hints, "; "))
 	}
 	return "", fmt.Errorf("workspace %q: %w", workspaceRef, ErrRootNotFound)
 }

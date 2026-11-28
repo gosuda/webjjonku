@@ -1209,6 +1209,8 @@ func TestLargeEditPreservesInlineLSPDiagnosticsAndNestedMultiRepoGit(t *testing.
 	// Deliberately omit closing '}' to introduce a Go syntax error!
 	largePatch.WriteString("+\treturn 1\n")
 
+	// 1. Large edit introducing a syntax error still writes (non-blocking omp/dalgona style)
+	//    and preserves <lsp_diagnostics> + [BOUNDARY WARNING] (with PUT 3*: hint) across spill.
 	editRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "edit",
 		Arguments: map[string]any{"input": largePatch.String()},
@@ -1220,8 +1222,31 @@ func TestLargeEditPreservesInlineLSPDiagnosticsAndNestedMultiRepoGit(t *testing.
 	if !strings.Contains(editText, "<lsp_diagnostics>") || !strings.Contains(editText, "</lsp_diagnostics>") {
 		t.Fatalf("large edit dropped <lsp_diagnostics> during Step 7/8 spill/truncation:\n%s", editText)
 	}
-	if !strings.Contains(editText, "[BOUNDARY WARNING:") {
-		t.Fatalf("expected BOUNDARY WARNING on missing closing brace:\n%s", editText)
+	if !strings.Contains(editText, "[BOUNDARY WARNING:") || !strings.Contains(editText, "PUT 3*:") {
+		t.Fatalf("expected BOUNDARY WARNING with PUT 3*: hint on missing closing brace:\n%s", editText)
+	}
+
+	// 1c. Calling git_status/exec_command with workspace="portalite" (nested repo under active root)
+	//     must return an actionable hint pointing to path="portalite" / workdir="portalite".
+	badWsGit, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "git_status",
+		Arguments: map[string]any{"workspace": "portalite"},
+	})
+	if err != nil || !badWsGit.IsError {
+		t.Fatalf("expected error for nested repo passed as workspace, got err=%v res=%v", err, badWsGit)
+	}
+	if txt := firstTextContent(t, badWsGit); !strings.Contains(txt, `pass path="portalite" instead`) {
+		t.Fatalf("missing nested repo path hint in git_status error:\n%s", txt)
+	}
+	badWsExec, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "exec_command",
+		Arguments: map[string]any{"workspace": "portalite", "cmd": "pwd"},
+	})
+	if err != nil || !badWsExec.IsError {
+		t.Fatalf("expected error for nested repo passed as exec workspace, got err=%v res=%v", err, badWsExec)
+	}
+	if txt := firstTextContent(t, badWsExec); !strings.Contains(txt, `pass workdir="portalite" instead`) {
+		t.Fatalf("missing nested repo workdir hint in exec_command error:\n%s", txt)
 	}
 
 	// 2. Nested git repo tools MUST auto-detect wsDir/portalite/.git even when wsDir is not a git repo.

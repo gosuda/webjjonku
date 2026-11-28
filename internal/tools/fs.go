@@ -489,9 +489,11 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 			Title: "Edit File (Hashline v2)",
 			Description: "Edits existing files and creates new files in one transaction via Hashline v2 patches. Start each section with `[PATH#4HEX]` (from latest read_file, grep, or edit) or `[PATH#NEW]` (new file creation using `PUT >$:` or `PUT >$ @name`; optional `*** Begin Patch`/`*** End Patch`). " +
 				"Inline-body directives end with `:` and EVERY payload line MUST start with `+` (blank line is bare `+`; literal `-` line is `+- ...`; never send unified-diff `-` or context lines): " +
-				"`PUT N:` / `PUT N.=M:` (replace line N or N..M; empty body deletes), `PUT N*:` (replace syntactic block at N), `PUT <N:` (insert before N), `PUT >N:` (insert after N), `PUT >N*:` (insert after block at N), `PUT >$:` (append at EOF). " +
+				"use `PUT <N:`, `PUT >N:`, `PUT >N*:`, `PUT >$:` for pure insertions (imports, struct fields, new branches/functions) so adjacent lines are never overwritten; " +
+				"use `PUT N*:` to replace a complete syntactic block starting at line N (func, type, import (...), if/for/switch, struct, Go doc-comment + declaration, Python/YAML indent block, Markdown section); " +
+				"use `PUT N:` / `PUT N.=M:` (inclusive of M; empty body deletes) only for narrow interior replacements. " +
 				"Bodyless directives (no `:`): `CUT N.=M [@name]` / `CUT N* [@name]`, `PUT <N|>`/`PUT >N*`/`PUT >$` `[@name]`, `PUT N.=M @name` / `PUT N* @name`, `REM` (delete), `MV DEST` (rename). " +
-				"Batch multi-file edits and `[PATH#NEW]` creations in one call. Example:\n[main.go#4A12]\nPUT 10.=12:\n+func Hello() {\n+\tfmt.Println(\"hi\")\n+}",
+				"Inspect returned `#NEWTAG`, `- replaced`/`- dropped` summaries, `[BOUNDARY WARNING]`, and `<lsp_diagnostics>` instead of re-reading. Example:\n[main.go#4A12]\nPUT >4:\n+\t\"strings\"\nPUT 10*:\n+func Hello(name string) {\n+\tfmt.Println(strings.TrimSpace(name))\n+}",
 			ReadOnly:         false,
 			Idempotent:       false,
 			RequiresWrite:    true,
@@ -631,6 +633,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					Text:          outText,
 					ModifiedFiles: modFiles,
 					Diffs:         diffs,
+					Warnings:      res.Warnings,
 				}
 			},
 		},

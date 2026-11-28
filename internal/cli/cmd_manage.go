@@ -58,26 +58,41 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 			if cfgErr != nil {
 				return fmt.Errorf("load config: %w", cfgErr)
 			}
+			tunnelProvider := cfg.EffectiveTunnelProvider()
 			rawBase := cfg.BasePath
-			if rawBase == "" && strings.TrimSpace(cfg.Relay.URL) != "" {
+			if rawBase == "" && tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(cfg.Relay.URL) != "" {
 				rawBase = relay.RelayBasePath(cfg.Relay.URL)
 			}
 			prefix := config.ProfilePathPrefix(rawBase, profile)
+			if tunnelProvider == config.TunnelProviderPortal {
+				// Portal Local TLS gives each profile its own dedicated HTTPS origin,
+				// so mount directly at root /mcp unless an explicit basePath is set.
+				prefix = rawBase
+			}
 			localBase := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
 			pubBase := localBase + prefix
 			if strings.TrimSpace(cfg.PublicURL) != "" {
 				pubBase = strings.TrimRight(cfg.PublicURL, "/")
-			} else if strings.TrimSpace(cfg.Relay.URL) != "" {
+			} else if tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(cfg.Relay.URL) != "" {
 				if derived := relay.DerivePublicBaseURL(cfg.Relay.URL, profile); derived != "" {
 					pubBase = derived
 				}
 			}
 
+			effectiveAuthCfg := cfg.Auth
+			if tunnelProvider == config.TunnelProviderPortal {
+				// Portal mode uses Local TLS + OAuth 2.1 / Bearer (/mcp) only.
+				effectiveAuthCfg.MagicLinkEnabled = false
+				if !effectiveAuthCfg.OAuthEnabled && !effectiveAuthCfg.BearerEnabled {
+					effectiveAuthCfg.OAuthEnabled = true
+					effectiveAuthCfg.BearerEnabled = true
+				}
+			}
 			authEng, authErr := auth.NewEngine(auth.Options{
 				ConfigDir:     configDir,
 				Profile:       profile,
 				PublicBaseURL: pubBase,
-				AuthConfig:    cfg.Auth,
+				AuthConfig:    effectiveAuthCfg,
 				TrustProxy:    cfg.TrustProxy,
 			})
 			if authErr != nil {
@@ -86,7 +101,7 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 			defer func() { _ = authEng.Close() }()
 
 			if flags.json {
-				enc, _ := json.MarshalIndent(map[string]any{
+				payload := map[string]any{
 					"running":       false,
 					"profile":       profile,
 					"profileSource": source,
@@ -94,7 +109,11 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 					"magicUrl":      authEng.MagicURL(),
 					"mcpUrl":        authEng.MCPURL(),
 					"auth":          authEng.Status(),
-				}, "", "  ")
+				}
+				if tunnelProvider != "" {
+					payload["tunnelProvider"] = tunnelProvider
+				}
+				enc, _ := json.MarshalIndent(payload, "", "  ")
 				fmt.Fprintln(out, string(enc))
 				return nil
 			}
@@ -102,6 +121,9 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 			fmt.Fprintf(out, "Profile:    %s (%s)\n", profile, source)
 			fmt.Fprintf(out, "Status:     offline\n")
 			fmt.Fprintf(out, "Config Dir: %s\n", configDir)
+			if tunnelProvider != "" {
+				fmt.Fprintf(out, "Tunnel:     %s (offline)\n", tunnelProvider)
+			}
 			if u := authEng.MagicURL(); u != "" {
 				fmt.Fprintf(out, "Magic Link: %s\n", u)
 			}

@@ -63,8 +63,15 @@ func resolveGoBlock(filename string, lines []string, startLine int) (int, error)
 		}
 		sLine := fset.Position(n.Pos()).Line
 		eLine := fset.Position(n.End()).Line
+		docStart := goNodeDocStartLine(fset, n)
+		matchedStart := 0
 		if sLine == startLine && eLine >= sLine {
-			span := eLine - sLine
+			matchedStart = sLine
+		} else if docStart > 0 && docStart == startLine && eLine >= docStart {
+			matchedStart = docStart
+		}
+		if matchedStart > 0 {
+			span := eLine - matchedStart
 			// Prefer the widest syntactic construct starting on startLine
 			// (e.g. FuncDecl over its inner BlockStmt).
 			if !found || span > bestSpan {
@@ -80,6 +87,74 @@ func resolveGoBlock(filename string, lines []string, startLine int) (int, error)
 		return 0, fmt.Errorf("no syntactic Go block starts at line %d; use concrete PUT N.=M: range", startLine)
 	}
 	return bestEnd, nil
+}
+
+func goNodeDocStartLine(fset *token.FileSet, n ast.Node) int {
+	switch d := n.(type) {
+	case *ast.FuncDecl:
+		if d.Doc != nil {
+			return fset.Position(d.Doc.Pos()).Line
+		}
+	case *ast.GenDecl:
+		if d.Doc != nil {
+			return fset.Position(d.Doc.Pos()).Line
+		}
+	case *ast.TypeSpec:
+		if d.Doc != nil {
+			return fset.Position(d.Doc.Pos()).Line
+		}
+	}
+	return 0
+}
+
+// SuggestEnclosingBlock returns the narrowest multi-line syntactic block enclosing
+// targetLine (for .go files via go/parser) so boundary error messages can suggest PUT K*:.
+func SuggestEnclosingBlock(filename string, lines []string, targetLine int) (startLine, endLine int, opener string, ok bool) {
+	if targetLine < 1 || targetLine > len(lines) {
+		return 0, 0, "", false
+	}
+	if strings.ToLower(filepath.Ext(filename)) != ".go" {
+		return 0, 0, "", false
+	}
+	src := strings.Join(lines, "\n")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	if err != nil {
+		return 0, 0, "", false
+	}
+	bestSpan := len(lines) + 1
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, isFile := n.(*ast.File); isFile {
+			return true
+		}
+		if !isGoBlockNode(n) {
+			return true
+		}
+		// Skip single KeyValueExpr suggestions in favor of its enclosing composite/func/if block.
+		if _, isKV := n.(*ast.KeyValueExpr); isKV {
+			return true
+		}
+		sLine := fset.Position(n.Pos()).Line
+		eLine := fset.Position(n.End()).Line
+		if sLine < 1 || eLine > len(lines) || eLine <= sLine {
+			return true
+		}
+		if targetLine >= sLine && targetLine <= eLine {
+			span := eLine - sLine
+			if span < bestSpan {
+				bestSpan = span
+				startLine = sLine
+				endLine = eLine
+				opener = strings.TrimSpace(lines[sLine-1])
+				ok = true
+			}
+		}
+		return true
+	})
+	return startLine, endLine, opener, ok
 }
 
 func isGoBlockNode(n ast.Node) bool {
@@ -577,21 +652,65 @@ func ParsesCleanly(filename string, text string) bool {
 	return checkBalancedDelimiters(text, isHashCommentLang, ext == ".rs")
 }
 
+// ParseSyntaxError checks syntax validity for well-defined code/data
+// extensions to attach concrete parser diagnostics to post-edit boundary
+// warnings. Extensions with non-standard delimiter syntax (such as shell
+// scripts, templates, Markdown, or HTML) return (true, "").
+func ParseSyntaxError(filename, text string) (bool, string) {
+	ext := strings.ToLower(filepath.Ext(filename))
+	switch ext {
+	case ".go":
+		fset := token.NewFileSet()
+		_, err := parser.ParseFile(fset, filepath.Base(filename), text, 0)
+		if err != nil {
+			return false, err.Error()
+		}
+		return true, ""
+	case ".json", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+		".java", ".kt", ".kts", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+		".cs", ".rs", ".swift", ".py", ".pyi":
+		isHash := ext == ".py" || ext == ".pyi"
+		return checkBalancedDelimitersDetail(text, isHash, ext == ".rs")
+	default:
+		return true, ""
+	}
+}
+
 func checkBalancedDelimiters(text string, hashComments bool, rustMode bool) bool {
-	var stack []byte
+	ok, _ := checkBalancedDelimitersDetail(text, hashComments, rustMode)
+	return ok
+}
+
+func checkBalancedDelimitersDetail(text string, hashComments bool, rustMode bool) (bool, string) {
+	type openDelim struct {
+		ch   byte
+		line int
+	}
+	var stack []openDelim
 	inSingle := false
 	inDouble := false
 	inBacktick := false
 	inLineComment := false
 	inBlockComment := false
 	escaped := false
+	line := 1
 
 	for i := 0; i < len(text); i++ {
 		c := text[i]
-		if inLineComment {
-			if c == '\n' {
+		if c == '\n' {
+			if inLineComment {
 				inLineComment = false
 			}
+			if inSingle {
+				return false, fmt.Sprintf("line %d: unclosed single-quoted string", line)
+			}
+			if inDouble {
+				return false, fmt.Sprintf("line %d: unclosed double-quoted string", line)
+			}
+			line++
+			continue
+		}
+		if inLineComment {
 			continue
 		}
 		if inBlockComment {
@@ -602,9 +721,6 @@ func checkBalancedDelimiters(text string, hashComments bool, rustMode bool) bool
 			continue
 		}
 		if inSingle {
-			if c == '\n' {
-				return false
-			}
 			if escaped {
 				escaped = false
 			} else if c == '\\' {
@@ -615,9 +731,6 @@ func checkBalancedDelimiters(text string, hashComments bool, rustMode bool) bool
 			continue
 		}
 		if inDouble {
-			if c == '\n' {
-				return false
-			}
 			if escaped {
 				escaped = false
 			} else if c == '\\' {
@@ -665,20 +778,36 @@ func checkBalancedDelimiters(text string, hashComments bool, rustMode bool) bool
 		case '`':
 			inBacktick = true
 		case '(', '[', '{':
-			stack = append(stack, c)
+			stack = append(stack, openDelim{ch: c, line: line})
 		case ')', ']', '}':
 			if len(stack) == 0 {
-				return false
+				return false, fmt.Sprintf("line %d: unexpected closing %q", line, string(c))
 			}
 			top := stack[len(stack)-1]
-			if (c == ')' && top != '(') || (c == ']' && top != '[') || (c == '}' && top != '{') {
-				return false
+			if (c == ')' && top.ch != '(') || (c == ']' && top.ch != '[') || (c == '}' && top.ch != '{') {
+				return false, fmt.Sprintf("line %d: mismatched closing %q for %q opened at line %d", line, string(c), string(top.ch), top.line)
 			}
 			stack = stack[:len(stack)-1]
 		}
 	}
 
-	return len(stack) == 0 && !inSingle && !inDouble && !inBacktick && !inBlockComment
+	if inSingle {
+		return false, fmt.Sprintf("line %d: unclosed single-quoted string", line)
+	}
+	if inDouble {
+		return false, fmt.Sprintf("line %d: unclosed double-quoted string", line)
+	}
+	if inBacktick {
+		return false, "unclosed backtick literal"
+	}
+	if inBlockComment {
+		return false, "unclosed block comment"
+	}
+	if len(stack) > 0 {
+		top := stack[len(stack)-1]
+		return false, fmt.Sprintf("line %d: unclosed %q", top.line, string(top.ch))
+	}
+	return true, ""
 }
 
 // rustCharLiteralEnd checks whether s[start] (which must be '\”) starts a

@@ -95,7 +95,9 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("load config: %w", err)
 				}
-				applyHubStartOverrides(cfg, c, hf)
+				if err := applyHubStartOverrides(cfg, c, hf); err != nil {
+					return err
+				}
 				logger := newCLILogger(c.ErrOrStderr(), zerolog.WarnLevel)
 				fgHub, err = hub.Start(c.Context(), hub.Options{
 					ConfigDir: configDir,
@@ -203,7 +205,9 @@ func newServeCmd(flags *cliFlags) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
-			applyHubStartOverrides(cfg, c, hf)
+			if err := applyHubStartOverrides(cfg, c, hf); err != nil {
+				return err
+			}
 			if c.Flags().Changed("root") && len(roots) > 0 {
 				cfg.Roots = append([]string(nil), roots...)
 				cfg.ActiveRoot = roots[0]
@@ -276,7 +280,9 @@ func newInternalHubCmd(flags *cliFlags) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
-			applyHubStartOverrides(cfg, c, hf)
+			if err := applyHubStartOverrides(cfg, c, hf); err != nil {
+				return err
+			}
 
 			logger := newCLILogger(c.ErrOrStderr(), zerolog.WarnLevel)
 			h, err := hub.Start(c.Context(), hub.Options{
@@ -324,6 +330,12 @@ func buildSpawnHubArgs(cmd *cobra.Command, f *hubStartFlags) (args []string, ext
 	}
 	if cmd.Flags().Changed("relay-token") && strings.TrimSpace(f.relayToken) != "" {
 		extraEnv = append(extraEnv, "WEBJJONKU_RELAY_TOKEN="+strings.TrimSpace(f.relayToken))
+	}
+	if cmd.Flags().Changed("tunnel") {
+		args = append(args, "--tunnel", f.tunnelSpec)
+	}
+	for _, opt := range f.tunnelOpts {
+		args = append(args, "--tunnel-opt", opt)
 	}
 	if cmd.Flags().Changed("trust-proxy") && f.trustProxy {
 		args = append(args, "--trust-proxy")
@@ -401,7 +413,17 @@ func printServeBanner(w io.Writer, profile, source string, st hub.Status) {
 
 func printEndpointLines(w io.Writer, st hub.Status) {
 	fmt.Fprintf(w, "  - Local Hub:   %s%s\n", st.LocalBaseURL, st.BasePath)
-	if st.RelayURL != "" {
+	if st.TunnelProvider == config.TunnelProviderPortal {
+		state := st.TunnelState
+		if state == "" {
+			state = "connecting"
+		}
+		if st.RelayURL != "" {
+			fmt.Fprintf(w, "  - Tunnel:      portal (%s, relay=%s)\n", state, st.RelayURL)
+		} else {
+			fmt.Fprintf(w, "  - Tunnel:      portal (%s, auto-selecting relay)\n", state)
+		}
+	} else if st.RelayURL != "" {
 		fmt.Fprintf(w, "  - Relay:       %s\n", st.RelayURL)
 	}
 	if st.MagicURL != "" {

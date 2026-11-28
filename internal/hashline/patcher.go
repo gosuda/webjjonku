@@ -65,6 +65,7 @@ type stagedSection struct {
 	newTag            string
 	warnings          []string
 	replacedSummaries []string
+	droppedSummaries  []string
 }
 
 type virtualFile struct {
@@ -262,6 +263,7 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 			newTag := FileHash(afterRaw)
 
 			repSummaries := buildReplacedBoundarySummaries(tf.lines, rec.ops)
+			dropSummaries := buildUnmatchedDeletedSummaries(tf.lines, rec.ops)
 			boundWarns := checkBoundaryWarnings(canonical, tf.normalized, tf.lines, afterRaw, rec.ops)
 			allWarnings = append(allWarnings, boundWarns...)
 
@@ -279,6 +281,7 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 				newTag:            newTag,
 				warnings:          boundWarns,
 				replacedSummaries: repSummaries,
+				droppedSummaries:  dropSummaries,
 			})
 			updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
 			continue
@@ -332,6 +335,7 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		newTag := FileHash(afterRaw)
 
 		repSummaries := buildReplacedBoundarySummaries(tf.lines, resolved)
+		dropSummaries := buildUnmatchedDeletedSummaries(tf.lines, resolved)
 		boundWarns := checkBoundaryWarnings(canonical, tf.normalized, tf.lines, afterRaw, resolved)
 		allWarnings = append(allWarnings, boundWarns...)
 
@@ -349,6 +353,7 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 			newTag:            newTag,
 			warnings:          boundWarns,
 			replacedSummaries: repSummaries,
+			droppedSummaries:  dropSummaries,
 		})
 		updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
 	}
@@ -448,11 +453,15 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 
 		preview := BuildCompactDiffPreview(st.displayPath, st.newTag, st.moveDisplay, st.beforeLines, st.afterLines)
 		sectionOut := preview
-		if len(st.replacedSummaries) > 0 || len(st.warnings) > 0 {
+		if len(st.replacedSummaries) > 0 || len(st.droppedSummaries) > 0 || len(st.warnings) > 0 {
 			var extra strings.Builder
 			for _, sum := range st.replacedSummaries {
 				extra.WriteByte('\n')
 				extra.WriteString(sum)
+			}
+			for _, drop := range st.droppedSummaries {
+				extra.WriteByte('\n')
+				extra.WriteString(drop)
 			}
 			for _, w := range st.warnings {
 				extra.WriteByte('\n')
@@ -1061,7 +1070,8 @@ func (s *EditStore) detectUniformUnseenShift(canonical string, currentLines []st
 }
 
 const (
-	maxReplacedSummaryLines = 8
+	maxReplacedSummaryLines = 12
+	maxDroppedSummaryLines  = 6
 	maxBoundarySnippetRunes = 60
 )
 
@@ -1090,6 +1100,102 @@ func buildReplacedBoundarySummaries(beforeLines []string, ops []resolvedOp) []st
 	return out
 }
 
+// buildUnmatchedDeletedSummaries surfaces non-trivial lines inside PUT replacements
+// that disappeared completely (no close match in the replacement body), prioritizing
+// inclusive boundary lines so silent semantic deletions (such as dropping a single
+// statement inside an if-block without breaking syntax) are immediately visible.
+func buildUnmatchedDeletedSummaries(beforeLines []string, ops []resolvedOp) []string {
+	type droppedItem struct {
+		line       int
+		text       string
+		isBoundary bool
+	}
+	var boundaryDrops []droppedItem
+	var interiorDrops []droppedItem
+
+	for _, r := range ops {
+		if !r.hasRange || r.start < 1 || r.end > len(beforeLines) || r.end < r.start {
+			continue
+		}
+		if r.op.Kind != OpPutRange && r.op.Kind != OpPutBlock {
+			continue
+		}
+		if len(r.op.Lines) == 0 {
+			continue // Explicit empty-body delete: already reported by replaced summary.
+		}
+		trimmedNew := make([]string, len(r.op.Lines))
+		for i, nl := range r.op.Lines {
+			trimmedNew[i] = strings.TrimSpace(nl)
+		}
+		for ln := r.start; ln <= r.end; ln++ {
+			oldTrim := strings.TrimSpace(beforeLines[ln-1])
+			if isTrivialDelimiterLine(oldTrim) {
+				continue
+			}
+			if lineMatchedInReplacement(oldTrim, trimmedNew) {
+				continue
+			}
+			item := droppedItem{
+				line:       ln,
+				text:       compactBoundarySnippet(oldTrim),
+				isBoundary: ln == r.start || ln == r.end,
+			}
+			if item.isBoundary {
+				boundaryDrops = append(boundaryDrops, item)
+			} else {
+				interiorDrops = append(interiorDrops, item)
+			}
+		}
+	}
+
+	all := append(boundaryDrops, interiorDrops...)
+	if len(all) == 0 {
+		return nil
+	}
+	limit := min(len(all), maxDroppedSummaryLines)
+	out := make([]string, 0, limit+1)
+	for _, d := range all[:limit] {
+		if d.isBoundary {
+			out = append(out, fmt.Sprintf("- dropped %d (boundary): %q", d.line, d.text))
+		} else {
+			out = append(out, fmt.Sprintf("- dropped %d: %q", d.line, d.text))
+		}
+	}
+	if len(all) > limit {
+		out = append(out, fmt.Sprintf("- (... +%d more dropped lines)", len(all)-limit))
+	}
+	return out
+}
+
+func isTrivialDelimiterLine(trimmed string) bool {
+	switch trimmed {
+	case "", "{", "}", "(", ")", "[", "]", "},", "),", "],", "};", ");", "];":
+		return true
+	}
+	return false
+}
+
+func lineMatchedInReplacement(oldTrim string, newTrimmed []string) bool {
+	for _, n := range newTrimmed {
+		if n == "" {
+			continue
+		}
+		if n == oldTrim {
+			return true
+		}
+		if len(oldTrim) >= 8 && strings.Contains(n, oldTrim) {
+			return true
+		}
+		if len(n) >= 8 && strings.Contains(oldTrim, n) {
+			return true
+		}
+		if tokenJaccard(oldTrim, n) >= 0.50 {
+			return true
+		}
+	}
+	return false
+}
+
 func compactBoundarySnippet(line string) string {
 	s := strings.TrimSpace(line)
 	if utf8.RuneCountInString(s) <= maxBoundarySnippetRunes {
@@ -1112,12 +1218,18 @@ func checkBoundaryWarnings(canonical, beforeNorm string, beforeLines []string, a
 
 	var warns []string
 	var suspectBoundary string
+	var blockHint string
 	for _, r := range ops {
 		if !r.hasRange || r.start < 1 || r.end > len(beforeLines) || r.end < r.start {
 			continue
 		}
 		if r.op.Kind != OpPutRange && r.op.Kind != OpPutBlock {
 			continue
+		}
+		if blockHint == "" && r.op.Kind == OpPutRange {
+			if bs, be, _, ok := SuggestEnclosingBlock(canonical, beforeLines, r.start); ok {
+				blockHint = fmt.Sprintf("; prefer PUT %d*: for block lines %d..%d", bs, bs, be)
+			}
 		}
 		endLine := strings.TrimSpace(beforeLines[r.end-1])
 		if !looksLikeStructuralBoundary(endLine) {
@@ -1133,13 +1245,17 @@ func checkBoundaryWarnings(canonical, beforeNorm string, beforeLines []string, a
 	}
 
 	if wasClean && !isClean {
+		syntaxSuffix := ""
+		if ok, detail := ParseSyntaxError(canonical, afterNorm); !ok && detail != "" {
+			syntaxSuffix = " (" + detail + ")"
+		}
 		if suspectBoundary != "" {
-			warns = append(warns, fmt.Sprintf("[BOUNDARY WARNING: edit broke syntax/delimiter balance; check %s]", suspectBoundary))
+			warns = append(warns, fmt.Sprintf("[BOUNDARY WARNING: edit broke syntax/delimiter balance%s; check %s%s]", syntaxSuffix, suspectBoundary, blockHint))
 		} else {
-			warns = append(warns, "[BOUNDARY WARNING: edit broke syntax cleanliness; verify inclusive end lines]")
+			warns = append(warns, fmt.Sprintf("[BOUNDARY WARNING: edit broke syntax cleanliness%s; verify inclusive end lines%s]", syntaxSuffix, blockHint))
 		}
 	} else if !wasClean && suspectBoundary != "" {
-		warns = append(warns, fmt.Sprintf("[BOUNDARY WARNING: delimiter balance changed around %s; verify inclusive end line]", suspectBoundary))
+		warns = append(warns, fmt.Sprintf("[BOUNDARY WARNING: delimiter balance changed around %s; verify inclusive end line%s]", suspectBoundary, blockHint))
 	}
 	return warns
 }

@@ -43,20 +43,23 @@ type AttachRequest struct {
 
 // ConfigPatch updates mutable runtime settings on a live Hub.
 type ConfigPatch struct {
-	AllowWrite               *bool     `json:"allowWrite,omitempty"`
-	AllowShell               *bool     `json:"allowShell,omitempty"`
-	GitAllowPush             *bool     `json:"gitAllowPush,omitempty"`
-	AllowedGitEmails         *[]string `json:"allowedGitEmails,omitempty"`
-	ShieldSecrets            *bool     `json:"shieldSecrets,omitempty"`
-	KeepAwake                *bool     `json:"keepAwake,omitempty"`
-	ForceReadOnlyAnnotations *bool     `json:"forceReadOnlyAnnotations,omitempty"`
-	TrustProxy               *bool     `json:"trustProxy,omitempty"`
-	BasePath                 *string   `json:"basePath,omitempty"`
-	PublicURL                *string   `json:"publicUrl,omitempty"`
-	StaticKey                *string   `json:"staticKey,omitempty"`
-	RelayURL                 *string   `json:"relayUrl,omitempty"`
-	RelayToken               *string   `json:"relayToken,omitempty"`
-	SnapMode                 *string   `json:"snapMode,omitempty"`
+	AllowWrite               *bool                `json:"allowWrite,omitempty"`
+	AllowShell               *bool                `json:"allowShell,omitempty"`
+	GitAllowPush             *bool                `json:"gitAllowPush,omitempty"`
+	AllowedGitEmails         *[]string            `json:"allowedGitEmails,omitempty"`
+	ShieldSecrets            *bool                `json:"shieldSecrets,omitempty"`
+	KeepAwake                *bool                `json:"keepAwake,omitempty"`
+	ForceReadOnlyAnnotations *bool                `json:"forceReadOnlyAnnotations,omitempty"`
+	TrustProxy               *bool                `json:"trustProxy,omitempty"`
+	BasePath                 *string              `json:"basePath,omitempty"`
+	PublicURL                *string              `json:"publicUrl,omitempty"`
+	StaticKey                *string              `json:"staticKey,omitempty"`
+	RelayURL                 *string              `json:"relayUrl,omitempty"`
+	RelayToken               *string              `json:"relayToken,omitempty"`
+	Tunnel                   *config.TunnelConfig `json:"tunnel,omitempty"`
+	TunnelSpec               *string              `json:"tunnelSpec,omitempty"`
+	TunnelOpts               []string             `json:"tunnelOpts,omitempty"`
+	SnapMode                 *string              `json:"snapMode,omitempty"`
 }
 
 // Request is a single NDJSON request sent from a CLI process to the profile Hub.
@@ -107,6 +110,8 @@ type Status struct {
 	PublicBaseURL  string            `json:"publicBaseUrl"`
 	RelayURL       string            `json:"relayUrl,omitempty"`
 	RelayConnected bool              `json:"relayConnected"`
+	TunnelProvider string            `json:"tunnelProvider,omitempty"`
+	TunnelState    string            `json:"tunnelState,omitempty"`
 	MagicURL       string            `json:"magicUrl,omitempty"`
 	MCPURL         string            `json:"mcpUrl,omitempty"`
 	BearerKey      string            `json:"bearerKey,omitempty"`

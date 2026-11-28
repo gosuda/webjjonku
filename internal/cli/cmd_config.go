@@ -12,6 +12,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/hub"
+	"gosuda.org/webjjonku/internal/tunnel"
 )
 
 func parseBoolStrict(s string) (bool, error) {
@@ -72,7 +73,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 		},
 	})
 
-	mutateConfig := func(c *cobra.Command, patch hub.ConfigPatch, mutator func(*config.Config) error) error {
+	mutateConfig := func(c *cobra.Command, patch hub.ConfigPatch, restartNote bool, mutator func(*config.Config) error) error {
 		_, _, cd, err := resolveProfileAndDir("", flags)
 		if err != nil {
 			return err
@@ -82,11 +83,18 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 		if err == nil {
 			if flags.json {
 				out := map[string]any{"ok": true, "mode": "live", "config": st.Config}
+				if restartNote {
+					out["restartRequired"] = true
+				}
 				data, _ := json.MarshalIndent(out, "", "  ")
 				fmt.Fprintln(c.OutOrStdout(), string(data))
 				return nil
 			}
-			fmt.Fprintln(c.OutOrStdout(), "Configuration updated successfully (live hub).")
+			if restartNote {
+				fmt.Fprintln(c.OutOrStdout(), "Configuration updated successfully (live hub). Restart the hub ('webjjonku down' then 'webjjonku up') for tunnel changes to take effect.")
+			} else {
+				fmt.Fprintln(c.OutOrStdout(), "Configuration updated successfully (live hub).")
+			}
 			return nil
 		}
 		if !errors.Is(err, hub.ErrHubOffline) {
@@ -126,7 +134,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return mutateConfig(c, buildPatch(v), func(cfg *config.Config) error {
+				return mutateConfig(c, buildPatch(v), false, func(cfg *config.Config) error {
 					mutate(cfg, v)
 					return nil
 				})
@@ -165,7 +173,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return mutateConfig(c, hub.ConfigPatch{BasePath: &bp}, func(cfg *config.Config) error {
+			return mutateConfig(c, hub.ConfigPatch{BasePath: &bp}, false, func(cfg *config.Config) error {
 				cfg.BasePath = bp
 				return nil
 			})
@@ -178,7 +186,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			u := strings.TrimSpace(args[0])
-			return mutateConfig(c, hub.ConfigPatch{PublicURL: &u}, func(cfg *config.Config) error {
+			return mutateConfig(c, hub.ConfigPatch{PublicURL: &u}, false, func(cfg *config.Config) error {
 				cfg.PublicURL = u
 				return nil
 			})
@@ -191,7 +199,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			k := strings.TrimSpace(args[0])
-			return mutateConfig(c, hub.ConfigPatch{StaticKey: &k}, func(cfg *config.Config) error {
+			return mutateConfig(c, hub.ConfigPatch{StaticKey: &k}, false, func(cfg *config.Config) error {
 				cfg.Auth.StaticKey = k
 				return nil
 			})
@@ -210,7 +218,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 					list = append(list, p)
 				}
 			}
-			return mutateConfig(c, hub.ConfigPatch{AllowedGitEmails: &list}, func(cfg *config.Config) error {
+			return mutateConfig(c, hub.ConfigPatch{AllowedGitEmails: &list}, false, func(cfg *config.Config) error {
 				cfg.Git.AllowedGitEmails = list
 				return nil
 			})
@@ -234,15 +242,62 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 				tok = &empty
 				patch.RelayToken = tok
 			}
-			return mutateConfig(c, patch, func(cfg *config.Config) error {
+			return mutateConfig(c, patch, true, func(cfg *config.Config) error {
 				cfg.Relay.URL = u
 				if tok != nil {
 					cfg.Relay.Token = *tok
+				}
+				if u != "" {
+					cfg.Tunnel.Provider = config.TunnelProviderRelay
+				} else if cfg.Tunnel.Provider == config.TunnelProviderRelay {
+					cfg.Tunnel.Provider = ""
 				}
 				return nil
 			})
 		},
 	})
+
+	var tunnelOpts []string
+	tunnelCmd := &cobra.Command{
+		Use:   "tunnel <portal|relay|off> [url]",
+		Short: "Configure outbound tunnel provider (portal, relay, or off)",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(c *cobra.Command, args []string) error {
+			spec := strings.TrimSpace(args[0])
+			if len(args) == 2 && strings.TrimSpace(args[1]) != "" {
+				spec += "=" + strings.TrimSpace(args[1])
+			}
+			// Pre-validate spec and options before contacting the hub or disk.
+			preview := config.Default()
+			if err := tunnel.ApplySpec(preview, spec); err != nil {
+				return err
+			}
+			for _, opt := range tunnelOpts {
+				if err := tunnel.ApplyOpt(preview, opt); err != nil {
+					return err
+				}
+			}
+			specCopy := spec
+			patch := hub.ConfigPatch{
+				TunnelSpec: &specCopy,
+				TunnelOpts: append([]string(nil), tunnelOpts...),
+			}
+			return mutateConfig(c, patch, true, func(cfg *config.Config) error {
+				if err := tunnel.ApplySpec(cfg, spec); err != nil {
+					return err
+				}
+				for _, opt := range tunnelOpts {
+					if err := tunnel.ApplyOpt(cfg, opt); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		},
+	}
+	tunnelCmd.Flags().StringArrayVar(&tunnelOpts, "tunnel-opt", nil, "Provider-specific tunnel option (e.g. portal.service=my-box, portal.monitor=true)")
+	_ = tunnelCmd.Flags().MarkHidden("tunnel-opt")
+	cmd.AddCommand(tunnelCmd)
 
 	cmd.AddCommand(&cobra.Command{
 		Use:   "snap-mode <mcp_image|file_only>",
@@ -253,7 +308,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 			if mode != config.SnapModeMCPImage && mode != config.SnapModeFileOnly {
 				return fmt.Errorf("invalid snap mode %q (expected %s or %s)", mode, config.SnapModeMCPImage, config.SnapModeFileOnly)
 			}
-			return mutateConfig(c, hub.ConfigPatch{SnapMode: &mode}, func(cfg *config.Config) error {
+			return mutateConfig(c, hub.ConfigPatch{SnapMode: &mode}, false, func(cfg *config.Config) error {
 				cfg.SnapCompact.Mode = mode
 				return nil
 			})

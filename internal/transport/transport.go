@@ -95,14 +95,16 @@ type Server struct {
 
 	handler http.Handler
 
-	mu         sync.Mutex // guards httpServer, ln, boundAddr, started
-	addr       string
-	httpServer *http.Server
-	ln         net.Listener
-	boundAddr  string
-	started    bool
-	serveDone  chan struct{}
-	serveErr   error
+	mu           sync.Mutex // guards httpServer, extraServers, ln, boundAddr, started, closing
+	addr         string
+	httpServer   *http.Server
+	extraServers map[*http.Server]struct{}
+	ln           net.Listener
+	boundAddr    string
+	started      bool
+	closing      bool
+	serveDone    chan struct{}
+	serveErr     error
 }
 
 // NewServer constructs the Web MCP HTTP server with sub-path mounting, CORS,
@@ -308,7 +310,11 @@ func (s *Server) StartWithListener(ln net.Listener) error {
 }
 
 // ServeListener serves HTTP requests synchronously on ln until ln closes or server shuts down.
+// Active requests accepted on ln are drained gracefully before ServeListener returns.
 func (s *Server) ServeListener(ln net.Listener) error {
+	if ln == nil {
+		return errors.New("listener is nil")
+	}
 	srv := &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: s.httpServer.ReadHeaderTimeout,
@@ -316,7 +322,31 @@ func (s *Server) ServeListener(ln net.Listener) error {
 		WriteTimeout:      s.httpServer.WriteTimeout,
 		IdleTimeout:       s.httpServer.IdleTimeout,
 	}
+
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
+	if s.extraServers == nil {
+		s.extraServers = make(map[*http.Server]struct{})
+	}
+	s.extraServers[srv] = struct{}{}
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.extraServers, srv)
+		s.mu.Unlock()
+	}()
+
 	err := srv.Serve(ln)
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(drainCtx)
+
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -337,26 +367,53 @@ func (s *Server) ListenAndServe() error {
 	return s.serveErr
 }
 
-// Shutdown gracefully stops the HTTP server and waits for active handlers to finish.
+// Shutdown gracefully stops the HTTP server and any active extra tunnel servers,
+// waiting for in-flight handlers to finish.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
+	s.closing = true
 	srv := s.httpServer
 	done := s.serveDone
 	started := s.started
+	extras := make([]*http.Server, 0, len(s.extraServers))
+	for extra := range s.extraServers {
+		extras = append(extras, extra)
+	}
 	s.mu.Unlock()
 
-	if !started {
-		return nil
-	}
-	err := srv.Shutdown(ctx)
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return ctx.Err()
+	var errs []error
+	if len(extras) > 0 {
+		errCh := make(chan error, len(extras))
+		var wg sync.WaitGroup
+		for _, extra := range extras {
+			wg.Add(1)
+			go func(es *http.Server) {
+				defer wg.Done()
+				errCh <- es.Shutdown(ctx)
+			}(extra)
+		}
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			if e != nil {
+				errs = append(errs, e)
+			}
 		}
 	}
-	return err
+
+	if started {
+		if err := srv.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				errs = append(errs, ctx.Err())
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {

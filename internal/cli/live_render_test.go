@@ -347,3 +347,135 @@ func TestLiveRendererRichToolsTreeAndBodyModes(t *testing.T) {
 		t.Fatal("prohibited em-dash found in live renderer output")
 	}
 }
+
+func TestLiveRendererErrorCardLongExecAndNestedSnippets(t *testing.T) {
+	t.Parallel()
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("eval temp dir: %v", err)
+	}
+	repoA := filepath.Join(root, "webjjonku")
+	if err := os.MkdirAll(filepath.Join(repoA, "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	errEvent := hub.Event{
+		Time:       time.Now(),
+		Level:      "warn",
+		Kind:       "tool",
+		Tool:       "edit",
+		ToolStatus: "error",
+		DurationMs: 4,
+		TargetPath: filepath.Join(repoA, "main.go"),
+		Error:      "tag mismatch for main.go (expected #DEAD, actual #A4D1)",
+		Body: &hub.LiveBody{
+			Title:     "edit error",
+			TitlePath: filepath.Join(repoA, "main.go"),
+			Badge:     "error",
+			BadgeTone: "red",
+			Kind:      "error",
+			Lines: []string{
+				"tag mismatch for main.go (expected #DEAD, actual #A4D1)",
+				"Hint: retry directly with [main.go#A4D1] using the refreshed lines.",
+				"...",
+			},
+			TotalLines: 3,
+		},
+	}
+
+	longExecEvent := hub.Event{
+		Time:       time.Now(),
+		Level:      "info",
+		Kind:       "tool",
+		Tool:       "exec_command",
+		ToolStatus: "ok",
+		DurationMs: 22,
+		Command:    "go vet ./... && go test ./...",
+		TargetPath: repoA,
+		Body: &hub.LiveBody{
+			Title:     "$ go vet ./... && go test ./...",
+			Badge:     "exit 0 · 22ms",
+			BadgeTone: "green",
+			Kind:      "exec",
+			Lines: []string{
+				"$ go vet ./...",
+				"$ go test ./...",
+				"---",
+				"ok  gosuda.org/webjjonku/internal/cli 0.05s",
+			},
+			TotalLines: 4,
+		},
+	}
+
+	grepSnippetEvent := hub.Event{
+		Time:       time.Now(),
+		Level:      "info",
+		Kind:       "tool",
+		Tool:       "batch_read",
+		ToolStatus: "ok",
+		DurationMs: 6,
+		Meta:       []hub.LiveKV{{Key: "items", Value: "1"}},
+		Entries: []hub.LiveEntry{
+			{
+				Badge:  "[1/1] grep",
+				Tone:   "magenta",
+				Label:  `"NewRuntime"`,
+				Detail: "(1 matches · 1 files)",
+				Children: []hub.LiveEntry{
+					{
+						Path:    filepath.Join(repoA, "internal", "runtime.go"),
+						Detail:  "(1)",
+						Snippet: []string{"42: func NewRuntime(ctx context.Context) (*Runtime, error) {"},
+					},
+				},
+			},
+		},
+	}
+
+	// Plain mode: verify structure, zero ANSI leaks, zero em-dashes.
+	noColor := false
+	var plainBuf bytes.Buffer
+	rp := newLiveRenderer(&plainBuf, repoA, false, &noColor)
+	rp.Render(errEvent)
+	rp.Render(longExecEvent)
+	rp.Render(grepSnippetEvent)
+	plainOut := plainBuf.String()
+	for _, want := range []string{
+		"╭─ edit error main.go [error]",
+		"tag mismatch for main.go (expected #DEAD, actual #A4D1)",
+		"Hint: retry directly with [main.go#A4D1]",
+		"$ go vet ./...",
+		"---",
+		"ok  gosuda.org/webjjonku/internal/cli 0.05s",
+		"internal/runtime.go (1)",
+		"42: func NewRuntime(ctx context.Context) (*Runtime, error) {",
+	} {
+		if !strings.Contains(plainOut, want) {
+			t.Errorf("plain rendered output missing %q:\n%s", want, plainOut)
+		}
+	}
+	if strings.Contains(plainOut, "\x1b[") {
+		t.Errorf("ANSI escape leaked into plain output:\n%q", plainOut)
+	}
+	if strings.Contains(plainOut, "\u2014") {
+		t.Errorf("forbidden em-dash found in plain output:\n%s", plainOut)
+	}
+
+	// Color mode: verify error card and exec header apply ANSI styling.
+	yesColor := true
+	var colorBuf bytes.Buffer
+	rc := newLiveRenderer(&colorBuf, repoA, false, &yesColor)
+	rc.Render(errEvent)
+	rc.Render(longExecEvent)
+	colorOut := colorBuf.String()
+	if !strings.Contains(colorOut, ansiRed+"tag mismatch for main.go") {
+		t.Errorf("color mode expected red tag mismatch line:\n%q", colorOut)
+	}
+	if !strings.Contains(colorOut, ansiYellow+"Hint: retry directly with [main.go#A4D1]") {
+		t.Errorf("color mode expected yellow Hint line:\n%q", colorOut)
+	}
+	if !strings.Contains(colorOut, ansiBold+ansiCyan+"$ go vet ./...") {
+		t.Errorf("color mode expected bold cyan $ command line:\n%q", colorOut)
+	}
+}

@@ -424,9 +424,23 @@ func (r *liveRenderer) renderLiveBodyLocked(body *hub.LiveBody) {
 				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
 			}
 		case "exec":
-			if raw == "(no output)" || raw == "(no new output)" {
+			switch {
+			case raw == "(no output)" || raw == "(no new output)" || raw == "---":
 				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, raw))
-			} else {
+			case strings.HasPrefix(raw, "$ "):
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiBold+ansiCyan, raw))
+			default:
+				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
+			}
+		case "error":
+			switch {
+			case strings.Contains(raw, "REJECTED") || strings.HasPrefix(raw, "tag mismatch") || strings.HasPrefix(raw, "unseen ") || strings.HasPrefix(raw, "Syntax error"):
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiRed, raw))
+			case strings.HasPrefix(raw, "Hint:"):
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiYellow, raw))
+			case raw == "...":
+				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, raw))
+			default:
 				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
 			}
 		default:

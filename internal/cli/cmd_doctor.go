@@ -3,10 +3,11 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	"os/exec"
-	"runtime"
-
 	"github.com/spf13/cobra"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/failure"
@@ -53,6 +54,16 @@ func newDoctorCmd(flags *cliFlags) *cobra.Command {
 				checks["config_error"] = cfgErr.Error()
 			} else {
 				checks["allowed_git_emails"] = cfg.Git.AllowedGitEmails
+				provider := cfg.EffectiveTunnelProvider()
+				checks["tunnel_provider"] = provider
+				if provider == config.TunnelProviderPortal {
+					idPath := filepath.Join(configDir, "tunnels", "portal", "identity.json")
+					if fi, statErr := os.Stat(idPath); statErr == nil {
+						checks["portal_identity_mode"] = fmt.Sprintf("%04o", fi.Mode().Perm())
+					} else {
+						checks["portal_identity_mode"] = "not_initialized"
+					}
+				}
 			}
 
 			st, hubErr := hub.QueryStatus(c.Context(), configDir)
@@ -62,8 +73,11 @@ func newDoctorCmd(flags *cliFlags) *cobra.Command {
 				checks["hub_port"] = st.Port
 				checks["hub_mounts"] = len(st.Mounts)
 				checks["relay_connected"] = st.RelayConnected
+				if st.TunnelProvider != "" {
+					checks["tunnel_provider"] = st.TunnelProvider
+					checks["tunnel_state"] = st.TunnelState
+				}
 			}
-
 			if recs, fErr := failure.LoadRecords(configDir, 100, ""); fErr == nil {
 				checks["recorded_failures"] = len(recs)
 			}

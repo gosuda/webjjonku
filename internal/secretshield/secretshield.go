@@ -2,6 +2,7 @@ package secretshield
 
 import (
 	"errors"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -116,7 +117,18 @@ var (
 // MaskString redacts secrets from s using Go RE2-safe patterns and returns the
 // masked string together with the number of distinct redacted spans.
 func MaskString(s string) (string, int) {
-	accepted := findAcceptedSpans(s, nil)
+	return maskStringWithContext(s, false)
+}
+
+// MaskStringForPath behaves like MaskString while using filePath's extension to
+// distinguish quoted-string source code files (such as .go, .ts, .py, .rs) from
+// config/env files where unquoted secret values appear.
+func MaskStringForPath(filePath, s string) (string, int) {
+	return maskStringWithContext(s, isQuotedStringCodePath(filePath))
+}
+
+func maskStringWithContext(s string, initialInCode bool) (string, int) {
+	accepted := findAcceptedSpansWithContext(s, nil, initialInCode)
 	if len(accepted) == 0 {
 		return s, 0
 	}
@@ -134,6 +146,10 @@ func MaskString(s string) (string, int) {
 }
 
 func findAcceptedSpans(s string, extraKnown []knownSecret) []span {
+	return findAcceptedSpansWithContext(s, extraKnown, false)
+}
+
+func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInCode bool) []span {
 	if s == "" {
 		return nil
 	}
@@ -352,8 +368,8 @@ func findAcceptedSpans(s string, extraKnown []knownSecret) []span {
 		spans = append(spans, span{start: innerStart, end: innerEnd, priority: 15, ruleIdx: ruleCLISecret, reversible: true, container: true, replacement: "[REDACTED: CLI secret]"})
 	}
 
-	// 13. Secret-named env/config settings (line-by-line with quote match & PASS: exemption).
-	spans = append(spans, findSecretSettingSpans(s)...)
+	// 13. Secret-named env/config settings (line-by-line with quote match, file-type context & PASS: exemption).
+	spans = append(spans, findSecretSettingSpans(s, initialInCode)...)
 
 	if len(spans) == 0 {
 		return nil
@@ -507,8 +523,9 @@ func MaskError(err error) error {
 	return errors.New(masked)
 }
 
-func findSecretSettingSpans(s string) []span {
+func findSecretSettingSpans(s string, initialInCode bool) []span {
 	var spans []span
+	inCode := initialInCode
 	offset := 0
 	for offset <= len(s) {
 		nlIdx := strings.IndexByte(s[offset:], '\n')
@@ -525,6 +542,11 @@ func findSecretSettingSpans(s string) []span {
 		line = strings.TrimSuffix(line, "\r")
 
 		trimmed := strings.TrimSpace(line)
+		if secInCode, updated := detectSectionCodeContext(trimmed); updated {
+			inCode = secInCode
+		}
+		lineInCode := inCode || grepPrefixIsCodePath(line)
+
 		if !isTestPassLine(trimmed) {
 			prefixLen := stripDisplayPrefix(line)
 			effective := line[prefixLen:]
@@ -534,7 +556,8 @@ func findSecretSettingSpans(s string) []span {
 					key := effective[m[6]:m[7]]
 					closeQ := effective[m[8]:m[9]]
 					if openQ == closeQ && isSecretKey(key) {
-						sepTrim := strings.TrimSpace(effective[m[10]:m[11]])
+						sepRaw := effective[m[10]:m[11]]
+						sepTrim := strings.TrimSpace(sepRaw)
 						valRelStart := m[12]
 						valRaw := effective[valRelStart:]
 						isGoShortDecl := false
@@ -547,10 +570,10 @@ func findSecretSettingSpans(s string) []span {
 						innerStart, innerEnd, quoted, ok := extractSettingValueSpan(valRaw)
 						if ok {
 							valStr := valRaw[innerStart:innerEnd]
-							if !quoted && (isGoShortDecl || looksLikeUnquotedCodeExpr(valStr)) {
-								// Skip unquoted source-code expressions such as "token = s.lease.token"
-								// or "token := getToken()". High-confidence token prefixes are still
-								// caught independently by higher-priority rules.
+							if !quoted && (lineInCode || isGoShortDecl || looksLikeUnquotedCodeExpr(valStr) || looksLikeUnquotedCodeAssignment(key, sepRaw, valStr)) {
+								// Skip unquoted source-code expressions/identifiers such as "token = initialToken"
+								// or "cfg.Relay.Token = envTok". High-confidence token prefixes (sk-, ghp_, AKIA,
+								// eyJ, etc.) and quoted literals are still caught independently.
 							} else if !isPlaceholder(valStr) {
 								spans = append(spans, span{
 									start:       offset + prefixLen + valRelStart + innerStart,
@@ -575,6 +598,169 @@ func findSecretSettingSpans(s string) []span {
 		offset = nextOffset
 	}
 	return spans
+}
+
+// isQuotedStringCodePath reports whether path belongs to a programming language
+// where string literals must be quoted, so unquoted RHS identifiers on assignment
+// lines are variables rather than raw secret literals.
+func isQuotedStringCodePath(p string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(p)))
+	switch ext {
+	case ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+		".py", ".pyi", ".rs", ".java", ".kt", ".kts",
+		".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+		".cs", ".swift", ".rb", ".php", ".scala", ".zig":
+		return true
+	default:
+		return false
+	}
+}
+
+// detectSectionCodeContext inspects tool output section headers ([PATH#TAG],
+// [PATH#NEW], diff --git, +++ b/PATH, --- a/PATH) to track whether subsequent
+// lines belong to a quoted-string source code file or a config/env/text file.
+func detectSectionCodeContext(trimmed string) (isCode bool, updated bool) {
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		inner := trimmed[1 : len(trimmed)-1]
+		if hashIdx := strings.LastIndexByte(inner, '#'); hashIdx > 0 {
+			tag := inner[hashIdx+1:]
+			if len(tag) == 4 || strings.EqualFold(tag, "NEW") {
+				return isQuotedStringCodePath(inner[:hashIdx]), true
+			}
+		}
+	}
+	if strings.HasPrefix(trimmed, "diff --git ") {
+		fields := strings.Fields(trimmed)
+		if len(fields) >= 4 {
+			return isQuotedStringCodePath(strings.TrimPrefix(fields[3], "b/")), true
+		}
+	}
+	if strings.HasPrefix(trimmed, "+++ ") {
+		p := strings.TrimSpace(trimmed[4:])
+		if p != "/dev/null" {
+			return isQuotedStringCodePath(strings.TrimPrefix(p, "b/")), true
+		}
+	}
+	return false, false
+}
+
+// grepPrefixIsCodePath checks single-line grep matches shaped like "path/to/file.go:123:...".
+func grepPrefixIsCodePath(line string) bool {
+	colon := strings.IndexByte(line, ':')
+	if colon <= 1 || colon > 260 {
+		return false
+	}
+	pathPart := strings.TrimSpace(line[:colon])
+	if strings.ContainsAny(pathPart, " \t=\"'") {
+		return false
+	}
+	return isQuotedStringCodePath(pathPart)
+}
+
+// looksLikeUnquotedCodeAssignment detects source-code variable assignments even
+// when no file-path header is present (for example "cfg.Relay.Token = envTok" or
+// "token = initialToken"), while preserving unquoted .env/YAML secrets such as
+// "DB_PASSWORD=realProdPassword99" or "password: supersecretvalue".
+func looksLikeUnquotedCodeAssignment(key, sepRaw, val string) bool {
+	if !strings.Contains(sepRaw, "=") {
+		return false
+	}
+	// Require spaced assignment (" = ") typical of Go/JS/TS/Python/Rust code rather than .env ("KEY=VAL").
+	if len(sepRaw) < 3 || (sepRaw[0] != ' ' && sepRaw[0] != '\t') || (sepRaw[len(sepRaw)-1] != ' ' && sepRaw[len(sepRaw)-1] != '\t') {
+		return false
+	}
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return false
+	}
+	// 1. Dotted struct/object LHS (e.g. cfg.Relay.Token = envTok, s.token = tok)
+	// with a plain identifier RHS.
+	if isDottedCodeLHS(key) && isSimpleCodeIdentifier(v) {
+		return true
+	}
+	// 2. Non-ALL_CAPS variable LHS (e.g. token = initialToken) with a pure-alpha
+	// camelCase or snake_case identifier RHS (no digits or secret punctuation).
+	if hasLowerASCII(key) && isPureAlphaCodeIdentifier(v) {
+		return true
+	}
+	return false
+}
+
+func isDottedCodeLHS(key string) bool {
+	if !strings.Contains(key, ".") || !hasLowerASCII(key) {
+		return false
+	}
+	return isDottedIdentifierChain(key)
+}
+
+func hasLowerASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'z' {
+			return true
+		}
+	}
+	return false
+}
+
+func isSimpleCodeIdentifier(v string) bool {
+	if len(v) == 0 || len(v) > 40 {
+		return false
+	}
+	if !((v[0] >= 'a' && v[0] <= 'z') || (v[0] >= 'A' && v[0] <= 'Z') || v[0] == '_') {
+		return false
+	}
+	for i := 1; i < len(v); i++ {
+		c := v[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	// Reject long mixed-alpha-digit strings that could be random tokens/passwords.
+	if len(v) >= 10 && hasMixedAlphaDigit(strings.ToLower(v)) {
+		return false
+	}
+	return true
+}
+
+func isPureAlphaCodeIdentifier(v string) bool {
+	if len(v) < 2 || len(v) > 40 {
+		return false
+	}
+	if !((v[0] >= 'a' && v[0] <= 'z') || (v[0] >= 'A' && v[0] <= 'Z') || v[0] == '_') {
+		return false
+	}
+	hasCamel := false
+	hasUnderscore := false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == '_' {
+			hasUnderscore = true
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+		if i > 0 && v[i-1] >= 'a' && v[i-1] <= 'z' && c >= 'A' && c <= 'Z' {
+			hasCamel = true
+		}
+	}
+	return hasCamel || hasUnderscore
+}
+
+// isLowEntropyIdentifierWord reports whether raw is a short pure-letter/underscore
+// identifier (no digits or symbols, < 20 bytes) that must not be promoted into
+// context-free global Vault rescanning where it would poison unrelated code identifiers.
+func isLowEntropyIdentifierWord(raw string) bool {
+	if len(raw) == 0 || len(raw) >= 20 {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // stripDisplayPrefix skips optional read_file/grep line-number prefixes ("\d+:")

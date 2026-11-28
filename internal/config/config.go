@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,9 +20,16 @@ const (
 
 	SnapModeFileOnly = "file_only"
 	SnapModeMCPImage = "mcp_image"
+
+	TunnelProviderOff    = ""
+	TunnelProviderRelay  = "relay"
+	TunnelProviderPortal = "portal"
 )
 
-var profileNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+var (
+	profileNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	dnsLabelRE    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+)
 
 // AuthConfig controls Magic Link, Bearer token, and lightweight OAuth 2.1 authentication.
 type AuthConfig struct {
@@ -42,6 +50,36 @@ type GitConfig struct {
 type RelayConfig struct {
 	URL   string `json:"url,omitempty"`
 	Token string `json:"token,omitempty"`
+}
+
+// PortalMonitorConfig controls optional CAA/CT certificate monitoring for Portal Local TLS.
+type PortalMonitorConfig struct {
+	Enabled      *bool  `json:"enabled,omitempty"`
+	DNSResolver  string `json:"dnsResolver,omitempty"`
+	BaselineFile string `json:"baselineFile,omitempty"`
+}
+
+// IsEnabled returns true unless monitoring was explicitly disabled.
+func (m PortalMonitorConfig) IsEnabled() bool {
+	if m.Enabled == nil {
+		return true
+	}
+	return *m.Enabled
+}
+
+// PortalTunnelConfig configures a Portal Local TLS tunnel.
+type PortalTunnelConfig struct {
+	RelayURL    string              `json:"relayUrl,omitempty"`
+	ServiceName string              `json:"serviceName,omitempty"`
+	TLSCertFile string              `json:"tlsCertFile,omitempty"`
+	TLSKeyFile  string              `json:"tlsKeyFile,omitempty"`
+	Monitor     PortalMonitorConfig `json:"monitor,omitempty"`
+}
+
+// TunnelConfig unifies outbound tunnel providers (relay, portal, future tailscale, etc.).
+type TunnelConfig struct {
+	Provider string             `json:"provider,omitempty"`
+	Portal   PortalTunnelConfig `json:"portal,omitempty"`
 }
 
 // SnapCompactConfig configures Pure Go SnapCompact visual frame packing.
@@ -70,6 +108,7 @@ type Config struct {
 	KeepAwake                bool              `json:"keepAwake"`
 	Auth                     AuthConfig        `json:"auth"`
 	Relay                    RelayConfig       `json:"relay"`
+	Tunnel                   TunnelConfig      `json:"tunnel,omitempty"`
 	SnapCompact              SnapCompactConfig `json:"snapCompact"`
 }
 
@@ -94,7 +133,8 @@ func Default() *Config {
 			OAuthEnabled:       true,
 			ExtraRedirectHosts: []string{},
 		},
-		Relay: RelayConfig{},
+		Relay:  RelayConfig{},
+		Tunnel: TunnelConfig{},
 		SnapCompact: SnapCompactConfig{
 			Enabled:       true,
 			Mode:          SnapModeMCPImage,
@@ -313,6 +353,9 @@ func (c *Config) Validate() error {
 	if err := validateRelay(c.Relay); err != nil {
 		return err
 	}
+	if err := validateTunnel(c.Tunnel, c.Relay); err != nil {
+		return err
+	}
 	if err := validateSnapCompact(c.SnapCompact); err != nil {
 		return err
 	}
@@ -399,6 +442,59 @@ func validateSnapCompact(sc SnapCompactConfig) error {
 	}
 	if sc.MinSavingsPct < 0 || sc.MinSavingsPct > 100 {
 		return fmt.Errorf("snapCompact.minSavingsPct %d out of range [0, 100]", sc.MinSavingsPct)
+	}
+	return nil
+}
+
+// EffectiveTunnelProvider returns the active tunnel provider ("portal", "relay", or "").
+// A non-empty legacy Relay.URL implicitly selects "relay" when Tunnel.Provider is unset.
+func (c *Config) EffectiveTunnelProvider() string {
+	if c == nil {
+		return ""
+	}
+	p := strings.ToLower(strings.TrimSpace(c.Tunnel.Provider))
+	if p == "" && strings.TrimSpace(c.Relay.URL) != "" {
+		return TunnelProviderRelay
+	}
+	if p == "off" || p == "none" {
+		return ""
+	}
+	return p
+}
+
+func validateTunnel(t TunnelConfig, legacyRelay RelayConfig) error {
+	p := strings.ToLower(strings.TrimSpace(t.Provider))
+	switch p {
+	case "", "off", "none", TunnelProviderRelay, TunnelProviderPortal:
+	default:
+		return fmt.Errorf("unsupported tunnel.provider %q (supported: relay, portal, off)", t.Provider)
+	}
+	if p == TunnelProviderPortal && strings.TrimSpace(legacyRelay.URL) != "" {
+		return errors.New("tunnel.provider \"portal\" cannot be combined with relay.url; clear relay or select a single tunnel provider")
+	}
+	pt := t.Portal
+	if raw := strings.TrimSpace(pt.RelayURL); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("invalid tunnel.portal.relayUrl %q: %w", raw, err)
+		}
+		if u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("tunnel.portal.relayUrl %q must use https scheme with non-empty host", raw)
+		}
+	}
+	if svc := strings.TrimSpace(pt.ServiceName); svc != "" {
+		if !dnsLabelRE.MatchString(svc) {
+			return fmt.Errorf("invalid tunnel.portal.serviceName %q: must be a lowercase DNS label (1-63 chars)", svc)
+		}
+	}
+	if (strings.TrimSpace(pt.TLSCertFile) == "") != (strings.TrimSpace(pt.TLSKeyFile) == "") {
+		return errors.New("tunnel.portal.tlsCertFile and tunnel.portal.tlsKeyFile must be supplied together")
+	}
+	if dns := strings.TrimSpace(pt.Monitor.DNSResolver); dns != "" {
+		addr, err := netip.ParseAddrPort(dns)
+		if err != nil || addr.Port() == 0 {
+			return fmt.Errorf("invalid tunnel.portal.monitor.dnsResolver %q: must be IP:port", dns)
+		}
 	}
 	return nil
 }

@@ -59,6 +59,7 @@ type ToolOutcome struct {
 	LiveMeta        any                 `json:"-"`
 	ModifiedFiles   []ModifiedFile      `json:"modifiedFiles,omitempty"`
 	Diffs           []hashline.FileDiff `json:"diffs,omitempty"`
+	Warnings        []string            `json:"warnings,omitempty"`
 	SkipBudget      bool                `json:"skipBudget,omitempty"`
 }
 

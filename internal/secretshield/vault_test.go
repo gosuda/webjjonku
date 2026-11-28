@@ -183,3 +183,53 @@ func TestSecretShieldSkipsCodeExprsAndTestMockSlugsButKeepsRealSecrets(t *testin
 		}
 	}
 }
+
+func TestSecretShieldCodeAssignmentsPathContextAndNoVaultPoisoning(t *testing.T) {
+	t.Parallel()
+
+	// 1. Bare Go/TS variable assignments (even without file headers) must NOT be masked.
+	untypedCodeLines := []string{
+		"\tcfg.Relay.Token = envTok",
+		"\ttoken = initialToken",
+		"\tapiKey = loaded_secret_key",
+		"169:\t\tcfg.Relay.Token = envTok",
+		"+169:\t\ttoken = initialToken",
+	}
+	v := secretshield.NewVault()
+	for _, line := range untypedCodeLines {
+		masked, n := v.MaskString(line)
+		if n != 0 || masked != line {
+			t.Fatalf("false positive on code assignment %q: got (%q, %d)", line, masked, n)
+		}
+	}
+
+	// 2. Quoted-string source code sections ([path.go#TAG], MaskStringForPath) skip unquoted RHS
+	//    while still masking quoted literals and high-confidence tokens.
+	goBlock := "[internal/cli/root.go#4A12]\n168:\tcfg.Relay.Token = envTok\n169:\ttoken = rawvar\n170:\tsecret = \"realHardcodedSecret99\"\n"
+	maskedGo, nGo := v.MaskString(goBlock)
+	if nGo != 1 || !strings.Contains(maskedGo, "cfg.Relay.Token = envTok") || !strings.Contains(maskedGo, "token = rawvar") || strings.Contains(maskedGo, "realHardcodedSecret99") {
+		t.Fatalf("unexpected .go section masking (n=%d):\n%s", nGo, maskedGo)
+	}
+	if m, n := v.MaskStringForPath("internal/relay/client.go", "\ttoken = mytokenvar"); n != 0 || m != "\ttoken = mytokenvar" {
+		t.Fatalf("MaskStringForPath(.go) false positive: (%q, %d)", m, n)
+	}
+
+	// 3. After switching to a .env section in the same output, unquoted secrets ARE masked.
+	mixed := "[app.go#1111]\n1:\ttoken = localToken\n[.env#2222]\n1:API_TOKEN=superSecretEnvVal99\n"
+	maskedMixed, nMixed := v.MaskString(mixed)
+	if nMixed != 1 || !strings.Contains(maskedMixed, "token = localToken") || strings.Contains(maskedMixed, "superSecretEnvVal99") {
+		t.Fatalf("unexpected mixed .go/.env masking (n=%d):\n%s", nMixed, maskedMixed)
+	}
+
+	// 4. Low-entropy pure-alpha setting words masked in .env must NOT poison global Vault rescan
+	//    for unrelated code identifiers in subsequent outputs.
+	v2 := secretshield.NewVault()
+	envOut, envN := v2.MaskString("AUTH_TOKEN=initialToken\n")
+	if envN != 1 || strings.Contains(envOut, "initialToken") {
+		t.Fatalf(".env unquoted secret should be masked on its own line: (%q, %d)", envOut, envN)
+	}
+	codeAfter, codeN := v2.MaskString("func connect(initialToken string) error { return nil }")
+	if codeN != 0 || !strings.Contains(codeAfter, "initialToken") {
+		t.Fatalf("low-entropy identifier poisoned subsequent code output: (%q, %d)", codeAfter, codeN)
+	}
+}

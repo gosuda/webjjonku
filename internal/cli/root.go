@@ -11,6 +11,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/hub"
+	"gosuda.org/webjjonku/internal/tunnel"
 )
 
 // Version is the application version injected at build time via ldflags.
@@ -57,6 +58,8 @@ type hubStartFlags struct {
 	key            string
 	relayURL       string
 	relayToken     string
+	tunnelSpec     string
+	tunnelOpts     []string
 	trustProxy     bool
 	readOnly       bool
 	noShell        bool
@@ -110,6 +113,9 @@ func bindHubStartFlags(cmd *cobra.Command, f *hubStartFlags) {
 	cmd.Flags().StringVar(&f.key, "key", "", "Pin a static Magic Link / Bearer key (or set WEBJJONKU_KEY)")
 	cmd.Flags().StringVar(&f.relayURL, "relay", "", "Outbound relay server URL (e.g. https://relay.example.com)")
 	cmd.Flags().StringVar(&f.relayToken, "relay-token", "", "Relay authentication token (or set WEBJJONKU_RELAY_TOKEN)")
+	cmd.Flags().StringVar(&f.tunnelSpec, "tunnel", "", "Outbound tunnel provider (e.g. portal, portal=https://s-h.day, relay=https://..., off)")
+	cmd.Flags().StringArrayVar(&f.tunnelOpts, "tunnel-opt", nil, "Provider-specific tunnel option (e.g. portal.service=my-box, portal.monitor=true)")
+	_ = cmd.Flags().MarkHidden("tunnel-opt")
 	cmd.Flags().BoolVar(&f.trustProxy, "trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP for rate limiting")
 	cmd.Flags().BoolVar(&f.readOnly, "read-only", false, "Disable file writes and git mutations")
 	cmd.Flags().BoolVar(&f.noShell, "no-shell", false, "Disable shell execution tools")
@@ -133,9 +139,9 @@ func resolveProfileAndDir(cwd string, flags *cliFlags) (profile, source, configD
 	return profile, source, configDir, nil
 }
 
-func applyHubStartOverrides(cfg *config.Config, cmd *cobra.Command, f *hubStartFlags) {
+func applyHubStartOverrides(cfg *config.Config, cmd *cobra.Command, f *hubStartFlags) error {
 	if cfg == nil || cmd == nil || f == nil {
-		return
+		return nil
 	}
 	if cmd.Flags().Changed("port") && f.port >= 0 {
 		cfg.Port = f.port
@@ -153,11 +159,26 @@ func applyHubStartOverrides(cfg *config.Config, cmd *cobra.Command, f *hubStartF
 	}
 	if cmd.Flags().Changed("relay") {
 		cfg.Relay.URL = strings.TrimSpace(f.relayURL)
+		if cfg.Relay.URL != "" {
+			cfg.Tunnel.Provider = config.TunnelProviderRelay
+		} else if cfg.Tunnel.Provider == config.TunnelProviderRelay {
+			cfg.Tunnel.Provider = ""
+		}
 	}
 	if cmd.Flags().Changed("relay-token") {
 		cfg.Relay.Token = strings.TrimSpace(f.relayToken)
 	} else if envTok := strings.TrimSpace(os.Getenv("WEBJJONKU_RELAY_TOKEN")); envTok != "" && cfg.Relay.Token == "" {
 		cfg.Relay.Token = envTok
+	}
+	if cmd.Flags().Changed("tunnel") {
+		if err := tunnel.ApplySpec(cfg, f.tunnelSpec); err != nil {
+			return err
+		}
+	}
+	for _, opt := range f.tunnelOpts {
+		if err := tunnel.ApplyOpt(cfg, opt); err != nil {
+			return err
+		}
 	}
 	if cmd.Flags().Changed("trust-proxy") {
 		cfg.TrustProxy = f.trustProxy
@@ -174,4 +195,5 @@ func applyHubStartOverrides(cfg *config.Config, cmd *cobra.Command, f *hubStartF
 	if cmd.Flags().Changed("no-secret-shield") {
 		cfg.ShieldSecrets = !f.noSecretShield
 	}
+	return nil
 }

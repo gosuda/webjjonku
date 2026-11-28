@@ -27,6 +27,9 @@ import (
 	"gosuda.org/webjjonku/internal/platform"
 	"gosuda.org/webjjonku/internal/relay"
 	"gosuda.org/webjjonku/internal/transport"
+	"gosuda.org/webjjonku/internal/tunnel"
+	_ "gosuda.org/webjjonku/internal/tunnel/portal"
+	_ "gosuda.org/webjjonku/internal/tunnel/relay"
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
@@ -74,13 +77,15 @@ type Hub struct {
 
 	localBaseURL   string
 	effectiveBase  string
+	tunnelProvider string
 	relayURL       string
+	tunnelState    string
 	relayConnected atomic.Bool
-
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx            context.Context
+	cancel         context.CancelFunc
 
 	mu        sync.Mutex
+	lockMu    sync.Mutex
 	nextSubID uint64
 	subs      map[uint64]*subscriber
 	attachers int
@@ -181,17 +186,32 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 	}()
 
 	// 3. Determine effective sub-path prefix and initial public URL.
+	tunnelProvider := cfg.EffectiveTunnelProvider()
 	rawBase := cfg.BasePath
-	if rawBase == "" && strings.TrimSpace(cfg.Relay.URL) != "" {
+	if rawBase == "" && tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(cfg.Relay.URL) != "" {
 		rawBase = relay.RelayBasePath(cfg.Relay.URL)
 	}
 	effectiveBase := config.ProfilePathPrefix(rawBase, profile)
+	if tunnelProvider == config.TunnelProviderPortal {
+		// Portal Local TLS gives each profile its own dedicated HTTPS origin,
+		// so mount directly at root /mcp unless an explicit basePath is set.
+		effectiveBase = rawBase
+	}
 
 	// 4. Initialize scrypt-free Auth engine.
+	effectiveAuthCfg := cfg.Auth
+	if tunnelProvider == config.TunnelProviderPortal {
+		// Portal mode uses Local TLS + OAuth 2.1 / Bearer (/mcp) only.
+		effectiveAuthCfg.MagicLinkEnabled = false
+		if !effectiveAuthCfg.OAuthEnabled && !effectiveAuthCfg.BearerEnabled {
+			effectiveAuthCfg.OAuthEnabled = true
+			effectiveAuthCfg.BearerEnabled = true
+		}
+	}
 	authEngine, err := auth.NewEngine(auth.Options{
 		ConfigDir:  configDir,
 		Profile:    profile,
-		AuthConfig: cfg.Auth,
+		AuthConfig: effectiveAuthCfg,
 		TrustProxy: cfg.TrustProxy,
 	})
 	if err != nil {
@@ -294,25 +314,26 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 	hubCtx, hubCancel := context.WithCancel(parentCtx)
 
 	h := &Hub{
-		configDir:     configDir,
-		profile:       profile,
-		keepHub:       opts.KeepHub,
-		idleTimeout:   idleTimeout,
-		logger:        logger,
-		onEvent:       opts.OnEvent,
-		lockHandle:    lockHandle,
-		ipcToken:      lockHandle.Info().IPCToken,
-		runtime:       rt,
-		authEngine:    authEngine,
-		transportSrv:  transportSrv,
-		ipcLn:         ipcLn,
-		ipcCleanup:    ipcCleanup,
-		localBaseURL:  localBaseURL,
-		effectiveBase: effectiveBase,
-		relayURL:      strings.TrimSpace(cfg.Relay.URL),
-		ctx:           hubCtx,
-		cancel:        hubCancel,
-		subs:          make(map[uint64]*subscriber),
+		configDir:      configDir,
+		profile:        profile,
+		keepHub:        opts.KeepHub,
+		idleTimeout:    idleTimeout,
+		logger:         logger,
+		onEvent:        opts.OnEvent,
+		lockHandle:     lockHandle,
+		ipcToken:       lockHandle.Info().IPCToken,
+		runtime:        rt,
+		authEngine:     authEngine,
+		transportSrv:   transportSrv,
+		ipcLn:          ipcLn,
+		ipcCleanup:     ipcCleanup,
+		localBaseURL:   localBaseURL,
+		effectiveBase:  effectiveBase,
+		tunnelProvider: tunnelProvider,
+		relayURL:       strings.TrimSpace(cfg.Relay.URL),
+		ctx:            hubCtx,
+		cancel:         hubCancel,
+		subs:           make(map[uint64]*subscriber),
 	}
 	hubRef.Store(h)
 
@@ -333,59 +354,128 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	}
 
-	// Optional outbound WebSocket+Yamux relay connector.
-	if strings.TrimSpace(cfg.Relay.URL) != "" && strings.TrimSpace(cfg.Relay.Token) != "" {
-		rc, rErr := relay.NewClient(relay.ClientConfig{
-			RelayURL:      cfg.Relay.URL,
-			Token:         cfg.Relay.Token,
+	// Optional outbound tunnel provider (relay, portal, future tailscale, etc.).
+	explicitPublicURL := strings.TrimSpace(cfg.PublicURL)
+	shouldStartTunnel := false
+	switch tunnelProvider {
+	case config.TunnelProviderRelay:
+		shouldStartTunnel = strings.TrimSpace(cfg.Relay.URL) != "" && strings.TrimSpace(cfg.Relay.Token) != ""
+	case config.TunnelProviderPortal:
+		shouldStartTunnel = true
+	}
+	if shouldStartTunnel {
+		tp, tErr := tunnel.New(tunnelProvider, tunnel.Options{
+			ConfigDir:     configDir,
 			Profile:       profile,
+			Config:        cfg,
 			ServeListener: transportSrv.ServeListener,
 			Logger:        loggerPtr,
-			OnStateChange: func(connected bool, stateErr error) {
-				h.relayConnected.Store(connected)
-				if connected {
-					h.broadcast(Event{
-						Time:    time.Now().UTC(),
-						Level:   "info",
-						Kind:    "relay",
-						Summary: "relay connected (" + publicBaseURL + ")",
-					})
-				} else if stateErr != nil {
-					if !errors.Is(stateErr, context.Canceled) {
-						rt.RecordFailure(failure.Input{
-							Class:     failure.ClassRelay,
-							Component: "relay",
-							Error:     stateErr.Error(),
-							Detail:    publicBaseURL,
-						})
+			OnEvent: func(ev tunnel.Event) {
+				h.mu.Lock()
+				h.tunnelState = string(ev.State)
+				if ev.RelayURL != "" {
+					h.relayURL = ev.RelayURL
+				}
+				h.mu.Unlock()
+
+				switch ev.State {
+				case tunnel.StateReady:
+					h.relayConnected.Store(true)
+					if ev.PublicURL != "" && explicitPublicURL == "" {
+						resolved := strings.TrimRight(ev.PublicURL, "/")
+						if effectiveBase != "" && !strings.HasSuffix(resolved, effectiveBase) {
+							resolved += effectiveBase
+						}
+						transportSrv.SetPublicBaseURL(resolved)
+						h.lockMu.Lock()
+						curInfo := lockHandle.Info()
+						curInfo.PublicBaseURL = resolved
+						if ev.RelayURL != "" {
+							curInfo.RelayURL = ev.RelayURL
+						}
+						_ = lockHandle.Update(curInfo)
+						h.lockMu.Unlock()
+					} else if ev.RelayURL != "" {
+						h.lockMu.Lock()
+						curInfo := lockHandle.Info()
+						curInfo.RelayURL = ev.RelayURL
+						_ = lockHandle.Update(curInfo)
+						h.lockMu.Unlock()
 					}
 					h.broadcast(Event{
-						Time:    time.Now().UTC(),
+						Time:    ev.Time,
+						Level:   "info",
+						Kind:    "relay",
+						Summary: ev.Summary,
+					})
+				case tunnel.StateConnecting, tunnel.StatePendingApproval:
+					h.relayConnected.Store(false)
+					h.broadcast(Event{
+						Time:    ev.Time,
+						Level:   "info",
+						Kind:    "relay",
+						Summary: ev.Summary,
+					})
+				case tunnel.StateWarning:
+					errText := ""
+					if ev.Err != nil {
+						errText = ev.Err.Error()
+					}
+					rt.RecordFailure(failure.Input{
+						Class:     failure.ClassRelay,
+						Component: ev.Provider,
+						Error:     ev.Summary,
+						Detail:    errText,
+					})
+					h.broadcast(Event{
+						Time:    ev.Time,
 						Level:   "warn",
 						Kind:    "relay",
-						Error:   stateErr.Error(),
-						Summary: "relay disconnected; reconnecting...",
+						Error:   errText,
+						Summary: ev.Summary,
+					})
+				case tunnel.StateDisconnected, tunnel.StateFailed:
+					h.relayConnected.Store(false)
+					errText := ""
+					if ev.Err != nil {
+						errText = ev.Err.Error()
+						if !errors.Is(ev.Err, context.Canceled) {
+							rt.RecordFailure(failure.Input{
+								Class:     failure.ClassRelay,
+								Component: ev.Provider,
+								Error:     errText,
+								Detail:    ev.Summary,
+							})
+						}
+					}
+					h.broadcast(Event{
+						Time:    ev.Time,
+						Level:   "warn",
+						Kind:    "relay",
+						Error:   errText,
+						Summary: ev.Summary,
 					})
 				}
 			},
 		})
-		if rErr != nil {
+		if tErr != nil {
 			rt.RecordFailure(failure.Input{
 				Class:     failure.ClassRelay,
-				Component: "relay",
-				Error:     rErr.Error(),
-				Detail:    "relay client init",
+				Component: tunnelProvider,
+				Error:     tErr.Error(),
+				Detail:    "tunnel init",
 			})
-			logger.Warn().Err(rErr).Msg("failed to initialize relay client")
+			logger.Warn().Err(tErr).Str("provider", tunnelProvider).Msg("failed to initialize tunnel provider")
 		} else {
 			h.wg.Add(1)
 			go func() {
 				defer h.wg.Done()
-				_ = rc.Run(hubCtx)
+				if runErr := tp.Run(hubCtx); runErr != nil && hubCtx.Err() == nil {
+					logger.Warn().Err(runErr).Str("provider", tunnelProvider).Msg("tunnel provider exited with error")
+				}
 			}()
 		}
 	}
-
 	// Start IPC accept loop.
 	h.wg.Add(1)
 	go h.acceptIPCLoop()
@@ -457,6 +547,10 @@ func (h *Hub) Close() error {
 // Status returns a snapshot of the live Hub state.
 func (h *Hub) Status() Status {
 	info := h.lockHandle.Info()
+	h.mu.Lock()
+	relayURL := h.relayURL
+	tunnelState := h.tunnelState
+	h.mu.Unlock()
 	return Status{
 		Profile:        h.profile,
 		ConfigDir:      h.configDir,
@@ -465,8 +559,10 @@ func (h *Hub) Status() Status {
 		BasePath:       h.effectiveBase,
 		LocalBaseURL:   h.localBaseURL,
 		PublicBaseURL:  h.transportSrv.PublicBaseURL(),
-		RelayURL:       h.relayURL,
+		RelayURL:       relayURL,
 		RelayConnected: h.relayConnected.Load(),
+		TunnelProvider: h.tunnelProvider,
+		TunnelState:    tunnelState,
 		MagicURL:       h.authEngine.MagicURL(),
 		MCPURL:         h.authEngine.MCPURL(),
 		BearerKey:      h.authEngine.BearerKey(),
@@ -744,6 +840,19 @@ func (h *Hub) applyConfigPatch(p *ConfigPatch) error {
 		if p.AllowedGitEmails != nil {
 			cfg.Git.AllowedGitEmails = append([]string(nil), (*p.AllowedGitEmails)...)
 		}
+		if p.Tunnel != nil {
+			cfg.Tunnel = *p.Tunnel
+		}
+		if p.TunnelSpec != nil {
+			if err := tunnel.ApplySpec(cfg, *p.TunnelSpec); err != nil {
+				return err
+			}
+		}
+		for _, opt := range p.TunnelOpts {
+			if err := tunnel.ApplyOpt(cfg, opt); err != nil {
+				return err
+			}
+		}
 		if p.ShieldSecrets != nil {
 			cfg.ShieldSecrets = *p.ShieldSecrets
 		}
@@ -767,6 +876,11 @@ func (h *Hub) applyConfigPatch(p *ConfigPatch) error {
 		}
 		if p.RelayURL != nil {
 			cfg.Relay.URL = *p.RelayURL
+			if strings.TrimSpace(*p.RelayURL) != "" {
+				cfg.Tunnel.Provider = config.TunnelProviderRelay
+			} else if cfg.Tunnel.Provider == config.TunnelProviderRelay {
+				cfg.Tunnel.Provider = ""
+			}
 		}
 		if p.RelayToken != nil {
 			cfg.Relay.Token = *p.RelayToken

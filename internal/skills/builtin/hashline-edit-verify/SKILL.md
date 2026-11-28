@@ -32,7 +32,7 @@ Prefix EVERY replacement or inserted line with `+`.
 | --- | --- |
 | `PUT N:` | Replace single line `N` (empty body deletes line `N`) |
 | `PUT N.=M:` | Replace inclusive lines `N` through `M` (empty body deletes `N..M`) |
-| `PUT N*:` | Replace syntactic block starting at line `N` (Go AST node, `{}` block, indented Python/YAML block, or Markdown heading section) |
+| `PUT N*:` | Replace syntactic block starting at line `N` (Go AST node including its leading doc comment, `{}` block, indented Python/YAML block, or Markdown heading section) |
 | `PUT <N:` | Insert lines immediately before line `N` |
 | `PUT >N:` | Insert lines immediately after line `N` |
 | `PUT >N*:` | Insert lines immediately after the syntactic block starting at line `N` |
@@ -53,16 +53,18 @@ Prefix EVERY replacement or inserted line with `+`.
 | `REM` | Delete file (may only combine with bodyless `CUT` in the same section) |
 | `MV DEST` | Rename or move file within the same root (wrap paths containing spaces in quotes) |
 
-### Example: multi-hunk and cross-file cut-and-paste in one `edit` call
+### Example: block replace, pure insert, and cross-file cut-and-paste in one `edit` call
 
 ```text
 *** Begin Patch
 [internal/app/server.go#4A12]
-PUT 18.=20:
+PUT >6:
++	"strings"
+PUT 18*:
 +func NewServer(addr string) *Server {
-+	return &Server{addr: addr}
++	return &Server{addr: strings.TrimSpace(addr)}
 +}
-PUT >42:
+PUT >42*:
 +
 +// HealthCheck reports server liveness.
 +func (s *Server) HealthCheck() bool { return s != nil }
@@ -77,8 +79,11 @@ PUT >$ @helper
 
 ## 3. Rules that prevent parse and validation failures
 
+- Choose the safest directive for each change:
+  - Pure insertion (adding imports, struct fields, new `if` branches, or new functions without altering neighbors): use `PUT <N:`, `PUT >N:`, `PUT >N*:`, or `PUT >$:` instead of `PUT N.=M:` so adjacent lines are never overwritten.
+  - Full syntactic block replacement (`func`, `type`, `import (...)`, `if`/`for`/`switch`, `struct`, `interface`, Go doc-comment + declaration, indented Python/YAML blocks, Markdown sections): use `PUT N*:`.
+  - Narrow interior slice replacement: use `PUT N.=M:` (inclusive of `M`) and double-check line `M`.
 - Do not partially overlap two range edits (`PUT` / `CUT`) in the same section.
-- Prefer `PUT N*:` over `PUT N.=M:` whenever replacing a complete syntactic block (`func`, `import (...)`, `if`/`for`/`switch`, `struct`, `interface`, indented Python/YAML blocks, or Markdown sections) so you never accidentally drop a closing `)` or `}` on inclusive end line `M`.
 - Use named `@name` registers whenever you perform more than one `CUT` before pasting, or when moving code across separate `edit` calls (named registers persist after a successful call; the anonymous buffer is cleared per call).
 - Use `write_file` for standalone new files or intentional full-file rewrites, or `[PATH#NEW]` inside `edit` when creating a file alongside existing-file edits (or pasting a `CUT @name` register into a new file).
 - Preserve indentation exactly after the leading `+` (tabs vs spaces). `edit` preserves each existing line's original LF or CRLF line ending and rejects files or patches containing NUL bytes.
@@ -86,6 +91,7 @@ PUT >$ @helper
 
 ## 4. Handle errors and verify without re-reading
 
+- **Boundary warnings and inline LSP diagnostics**: If an edit introduces a syntax or delimiter regression on a previously clean code file, `edit` still writes the file (allowing intentional multi-step refactors) and immediately emits `[BOUNDARY WARNING: ...]` with concrete parser details, a `PUT K*:` enclosing-block suggestion when applicable, and `<lsp_diagnostics>`. Fix it on the next edit against the returned `#NEWTAG` without re-reading.
 - **Unseen lines error**: If you reference lines that were not yet observed in `read_file` or `grep` (including lines shifted down by an earlier edit), `edit` reveals up to 40 unseen lines inline (when lines are at most 512 columns wide), prints any uniform shift offset, and marks them seen so you can retry immediately without an extra `read_file` call.
 - **Tag mismatch / stale tag**: When a file changed since `#4HEX`, Hashline v2 automatically attempts Myers diff recovery guarded by 5 mislanding checks (adjacent context, uniform offset, enclosing syntax context, unshifted mislanding, syntax regression). If recovery fails closed, the error returns the current `[PATH#ACTUAL]` and `+/-2` lines around your anchors.
-- **Verification**: NEVER call `read_file` solely to verify a successful edit. Inspect the returned `[PATH#NEWTAG]`, the `- replaced N..M (...)` boundary summary (confirming no unintended fields or closing delimiters were dropped), any `[BOUNDARY WARNING]`, and `<lsp_diagnostics>` directly, fix any issues immediately, and run `show_diff` once after completing the related change set.
+- **Verification**: NEVER call `read_file` solely to verify a successful edit. Inspect the returned `[PATH#NEWTAG]`, the `- replaced N..M (...)` boundary summary, any `- dropped N: "..."` lines (which expose statements silently deleted even when syntax stays valid), any `[BOUNDARY WARNING]`, and `<lsp_diagnostics>` directly, fix any issues immediately, and run `show_diff` once after completing the related change set.

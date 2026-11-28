@@ -259,3 +259,86 @@ func TestHubBroadcastsHTTPLogsAndLiveEditDiffs(t *testing.T) {
 		}
 	}
 }
+
+func TestHubConfigPatchPreservesShieldSecretsAndPortalOptions(t *testing.T) {
+	t.Parallel()
+
+	cfgDir := t.TempDir()
+	cfg := config.Default()
+	cfg.Port = 0
+	cfg.KeepAwake = false
+	cfg.ShieldSecrets = true
+	cfg.Tunnel.Portal.ServiceName = "steady-otter"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h, err := hub.Start(ctx, hub.Options{
+		ConfigDir: cfgDir,
+		Profile:   "default",
+		Config:    cfg,
+		KeepHub:   true,
+	})
+	if err != nil {
+		t.Fatalf("hub.Start: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	// 1. ShieldSecrets patch must take effect on a live Hub.
+	disableShield := false
+	st, err := hub.SendConfigPatch(ctx, cfgDir, hub.ConfigPatch{
+		ShieldSecrets: &disableShield,
+	})
+	if err != nil {
+		t.Fatalf("SendConfigPatch(ShieldSecrets=false): %v", err)
+	}
+	if st.Config == nil || st.Config.ShieldSecrets {
+		t.Fatalf("ShieldSecrets = %v, want false", st.Config)
+	}
+
+	// 2. TunnelSpec + TunnelOpts patch must preserve previously set Portal options.
+	spec := "portal"
+	st, err = hub.SendConfigPatch(ctx, cfgDir, hub.ConfigPatch{
+		TunnelSpec: &spec,
+		TunnelOpts: []string{"portal.monitor=false"},
+	})
+	if err != nil {
+		t.Fatalf("SendConfigPatch(TunnelSpec=portal): %v", err)
+	}
+	if st.Config.Tunnel.Provider != config.TunnelProviderPortal {
+		t.Fatalf("Tunnel.Provider = %q, want portal", st.Config.Tunnel.Provider)
+	}
+	if st.Config.Tunnel.Portal.ServiceName != "steady-otter" {
+		t.Fatalf("Portal.ServiceName clobbered: got %q, want steady-otter", st.Config.Tunnel.Portal.ServiceName)
+	}
+	if st.Config.Tunnel.Portal.Monitor.IsEnabled() {
+		t.Fatal("Portal.Monitor should be disabled after TunnelOpts patch")
+	}
+
+	// 3. Patching RelayURL while provider is portal must switch provider to relay cleanly.
+	relayURL := "https://relay.example.com"
+	relayTok := "tok-123"
+	st, err = hub.SendConfigPatch(ctx, cfgDir, hub.ConfigPatch{
+		RelayURL:   &relayURL,
+		RelayToken: &relayTok,
+	})
+	if err != nil {
+		t.Fatalf("SendConfigPatch(RelayURL): %v", err)
+	}
+	if st.Config.Tunnel.Provider != config.TunnelProviderRelay || st.Config.Relay.URL != relayURL {
+		t.Fatalf("unexpected relay switch state: provider=%q url=%q", st.Config.Tunnel.Provider, st.Config.Relay.URL)
+	}
+
+	// 4. Clearing RelayURL must also clear Tunnel.Provider when it was relay.
+	empty := ""
+	st, err = hub.SendConfigPatch(ctx, cfgDir, hub.ConfigPatch{
+		RelayURL:   &empty,
+		RelayToken: &empty,
+	})
+	if err != nil {
+		t.Fatalf("SendConfigPatch(clear RelayURL): %v", err)
+	}
+	if st.Config.Tunnel.Provider != "" || st.Config.Relay.URL != "" {
+		t.Fatalf("expected cleared relay provider, got provider=%q url=%q", st.Config.Tunnel.Provider, st.Config.Relay.URL)
+	}
+}

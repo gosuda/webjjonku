@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -281,5 +282,115 @@ func TestOnHTTPRequestRedactsMagicKeyAndPeeksRPCMethod(t *testing.T) {
 	}
 	if events[1].Status != http.StatusUnauthorized || events[1].Error == "" {
 		t.Fatalf("expected 401 with error summary in event[1]: %+v", events[1])
+	}
+}
+
+func TestServeListenerGracefulShutdownDrainsInFlightRequest(t *testing.T) {
+	t.Parallel()
+
+	authEng, err := auth.NewEngine(auth.Options{
+		ConfigDir:     t.TempDir(),
+		Profile:       "default",
+		PublicBaseURL: "https://portal.example.com",
+		AuthConfig:    config.Default().Auth,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = authEng.Close() }()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	slowMCP := mcp.NewServer(&mcp.Implementation{Name: "slow-mcp", Version: "0.2.0"}, nil)
+	slowMCP.AddTool(&mcp.Tool{
+		Name:        "slow_ping",
+		Description: "Blocks until released",
+		InputSchema: map[string]any{"type": "object", "additionalProperties": false},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		close(entered)
+		<-release
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "drained-ok"}},
+		}, nil
+	})
+
+	srv, err := transport.NewServer(transport.Config{
+		Auth:             authEng,
+		InitialMCPServer: slowMCP,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.ServeListener(ln)
+	}()
+
+	payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_ping","arguments":{}}}`
+	respCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/mcp", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+authEng.BearerKey())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			errCh <- reqErr
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			errCh <- io.ErrUnexpectedEOF
+			return
+		}
+		respCh <- string(body)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for slow_ping handler to start")
+	}
+
+	// Trigger graceful shutdown while the request is in flight.
+	shutDone := make(chan error, 1)
+	go func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		shutDone <- srv.Shutdown(shutCtx)
+	}()
+
+	// ServeListener must NOT return before the in-flight handler finishes.
+	select {
+	case err := <-serveDone:
+		t.Fatalf("ServeListener returned prematurely before draining active request: %v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case reqErr := <-errCh:
+		t.Fatalf("in-flight HTTP request failed during shutdown: %v", reqErr)
+	case body := <-respCh:
+		if !strings.Contains(body, "drained-ok") {
+			t.Fatalf("unexpected drained response body: %s", body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight HTTP response")
+	}
+
+	if err := <-shutDone; err != nil {
+		t.Fatalf("Shutdown returned error: %v", err)
+	}
+	if err := <-serveDone; err != nil {
+		t.Fatalf("ServeListener returned error: %v", err)
 	}
 }
