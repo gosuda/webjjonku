@@ -43,6 +43,7 @@ type Options struct {
 	KeepHub     bool
 	IdleTimeout time.Duration
 	Logger      *zerolog.Logger
+	OnEvent     func(Event)
 }
 
 type subscriber struct {
@@ -59,6 +60,7 @@ type Hub struct {
 	keepHub     bool
 	idleTimeout time.Duration
 	logger      zerolog.Logger
+	onEvent     func(Event)
 
 	lockHandle   *lock.Handle
 	ipcToken     string
@@ -202,6 +204,7 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 	}()
 
 	// 5. Start local Streamable HTTP transport server.
+	var hubRef atomic.Pointer[Hub]
 	transportSrv, err := transport.NewServer(transport.Config{
 		Addr:             fmt.Sprintf("127.0.0.1:%d", cfg.Port),
 		BoundPort:        cfg.Port,
@@ -210,6 +213,11 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		Auth:             authEngine,
 		InitialMCPServer: rt.Server(),
 		Logger:           loggerPtr,
+		OnHTTPRequest: func(ev transport.HTTPLogEvent) {
+			if cur := hubRef.Load(); cur != nil {
+				cur.broadcast(httpLogToHubEvent(ev))
+			}
+		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create transport server: %w", err)
@@ -272,6 +280,7 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		keepHub:       opts.KeepHub,
 		idleTimeout:   idleTimeout,
 		logger:        logger,
+		onEvent:       opts.OnEvent,
 		lockHandle:    lockHandle,
 		ipcToken:      lockHandle.Info().IPCToken,
 		runtime:       rt,
@@ -286,16 +295,13 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		cancel:        hubCancel,
 		subs:          make(map[uint64]*subscriber),
 	}
+	hubRef.Store(h)
 
 	// Wire runtime hooks to transport and attached terminal live feed.
 	rt.SetOnServerRebuilt(transportSrv.SetMCPServer)
 	rt.SetOnSSEEvent(func(eventType string, payload any) {
-		if summary := summarizeRuntimeEvent(eventType, payload); summary != "" {
-			h.broadcast(Event{
-				Time:    time.Now().UTC(),
-				Kind:    eventType,
-				Summary: summary,
-			})
+		if ev, ok := runtimeEventToHubEvent(eventType, payload); ok {
+			h.broadcast(ev)
 		}
 	})
 
@@ -321,13 +327,16 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 				if connected {
 					h.broadcast(Event{
 						Time:    time.Now().UTC(),
+						Level:   "info",
 						Kind:    "relay",
 						Summary: "relay connected (" + publicBaseURL + ")",
 					})
 				} else if stateErr != nil {
 					h.broadcast(Event{
 						Time:    time.Now().UTC(),
+						Level:   "warn",
 						Kind:    "relay",
+						Error:   stateErr.Error(),
 						Summary: "relay disconnected; reconnecting...",
 					})
 				}
@@ -569,16 +578,24 @@ func (h *Hub) handleAttach(conn net.Conn, reader *bufio.Reader, req *AttachReque
 			h.runtime.OnWorkspaceSwitch(h.ctx, active)
 		}
 		h.broadcast(Event{
-			Time:    time.Now().UTC(),
-			Kind:    "detach",
-			Summary: fmt.Sprintf("detached [%s] %s", mt.Alias, mt.Root),
+			Time:       time.Now().UTC(),
+			Level:      "info",
+			Kind:       "detach",
+			Workspace:  mt.Root,
+			TargetPath: mt.Root,
+			TargetExtra: mt.Alias,
+			Summary:    fmt.Sprintf("detached [%s] %s", mt.Alias, mt.Root),
 		})
 	}()
 
 	h.broadcast(Event{
-		Time:    time.Now().UTC(),
-		Kind:    "attach",
-		Summary: fmt.Sprintf("attached [%s] %s", mt.Alias, mt.Root),
+		Time:        time.Now().UTC(),
+		Level:       "info",
+		Kind:        "attach",
+		Workspace:   mt.Root,
+		TargetPath:  mt.Root,
+		TargetExtra: mt.Alias,
+		Summary:     fmt.Sprintf("attached [%s] %s", mt.Alias, mt.Root),
 	})
 
 	st := h.Status()
@@ -630,7 +647,7 @@ func (h *Hub) registerAttacher() *subscriber {
 	h.nextSubID++
 	sub := &subscriber{
 		id:   h.nextSubID,
-		ch:   make(chan Message, 32),
+		ch:   make(chan Message, 128),
 		done: make(chan struct{}),
 	}
 	h.subs[sub.id] = sub
@@ -665,6 +682,9 @@ func (h *Hub) unregisterAttacher(id uint64) {
 }
 
 func (h *Hub) broadcast(ev Event) {
+	if h.onEvent != nil {
+		h.onEvent(ev)
+	}
 	msg := Message{Type: MsgTypeEvent, Event: &ev}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -745,23 +765,89 @@ func resolvePublicBaseURL(explicitPublicURL, relayURL, localBaseURL, effectiveBa
 	return strings.TrimRight(localBaseURL, "/") + effectiveBase
 }
 
-func summarizeRuntimeEvent(eventType string, payload any) string {
+func httpLogToHubEvent(ev transport.HTTPLogEvent) Event {
+	level := "info"
+	switch {
+	case ev.Status >= 500:
+		level = "error"
+	case ev.Status >= 400:
+		level = "warn"
+	}
+
+	verboseOnly := ev.Status < 400 && (ev.IsHealth || ev.RPCMethod == "tools/call")
+	summary := fmt.Sprintf("%s %s %d (%dms)", ev.Method, ev.Path, ev.Status, ev.DurationMs)
+	if ev.RPCMethod != "" {
+		summary += " rpc=" + ev.RPCMethod
+	}
+	if ev.Error != "" {
+		summary += " err=" + ev.Error
+	}
+
+	return Event{
+		Time:        ev.Time,
+		Level:       level,
+		Kind:        "http",
+		Summary:     summary,
+		VerboseOnly: verboseOnly,
+		Method:      ev.Method,
+		Path:        ev.Path,
+		StatusCode:  ev.Status,
+		DurationMs:  ev.DurationMs,
+		RPCMethod:   ev.RPCMethod,
+		Error:       ev.Error,
+	}
+}
+
+func runtimeEventToHubEvent(eventType string, payload any) (Event, bool) {
 	switch eventType {
+	case "tool_live":
+		if tl, ok := payload.(mcpserver.ToolLiveEvent); ok {
+			level := "info"
+			if tl.Status == "error" {
+				level = "warn"
+			}
+			summary := fmt.Sprintf("tool %s (%s, %dms)", tl.Tool, tl.Status, tl.DurationMs)
+			return Event{
+				Time:        tl.Time,
+				Level:       level,
+				Kind:        "tool",
+				Summary:     summary,
+				DurationMs:  tl.DurationMs,
+				Tool:        tl.Tool,
+				ToolStatus:  tl.Status,
+				Workspace:   tl.Workspace,
+				TargetPath:  tl.TargetPath,
+				TargetExtra: tl.TargetExtra,
+				Command:     tl.Command,
+				Pattern:     tl.Pattern,
+				Action:      tl.Action,
+				Count:       tl.Count,
+				Error:       tl.Error,
+				Diagnostics: tl.Diagnostics,
+				Diffs:       tl.Diffs,
+			}, true
+		}
+	case "audit":
+		// When tool_live is emitted alongside audit by the middleware pipeline,
+		// ignore audit here to avoid duplicate lines; keep helper for direct tests.
+		return Event{}, false
 	case "tool_call":
 		if m, ok := payload.(map[string]any); ok {
 			tool, _ := m["tool"].(string)
 			status, _ := m["status"].(string)
 			if tool != "" {
-				if status != "" {
-					return fmt.Sprintf("tool %s (%s)", tool, status)
-				}
-				return "tool " + tool
+				return Event{
+					Time:       time.Now().UTC(),
+					Level:      "info",
+					Kind:       "tool",
+					Tool:       tool,
+					ToolStatus: status,
+					Summary:    fmt.Sprintf("tool %s (%s)", tool, status),
+				}, true
 			}
 		}
-		return "tool call"
-	default:
-		return ""
 	}
+	return Event{}, false
 }
 
 func readLineLimited(r *bufio.Reader, limit int) ([]byte, error) {

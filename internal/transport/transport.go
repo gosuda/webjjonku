@@ -1,10 +1,12 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/auth"
 	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/secretshield"
 )
 
 const (
@@ -33,6 +36,21 @@ const (
 
 const statelessMethodNotAllowedBody = `{"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not allowed in stateless Streamable HTTP mode"},"id":null}`
 
+// HTTPLogEvent summarizes one completed HTTP request with Magic Link segments redacted.
+type HTTPLogEvent struct {
+	Time       time.Time
+	Method     string
+	Path       string
+	Status     int
+	Bytes      int64
+	DurationMs int64
+	RemoteAddr string
+	RPCMethod  string
+	Error      string
+	IsOAuth    bool
+	IsHealth   bool
+}
+
 // Config configures the Web MCP Streamable HTTP + Auth server.
 type Config struct {
 	Addr              string
@@ -45,6 +63,7 @@ type Config struct {
 	InitialMCPServer  *mcp.Server
 	MaxMCPBodyBytes   int64
 	ReadyCheck        func() bool
+	OnHTTPRequest     func(HTTPLogEvent)
 	RateLimits        *RateLimits
 	Logger            *zerolog.Logger
 	Now               func() time.Time
@@ -66,6 +85,7 @@ type Server struct {
 	publicBaseURL     atomic.Value // stores string
 	boundPort         atomic.Int32
 	readyCheck        func() bool
+	onHTTPRequest     func(HTTPLogEvent)
 	now               func() time.Time
 
 	registerLimiter  *keyedLimiter
@@ -118,6 +138,7 @@ func NewServer(cfg Config) (*Server, error) {
 		trustProxy:       cfg.TrustProxy,
 		getMCPServer:     cfg.GetMCPServer,
 		readyCheck:       cfg.ReadyCheck,
+		onHTTPRequest:    cfg.OnHTTPRequest,
 		now:              nowFn,
 		addr:             cfg.Addr,
 		registerLimiter:  newKeyedLimiter(limits.Register, limits.MaxKeys),
@@ -339,6 +360,47 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.onHTTPRequest == nil {
+		s.dispatchHTTP(w, r)
+		return
+	}
+
+	start := s.now()
+	rpcMethod := ""
+	if r.Method == http.MethodPost && isMCPEndpointPath(r.URL.Path, s.basePath) {
+		rpcMethod = peekJSONRPCMethod(r)
+	}
+
+	cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	s.dispatchHTTP(cw, r)
+
+	relPath := stripBasePath(r.URL.Path, s.basePath)
+	isHealth := relPath == "/healthz" || relPath == "/readyz"
+	isOAuth := strings.HasPrefix(relPath, "/oauth/") || strings.HasPrefix(relPath, "/.well-known/") || strings.HasPrefix(r.URL.Path, "/.well-known/")
+	errMsg := ""
+	if cw.status >= 400 {
+		errMsg = extractHTTPErrorSummary(cw.errBuf.Bytes())
+		if errMsg != "" {
+			errMsg, _ = secretshield.MaskString(errMsg)
+		}
+	}
+
+	s.onHTTPRequest(HTTPLogEvent{
+		Time:       s.now().UTC(),
+		Method:     r.Method,
+		Path:       sanitizeHTTPPath(r.URL.Path),
+		Status:     cw.status,
+		Bytes:      cw.written,
+		DurationMs: s.now().Sub(start).Milliseconds(),
+		RemoteAddr: rateLimitKey(r, s.trustProxy),
+		RPCMethod:  rpcMethod,
+		Error:      errMsg,
+		IsOAuth:    isOAuth,
+		IsHealth:   isHealth,
+	})
+}
+
+func (s *Server) dispatchHTTP(w http.ResponseWriter, r *http.Request) {
 	rawPath := r.URL.Path
 	boundPort := int(s.boundPort.Load())
 	authCfg := s.auth.Config()
@@ -645,4 +707,156 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(data)
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+	written     int64
+	errBuf      bytes.Buffer
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+	}
+	if w.status >= 400 && w.errBuf.Len() < 512 {
+		rem := 512 - w.errBuf.Len()
+		if len(p) < rem {
+			rem = len(p)
+		}
+		_, _ = w.errBuf.Write(p[:rem])
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.written += int64(n)
+	return n, err
+}
+
+func (w *statusCaptureWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func peekJSONRPCMethod(r *http.Request) string {
+	if r == nil || r.Body == nil {
+		return ""
+	}
+	const maxPeek = 4096
+	buf := make([]byte, maxPeek)
+	n, err := io.ReadFull(r.Body, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		r.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(buf[:n]), r.Body), Closer: r.Body}
+		return ""
+	}
+	prefix := buf[:n]
+	r.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix), r.Body), Closer: r.Body}
+
+	var env struct {
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(prefix, &env) == nil && env.Method != "" {
+		return env.Method
+	}
+	// Fallback token scan when a valid JSON-RPC payload exceeds 4 KiB.
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return ""
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			break
+		}
+		if key == "method" {
+			valTok, err := dec.Token()
+			if err == nil {
+				if m, ok := valTok.(string); ok {
+					return m
+				}
+			}
+			break
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			break
+		}
+	}
+	return ""
+}
+
+func isMCPEndpointPath(rawPath, basePath string) bool {
+	p := stripBasePath(rawPath, basePath)
+	if p == "/mcp" {
+		return true
+	}
+	return strings.HasPrefix(p, "/m/") && strings.HasSuffix(p, "/mcp")
+}
+
+func stripBasePath(rawPath, basePath string) string {
+	if basePath != "" && strings.HasPrefix(rawPath, basePath+"/") {
+		return rawPath[len(basePath):]
+	}
+	return rawPath
+}
+
+func sanitizeHTTPPath(p string) string {
+	const marker = "/m/"
+	idx := strings.Index(p, marker)
+	if idx < 0 {
+		return p
+	}
+	rest := p[idx+len(marker):]
+	slash := strings.IndexByte(rest, '/')
+	if slash < 0 {
+		return p[:idx+len(marker)] + "[REDACTED]"
+	}
+	return p[:idx+len(marker)] + "[REDACTED]" + rest[slash:]
+}
+
+func extractHTTPErrorSummary(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var payload struct {
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+		Message          string `json:"message"`
+	}
+	if json.Unmarshal(trimmed, &payload) == nil {
+		if payload.ErrorDescription != "" {
+			return payload.ErrorDescription
+		}
+		if payload.Message != "" {
+			return payload.Message
+		}
+		if payload.Error != "" {
+			return payload.Error
+		}
+	}
+	return ""
 }

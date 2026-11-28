@@ -54,6 +54,7 @@ type ToolOutcome struct {
 	IsError       bool                `json:"isError,omitempty"`
 	Structured    any                 `json:"structured,omitempty"`
 	ModifiedFiles []ModifiedFile      `json:"modifiedFiles,omitempty"`
+	Diffs         []hashline.FileDiff `json:"diffs,omitempty"`
 	SkipBudget    bool                `json:"skipBudget,omitempty"`
 }
 

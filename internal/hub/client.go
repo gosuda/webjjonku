@@ -136,7 +136,7 @@ func Attach(ctx context.Context, configDir string, req AttachRequest) (*AttachSe
 		return nil, errors.New("hub attach response missing status")
 	}
 
-	events := make(chan Event, 32)
+	events := make(chan Event, 128)
 	done := make(chan error, 1)
 
 	go func() {

@@ -1,7 +1,10 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +12,7 @@ import (
 	"time"
 
 	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/hub"
 )
 
@@ -158,5 +162,100 @@ func TestHubMultiAttachDetachEnvIsolationAndIdleAutoExit(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("Hub did not auto-exit after all attachers disconnected")
+	}
+}
+
+func TestHubBroadcastsHTTPLogsAndLiveEditDiffs(t *testing.T) {
+	t.Parallel()
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("eval temp dir: %v", err)
+	}
+	cfgDir := filepath.Join(base, "cfg")
+	repoDir := filepath.Join(base, "app")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(repoDir, "main.go")
+	orig := "package main\n\nfunc Hello() string {\n\treturn \"old\"\n}\n"
+	if err := os.WriteFile(filePath, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Port = 0
+	cfg.KeepAwake = false
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h, err := hub.Start(ctx, hub.Options{
+		ConfigDir: cfgDir,
+		Profile:   "default",
+		Config:    cfg,
+		KeepHub:   true,
+	})
+	if err != nil {
+		t.Fatalf("hub.Start: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	sess, err := hub.Attach(ctx, cfgDir, hub.AttachRequest{
+		Alias: "app",
+		Root:  repoDir,
+	})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	callMCP := func(name string, args map[string]any) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		})
+		req, _ := http.NewRequest(http.MethodPost, sess.Status.MagicURL, bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s status = %d, want 200", name, resp.StatusCode)
+		}
+	}
+
+	callMCP("read_file", map[string]any{"path": "main.go"})
+	tag := hashline.FileHash(orig)
+	callMCP("edit", map[string]any{
+		"input": "[main.go#" + tag + "]\nPUT 4:\n+\treturn \"new\"\n",
+	})
+
+	var sawEditTool, sawRedactedHTTP bool
+	deadline := time.After(3 * time.Second)
+	for !(sawEditTool && sawRedactedHTTP) {
+		select {
+		case ev := <-sess.Events:
+			if ev.Kind == "http" && ev.Path == "/m/[REDACTED]/mcp" && ev.RPCMethod == "tools/call" && ev.VerboseOnly {
+				sawRedactedHTTP = true
+			}
+			if ev.Kind == "tool" && ev.Tool == "edit" && len(ev.Diffs) == 1 {
+				fd := ev.Diffs[0]
+				if fd.AbsPath == filePath && fd.Added == 1 && fd.Deleted == 1 && len(fd.Hunks) == 1 {
+					sawEditTool = true
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for live events: sawEditTool=%v sawRedactedHTTP=%v", sawEditTool, sawRedactedHTTP)
+		}
 	}
 }

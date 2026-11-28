@@ -57,6 +57,7 @@ type stagedSection struct {
 	beforeLines []string
 	afterLines  []string
 	afterRaw    string
+	oldTag      string
 	newTag      string
 	warnings    []string
 }
@@ -193,6 +194,7 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 				beforeLines: tf.lines,
 				afterLines:  rec.afterLines,
 				afterRaw:    afterRaw,
+				oldTag:      actualTag,
 				newTag:      newTag,
 			})
 			updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
@@ -255,6 +257,7 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 			beforeLines: tf.lines,
 			afterLines:  afterLines,
 			afterRaw:    afterRaw,
+			oldTag:      actualTag,
 			newTag:      newTag,
 		})
 		updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
@@ -339,6 +342,13 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 	for _, st := range staged {
 		if st.removed {
 			res.Removed = append(res.Removed, st.canonical)
+			res.Changes = append(res.Changes, FileChange{
+				DisplayPath:   st.displayPath,
+				CanonicalPath: st.canonical,
+				Removed:       true,
+				OldTag:        st.oldTag,
+				BeforeLines:   slices.Clone(st.beforeLines),
+			})
 			outParts = append(outParts, fmt.Sprintf("Removed %s", st.displayPath))
 			s.mu.Lock()
 			s.removePathLocked(st.canonical)
@@ -348,6 +358,17 @@ func (s *EditStore) Apply(ctx context.Context, input string, fs FileIO) (ApplyRe
 
 		preview := BuildCompactDiffPreview(st.displayPath, st.newTag, st.moveDisplay, st.beforeLines, st.afterLines)
 		outParts = append(outParts, preview)
+
+		res.Changes = append(res.Changes, FileChange{
+			DisplayPath:   st.displayPath,
+			CanonicalPath: st.canonical,
+			MoveDest:      st.moveDisplay,
+			MoveCanonical: st.moveDest,
+			OldTag:        st.oldTag,
+			NewTag:        st.newTag,
+			BeforeLines:   slices.Clone(st.beforeLines),
+			AfterLines:    slices.Clone(st.afterLines),
+		})
 
 		targetCanonical := st.canonical
 		if st.moveDest != "" {

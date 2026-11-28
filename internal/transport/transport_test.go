@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -210,5 +211,75 @@ func TestRateLimitIgnoresSpoofedProxyHeadersUnlessTrustProxy(t *testing.T) {
 		if i == 2 && rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("spoofed proxy headers bypassed rate limit when trustProxy=false: got %d", rec.Code)
 		}
+	}
+}
+
+func TestOnHTTPRequestRedactsMagicKeyAndPeeksRPCMethod(t *testing.T) {
+	t.Parallel()
+
+	authEng, err := auth.NewEngine(auth.Options{
+		ConfigDir:     t.TempDir(),
+		Profile:       "default",
+		PublicBaseURL: "https://relay.example.com",
+		AuthConfig:    config.Default().Auth,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = authEng.Close() }()
+
+	var mu sync.Mutex
+	var events []transport.HTTPLogEvent
+	srv, err := transport.NewServer(transport.Config{
+		Auth:             authEng,
+		InitialMCPServer: newTestMCPServer(),
+		OnHTTPRequest: func(ev transport.HTTPLogEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Valid Magic Link initialize POST: path must be redacted and RPCMethod peeked cleanly.
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/m/"+authEng.MagicKey()+"/mcp", strings.NewReader(initBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST magic initialize: %v", err)
+	}
+	rawResp, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(rawResp), `"serverInfo"`) {
+		t.Fatalf("initialize failed after peek: %d %s", resp.StatusCode, string(rawResp))
+	}
+
+	// 2. Unauthenticated /mcp returns 401 and captures error summary.
+	resp401, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(initBody))
+	if err != nil {
+		t.Fatalf("POST /mcp unauth: %v", err)
+	}
+	_ = resp401.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 2 {
+		t.Fatalf("expected 2 HTTP log events, got %d: %+v", len(events), events)
+	}
+	if strings.Contains(events[0].Path, authEng.MagicKey()) || events[0].Path != "/m/[REDACTED]/mcp" {
+		t.Fatalf("magic key leaked or wrong sanitized path: %q", events[0].Path)
+	}
+	if events[0].RPCMethod != "initialize" || events[0].Status != http.StatusOK {
+		t.Fatalf("unexpected event[0]: %+v", events[0])
+	}
+	if events[1].Status != http.StatusUnauthorized || events[1].Error == "" {
+		t.Fatalf("expected 401 with error summary in event[1]: %+v", events[1])
 	}
 }

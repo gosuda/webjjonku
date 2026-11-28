@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/lsp"
 )
 
@@ -93,6 +94,7 @@ func RegisterLSPTool(deps *Deps) []ToolDef {
 				}
 
 				var modFiles []ModifiedFile
+				var diffs []hashline.FileDiff
 				if len(resp.Applied) > 0 {
 					fileIO := newConfinedFileIO(deps.Workspace, cfg.AllowShell)
 					for _, rel := range resp.Applied {
@@ -111,16 +113,37 @@ func RegisterLSPTool(deps *Deps) []ToolDef {
 							deps.Guard.InvalidatePath(resolved.AbsPath)
 							deps.Guard.RecordFileWrite(resolved.RelPath)
 						}
+						var beforeLines []string
+						var beforeTag string
+						if deps.Edits != nil {
+							if snap, ok := deps.Edits.Latest(resolved.AbsPath); ok {
+								beforeLines = snap.Lines
+								beforeTag = snap.Tag
+							}
+						}
 						if data, readErr := fileIO.ReadFile(resolved.AbsPath); readErr == nil {
 							content := string(data)
+							newTag := hashline.FileHash(content)
 							if deps.Edits != nil {
-								deps.Edits.RecordSnapshot(resolved.AbsPath, content, nil)
+								newTag = deps.Edits.RecordSnapshot(resolved.AbsPath, content, nil)
 							}
 							modFiles = append(modFiles, ModifiedFile{
 								AbsPath: resolved.AbsPath,
 								RelPath: resolved.RelPath,
 								Content: content,
 							})
+							diffs = append(diffs, hashline.BuildFileDiff(
+								resolved.AbsPath,
+								filepath.ToSlash(resolved.RelPath),
+								beforeTag,
+								newTag,
+								beforeLines,
+								hashline.SplitLines(content),
+								beforeTag == "" && len(beforeLines) == 0,
+								false,
+								"",
+								hashline.DefaultDiffMaxLines,
+							))
 						}
 					}
 				}
@@ -128,6 +151,7 @@ func RegisterLSPTool(deps *Deps) []ToolDef {
 				return ToolOutcome{
 					Text:          resp.Text,
 					ModifiedFiles: modFiles,
+					Diffs:         diffs,
 				}
 			},
 		},

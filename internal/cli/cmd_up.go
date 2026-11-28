@@ -40,12 +40,14 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 	hf := &hubStartFlags{}
 	var alias string
 	var foreground bool
+	var verbose bool
 
 	cmd := &cobra.Command{
 		Use:   "up [dir]",
 		Short: "Attach the current directory (with its shell environment) to the profile Hub",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
+			launchCWD, _ := os.Getwd()
 			targetDir := ""
 			if len(args) == 1 {
 				targetDir = args[0]
@@ -146,20 +148,28 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 				printUpBanner(out, profile, profileSource, sess, gitName, gitEmail, detectedEnvKeys)
 			}
 
-			// Stream compact live events until Ctrl-C or Hub disconnects.
+			// Stream live access logs and real-time diffs until Ctrl-C or Hub disconnects.
+			renderer := newLiveRenderer(out, launchCWD, verbose, nil)
 			for {
 				select {
 				case <-c.Context().Done():
 					if !flags.json {
-						fmt.Fprintf(out, "\nDetached [%s] (%s).\n", sess.Alias, sess.Root)
+						fmt.Fprintf(out, "\nDetached [%s] (%s).\n", sess.Alias, formatRelativePath(renderer.baseDir, sess.Root))
 					}
 					return nil
 				case ev, ok := <-sess.Events:
 					if !ok {
 						return nil
 					}
-					if !flags.json {
-						fmt.Fprintf(out, "[%s] %s\n", ev.Time.Local().Format("15:04:05"), ev.Summary)
+					if flags.json {
+						if ev.VerboseOnly && !verbose {
+							continue
+						}
+						if enc, err := json.Marshal(ev); err == nil {
+							fmt.Fprintln(out, string(enc))
+						}
+					} else {
+						renderer.Render(ev)
 					}
 				case <-sess.Done:
 					return nil
@@ -171,12 +181,14 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 	bindHubStartFlags(cmd, hf)
 	cmd.Flags().StringVar(&alias, "name", "", "Short workspace alias for this directory (defaults to folder basename)")
 	cmd.Flags().BoolVar(&foreground, "foreground", false, "Run the profile Hub in the foreground of this process")
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show all raw HTTP access logs including 200 tool calls and health checks")
 	return cmd
 }
 
 func newServeCmd(flags *cliFlags) *cobra.Command {
 	hf := &hubStartFlags{keepHub: true}
 	var roots []string
+	var verbose bool
 
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -197,6 +209,23 @@ func newServeCmd(flags *cliFlags) *cobra.Command {
 				cfg.ActiveRoot = roots[0]
 			}
 
+			out := c.OutOrStdout()
+			renderer := newLiveRenderer(out, cwd, verbose, nil)
+			onEvent := func(ev hub.Event) {
+				if flags.json {
+					if ev.VerboseOnly && !verbose {
+						return
+					}
+					if enc, mErr := json.Marshal(ev); mErr == nil {
+						renderer.mu.Lock()
+						fmt.Fprintln(out, string(enc))
+						renderer.mu.Unlock()
+					}
+					return
+				}
+				renderer.Render(ev)
+			}
+
 			logger := newCLILogger(c.ErrOrStderr(), zerolog.InfoLevel)
 			h, err := hub.Start(c.Context(), hub.Options{
 				ConfigDir: configDir,
@@ -205,6 +234,7 @@ func newServeCmd(flags *cliFlags) *cobra.Command {
 				Version:   Version,
 				KeepHub:   true,
 				Logger:    &logger,
+				OnEvent:   onEvent,
 			})
 			if err != nil {
 				return err
@@ -212,19 +242,21 @@ func newServeCmd(flags *cliFlags) *cobra.Command {
 			defer func() { _ = h.Close() }()
 
 			st := h.Status()
-			out := c.OutOrStdout()
+			renderer.mu.Lock()
 			if flags.json {
 				enc, _ := json.MarshalIndent(st, "", "  ")
 				fmt.Fprintln(out, string(enc))
 			} else {
 				printServeBanner(out, profile, profileSource, st)
 			}
+			renderer.mu.Unlock()
 			return h.Wait()
 		},
 	}
 
 	bindHubStartFlags(cmd, hf)
 	cmd.Flags().StringSliceVar(&roots, "root", nil, "Workspace root directories to pre-mount")
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show all raw HTTP access logs including 200 tool calls and health checks")
 	return cmd
 }
 

@@ -163,6 +163,7 @@ type ApplyResult struct {
 	NoopCount   int
 	Aborted     bool
 	SectionTags map[string]string
+	Changes     []FileChange
 }
 
 type pathHistory struct {

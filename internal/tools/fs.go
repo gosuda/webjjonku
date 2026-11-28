@@ -339,25 +339,35 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 
 				fileIO := newConfinedFileIO(deps.Workspace, cfg.AllowShell)
 
-				if wantRaw := strings.TrimSpace(args.ExpectedTag); wantRaw != "" {
-					existing, readErr := fileIO.ReadFile(resolved.AbsPath)
-					if readErr != nil {
-						if errors.Is(readErr, os.ErrNotExist) {
+				var beforeLines []string
+				var beforeTag string
+				existed := false
+				if existing, readErr := fileIO.ReadFile(resolved.AbsPath); readErr == nil {
+					existed = true
+					if len(existing) <= hashline.MaxSnapshotFileBytes {
+						beforeStr := string(existing)
+						beforeTag = hashline.FileHash(beforeStr)
+						beforeLines = hashline.SplitLines(beforeStr)
+					} else {
+						beforeTag = hashline.FileHash(string(existing))
+					}
+					if wantRaw := strings.TrimSpace(args.ExpectedTag); wantRaw != "" {
+						wantTag := strings.TrimPrefix(wantRaw, "#")
+						if !strings.EqualFold(wantTag, beforeTag) {
 							return ToolOutcome{
 								IsError: true,
-								Text:    fmt.Sprintf("expected_tag %q provided, but file %q does not exist", wantRaw, filepath.ToSlash(resolved.RelPath)),
+								Text:    fmt.Sprintf("tag mismatch for %s: expected #%s, actual #%s; re-read before overwriting", filepath.ToSlash(resolved.RelPath), wantTag, beforeTag),
 							}
 						}
-						return ToolOutcome{IsError: true, Text: readErr.Error()}
 					}
-					actualTag := hashline.FileHash(string(existing))
-					wantTag := strings.TrimPrefix(wantRaw, "#")
-					if !strings.EqualFold(wantTag, actualTag) {
+				} else if wantRaw := strings.TrimSpace(args.ExpectedTag); wantRaw != "" {
+					if errors.Is(readErr, os.ErrNotExist) {
 						return ToolOutcome{
 							IsError: true,
-							Text:    fmt.Sprintf("tag mismatch for %s: expected #%s, actual #%s; re-read before overwriting", filepath.ToSlash(resolved.RelPath), wantTag, actualTag),
+							Text:    fmt.Sprintf("expected_tag %q provided, but file %q does not exist", wantRaw, filepath.ToSlash(resolved.RelPath)),
 						}
 					}
+					return ToolOutcome{IsError: true, Text: readErr.Error()}
 				}
 
 				if deps.Checkpoints != nil {
@@ -383,6 +393,21 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					Content: args.Content,
 				}}
 
+				diffs := []hashline.FileDiff{
+					hashline.BuildFileDiff(
+						resolved.AbsPath,
+						filepath.ToSlash(resolved.RelPath),
+						beforeTag,
+						newTag,
+						beforeLines,
+						hashline.SplitLines(args.Content),
+						!existed,
+						false,
+						"",
+						hashline.DefaultDiffMaxLines,
+					),
+				}
+
 				outText := fmt.Sprintf("Wrote [%s#%s] (%d bytes, %d lines)",
 					filepath.ToSlash(resolved.RelPath), newTag, len(args.Content), countTextLines(args.Content))
 
@@ -393,6 +418,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				return ToolOutcome{
 					Text:          outText,
 					ModifiedFiles: modifiedFiles,
+					Diffs:         diffs,
 				}
 			},
 		},
@@ -514,6 +540,22 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					}
 				}
 
+				diffs := make([]hashline.FileDiff, 0, len(res.Changes))
+				for _, ch := range res.Changes {
+					diffs = append(diffs, hashline.BuildFileDiff(
+						ch.CanonicalPath,
+						ch.DisplayPath,
+						ch.OldTag,
+						ch.NewTag,
+						ch.BeforeLines,
+						ch.AfterLines,
+						false,
+						ch.Removed,
+						ch.MoveCanonical,
+						hashline.DefaultDiffMaxLines,
+					))
+				}
+
 				outText := res.Output
 				if !deps.DeferLSPToMiddleware && deps.LSP != nil && len(modFiles) > 0 && activeRoot != "" {
 					outText = appendInlineLSPDiagnostics(ctx, deps.LSP, activeRoot, modFiles, outText)
@@ -522,6 +564,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				return ToolOutcome{
 					Text:          outText,
 					ModifiedFiles: modFiles,
+					Diffs:         diffs,
 				}
 			},
 		},

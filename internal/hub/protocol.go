@@ -5,6 +5,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/auth"
 	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
@@ -58,11 +59,30 @@ type Request struct {
 	ConfigPatch *ConfigPatch   `json:"configPatch,omitempty"`
 }
 
-// Event is a compact real-time notification pushed by the Hub to attached terminals.
+// Event is a real-time notification pushed by the Hub to attached terminals.
 type Event struct {
-	Time    time.Time `json:"time"`
-	Kind    string    `json:"kind"`
-	Summary string    `json:"summary"`
+	Time        time.Time           `json:"time"`
+	Level       string              `json:"level,omitempty"`
+	Kind        string              `json:"kind"`
+	Summary     string              `json:"summary"`
+	VerboseOnly bool                `json:"verboseOnly,omitempty"`
+	Method      string              `json:"method,omitempty"`
+	Path        string              `json:"path,omitempty"`
+	StatusCode  int                 `json:"statusCode,omitempty"`
+	DurationMs  int64               `json:"durationMs,omitempty"`
+	RPCMethod   string              `json:"rpcMethod,omitempty"`
+	Tool        string              `json:"tool,omitempty"`
+	ToolStatus  string              `json:"toolStatus,omitempty"`
+	Workspace   string              `json:"workspace,omitempty"`
+	TargetPath  string              `json:"targetPath,omitempty"`
+	TargetExtra string              `json:"targetExtra,omitempty"`
+	Command     string              `json:"command,omitempty"`
+	Pattern     string              `json:"pattern,omitempty"`
+	Action      string              `json:"action,omitempty"`
+	Count       int                 `json:"count,omitempty"`
+	Error       string              `json:"error,omitempty"`
+	Diagnostics []string            `json:"diagnostics,omitempty"`
+	Diffs       []hashline.FileDiff `json:"diffs,omitempty"`
 }
 
 // Status summarizes the live state of a profile Hub.

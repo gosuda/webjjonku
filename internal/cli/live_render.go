@@ -1,0 +1,445 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/mattn/go-isatty"
+	"github.com/rs/zerolog"
+
+	"gosuda.org/webjjonku/internal/hashline"
+	"gosuda.org/webjjonku/internal/hub"
+)
+
+const (
+	ansiReset   = "\x1b[0m"
+	ansiBold    = "\x1b[1m"
+	ansiDim     = "\x1b[2m"
+	ansiRed     = "\x1b[31m"
+	ansiGreen   = "\x1b[32m"
+	ansiYellow  = "\x1b[33m"
+	ansiMagenta = "\x1b[35m"
+	ansiCyan    = "\x1b[36m"
+
+	diffCardMinRuleWidth = 64
+	maxLiveDiagLines     = 6
+)
+
+var ansiEscapeRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+// liveRenderer renders real-time Hub HTTP, tool, and oh-my-pi style file diff
+// events to a terminal using zerolog and paths relative to the launch cwd.
+type liveRenderer struct {
+	mu      sync.Mutex
+	out     io.Writer
+	baseDir string
+	verbose bool
+	color   bool
+	logger  zerolog.Logger
+}
+
+func newLiveRenderer(out io.Writer, baseDir string, verbose bool, colorOverride *bool) *liveRenderer {
+	if out == nil {
+		out = os.Stdout
+	}
+	resolvedBase := resolveRenderBaseDir(baseDir)
+	useColor := detectTerminalColor(out)
+	if colorOverride != nil {
+		useColor = *colorOverride
+	}
+
+	cw := zerolog.ConsoleWriter{
+		Out:        out,
+		TimeFormat: "15:04:05",
+		NoColor:    !useColor,
+	}
+	logger := zerolog.New(cw).With().Timestamp().Logger().Level(zerolog.DebugLevel)
+
+	return &liveRenderer{
+		out:     out,
+		baseDir: resolvedBase,
+		verbose: verbose,
+		color:   useColor,
+		logger:  logger,
+	}
+}
+
+func resolveRenderBaseDir(dir string) string {
+	d := strings.TrimSpace(dir)
+	if d == "" {
+		if wd, err := os.Getwd(); err == nil {
+			d = wd
+		}
+	}
+	if d == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(d); err == nil {
+		d = abs
+	}
+	if eval, err := filepath.EvalSymlinks(d); err == nil {
+		d = eval
+	}
+	return filepath.Clean(d)
+}
+
+func detectTerminalColor(w io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" || strings.EqualFold(os.Getenv("TERM"), "dumb") {
+		return false
+	}
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fd := f.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+}
+
+// formatRelativePath converts an absolute target path into a slash-separated path
+// relative to baseDir (either an inner relative path or ../... for siblings).
+func formatRelativePath(baseDir, target string) string {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return ""
+	}
+	if !filepath.IsAbs(target) {
+		return filepath.ToSlash(target)
+	}
+	cleanTarget := filepath.Clean(target)
+	if eval, err := filepath.EvalSymlinks(cleanTarget); err == nil {
+		cleanTarget = eval
+	}
+	if baseDir == "" {
+		return filepath.ToSlash(cleanTarget)
+	}
+	rel, err := filepath.Rel(baseDir, cleanTarget)
+	if err != nil {
+		return filepath.ToSlash(cleanTarget)
+	}
+	return filepath.ToSlash(rel)
+}
+
+// Render writes one Hub event as a structured zerolog line plus optional color diff cards.
+func (r *liveRenderer) Render(ev hub.Event) {
+	if r == nil {
+		return
+	}
+	if ev.VerboseOnly && !r.verbose {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	lvl := parseZerologLevel(ev.Level)
+
+	switch ev.Kind {
+	case "http":
+		e := r.logger.WithLevel(lvl).
+			Str("method", ev.Method).
+			Str("path", ev.Path).
+			Int("status", ev.StatusCode).
+			Int64("ms", ev.DurationMs)
+		if ev.RPCMethod != "" {
+			e = e.Str("rpc", ev.RPCMethod)
+		}
+		if ev.Error != "" {
+			e = e.Str("err", ev.Error)
+		}
+		e.Msg("http")
+
+	case "tool":
+		e := r.logger.WithLevel(lvl).
+			Str("name", ev.Tool)
+		if ev.Action != "" {
+			e = e.Str("action", ev.Action)
+		}
+		if target := r.formatEventTarget(ev); target != "" {
+			e = e.Str("target", target)
+		}
+		if ev.Count > 0 {
+			e = e.Int("count", ev.Count)
+		}
+		if ev.Pattern != "" {
+			e = e.Str("pattern", ev.Pattern)
+		}
+		if ev.Command != "" {
+			e = e.Str("cmd", ev.Command)
+		}
+		if delta := summarizeDiffDelta(ev.Diffs); delta != "" {
+			e = e.Str("delta", delta)
+		}
+		if ev.ToolStatus != "" {
+			e = e.Str("status", ev.ToolStatus)
+		}
+		e = e.Int64("ms", ev.DurationMs)
+		if ev.Error != "" {
+			e = e.Str("err", ev.Error)
+		}
+		e.Msg("tool")
+
+		for i, fd := range ev.Diffs {
+			var diags []string
+			if i == len(ev.Diffs)-1 {
+				diags = ev.Diagnostics
+			}
+			r.renderFileDiffLocked(fd, diags)
+		}
+
+	case "attach", "detach":
+		e := r.logger.WithLevel(lvl)
+		if ev.TargetExtra != "" {
+			e = e.Str("alias", ev.TargetExtra)
+		}
+		if ev.TargetPath != "" {
+			e = e.Str("path", formatRelativePath(r.baseDir, ev.TargetPath))
+		}
+		e.Msg(ev.Kind)
+
+	case "relay":
+		e := r.logger.WithLevel(lvl)
+		if ev.Error != "" {
+			e = e.Str("err", ev.Error)
+		}
+		e.Msg(ev.Summary)
+
+	default:
+		r.logger.WithLevel(lvl).
+			Str("kind", ev.Kind).
+			Msg(ev.Summary)
+	}
+}
+
+func (r *liveRenderer) formatEventTarget(ev hub.Event) string {
+	if ev.TargetPath != "" {
+		rel := formatRelativePath(r.baseDir, ev.TargetPath)
+		if ev.TargetExtra != "" {
+			if strings.HasPrefix(ev.TargetExtra, ":") {
+				return rel + ev.TargetExtra
+			}
+			return rel + " (" + ev.TargetExtra + ")"
+		}
+		return rel
+	}
+	return ev.TargetExtra
+}
+
+func (r *liveRenderer) renderFileDiffLocked(fd hashline.FileDiff, diagnostics []string) {
+	rel := formatRelativePath(r.baseDir, fd.AbsPath)
+	if rel == "" {
+		rel = fd.RelPath
+	}
+
+	var plainHeader strings.Builder
+	var styledHeader strings.Builder
+	plainHeader.WriteString("╭─ ")
+	plainHeader.WriteString(rel)
+	styledHeader.WriteString(r.paint(ansiDim, "╭─ "))
+	styledHeader.WriteString(r.paint(ansiBold+ansiCyan, rel))
+
+	if fd.MoveAbsPath != "" {
+		moveRel := formatRelativePath(r.baseDir, fd.MoveAbsPath)
+		plainHeader.WriteString(" -> ")
+		plainHeader.WriteString(moveRel)
+		styledHeader.WriteString(r.paint(ansiDim, " -> "))
+		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, moveRel))
+	}
+
+	switch {
+	case fd.Removed:
+		tagPart := " [deleted]"
+		if fd.OldTag != "" {
+			tagPart = fmt.Sprintf(" [deleted #%s]", fd.OldTag)
+		}
+		plainHeader.WriteString(tagPart)
+		styledHeader.WriteString(r.paint(ansiRed, tagPart))
+	case fd.Created:
+		tagPart := " [new]"
+		if fd.NewTag != "" {
+			tagPart = fmt.Sprintf(" [new #%s]", fd.NewTag)
+		}
+		plainHeader.WriteString(tagPart)
+		styledHeader.WriteString(r.paint(ansiGreen, tagPart))
+	case fd.OldTag != "" && fd.NewTag != "" && fd.OldTag != fd.NewTag:
+		tagPart := fmt.Sprintf(" [#%s -> #%s]", fd.OldTag, fd.NewTag)
+		plainHeader.WriteString(tagPart)
+		styledHeader.WriteString(r.paint(ansiYellow, tagPart))
+	case fd.NewTag != "":
+		tagPart := fmt.Sprintf(" [#%s]", fd.NewTag)
+		plainHeader.WriteString(tagPart)
+		styledHeader.WriteString(r.paint(ansiYellow, tagPart))
+	}
+
+	deltaPlain, deltaStyled := r.formatCardDelta(fd.Added, fd.Deleted)
+	if deltaPlain != "" {
+		plainHeader.WriteByte(' ')
+		plainHeader.WriteString(deltaPlain)
+		styledHeader.WriteByte(' ')
+		styledHeader.WriteString(deltaStyled)
+	}
+
+	rulePad := diffCardMinRuleWidth - utf8.RuneCountInString(plainHeader.String()) - 1
+	if rulePad < 3 {
+		rulePad = 3
+	}
+	fmt.Fprintf(r.out, "%s %s\n", styledHeader.String(), r.paint(ansiDim, strings.Repeat("─", rulePad)))
+
+	gutterWidth := maxDiffLineDigits(fd.Hunks)
+	if gutterWidth < 4 {
+		gutterWidth = 4
+	}
+
+	bar := r.paint(ansiDim, "│")
+	for hi, h := range fd.Hunks {
+		if hi > 0 {
+			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, strings.Repeat(" ", gutterWidth)+" ..."))
+		}
+		if h.Context != "" || len(fd.Hunks) > 1 {
+			hunkHdr := fmt.Sprintf("@@ %d", h.StartLine)
+			if h.Context != "" {
+				hunkHdr += " · " + sanitizeTerminalText(h.Context)
+			}
+			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiMagenta, hunkHdr))
+		}
+		for _, ln := range h.Lines {
+			num := ln.NewLine
+			if ln.Kind == hashline.DiffDelete {
+				num = ln.OldLine
+			}
+			numStr := fmt.Sprintf("%*d", gutterWidth, num)
+			cleanText := sanitizeTerminalText(ln.Text)
+			switch ln.Kind {
+			case hashline.DiffDelete:
+				fmt.Fprintf(r.out, "%s %s %s\n", bar, r.paint(ansiDim, numStr), r.paint(ansiRed, "- "+cleanText))
+			case hashline.DiffInsert:
+				fmt.Fprintf(r.out, "%s %s %s\n", bar, r.paint(ansiDim, numStr), r.paint(ansiGreen, "+ "+cleanText))
+			default:
+				fmt.Fprintf(r.out, "%s %s %s\n", bar, r.paint(ansiDim, numStr), r.paint(ansiDim, "  "+cleanText))
+			}
+		}
+	}
+
+	if fd.Truncated > 0 {
+		msg := fmt.Sprintf("%s ... (+%d more lines)", strings.Repeat(" ", gutterWidth), fd.Truncated)
+		fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, msg))
+	}
+
+	if len(diagnostics) > 0 {
+		show := min(len(diagnostics), maxLiveDiagLines)
+		for i := 0; i < show; i++ {
+			diagText := sanitizeTerminalText(diagnostics[i])
+			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiYellow, "! "+diagText))
+		}
+		if len(diagnostics) > show {
+			more := fmt.Sprintf("... (+%d more diagnostics)", len(diagnostics)-show)
+			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, more))
+		}
+		footer := fmt.Sprintf("╰─ lsp: %d diagnostic(s) ", len(diagnostics))
+		footPad := diffCardMinRuleWidth - utf8.RuneCountInString(footer)
+		if footPad < 3 {
+			footPad = 3
+		}
+		fmt.Fprintf(r.out, "%s%s\n", r.paint(ansiYellow, footer), r.paint(ansiDim, strings.Repeat("─", footPad)))
+		return
+	}
+
+	fmt.Fprintf(r.out, "%s\n", r.paint(ansiDim, "╰"+strings.Repeat("─", diffCardMinRuleWidth)))
+}
+
+func (r *liveRenderer) formatCardDelta(added, deleted int) (plain, styled string) {
+	switch {
+	case added > 0 && deleted > 0:
+		plain = fmt.Sprintf("(+%d -%d)", added, deleted)
+		styled = r.paint(ansiDim, "(") + r.paint(ansiGreen, fmt.Sprintf("+%d", added)) + " " + r.paint(ansiRed, fmt.Sprintf("-%d", deleted)) + r.paint(ansiDim, ")")
+	case added > 0:
+		plain = fmt.Sprintf("(+%d)", added)
+		styled = r.paint(ansiDim, "(") + r.paint(ansiGreen, fmt.Sprintf("+%d", added)) + r.paint(ansiDim, ")")
+	case deleted > 0:
+		plain = fmt.Sprintf("(-%d)", deleted)
+		styled = r.paint(ansiDim, "(") + r.paint(ansiRed, fmt.Sprintf("-%d", deleted)) + r.paint(ansiDim, ")")
+	}
+	return plain, styled
+}
+
+func (r *liveRenderer) paint(code, text string) string {
+	if !r.color || code == "" {
+		return text
+	}
+	return code + text + ansiReset
+}
+
+func parseZerologLevel(raw string) zerolog.Level {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "error":
+		return zerolog.ErrorLevel
+	case "warn", "warning":
+		return zerolog.WarnLevel
+	case "debug":
+		return zerolog.DebugLevel
+	default:
+		return zerolog.InfoLevel
+	}
+}
+
+func summarizeDiffDelta(diffs []hashline.FileDiff) string {
+	if len(diffs) == 0 {
+		return ""
+	}
+	added := 0
+	deleted := 0
+	removedFiles := 0
+	movedFiles := 0
+	for _, d := range diffs {
+		added += d.Added
+		deleted += d.Deleted
+		if d.Removed {
+			removedFiles++
+		}
+		if d.MoveAbsPath != "" {
+			movedFiles++
+		}
+	}
+	var parts []string
+	if added > 0 || deleted > 0 {
+		parts = append(parts, fmt.Sprintf("+%d -%d", added, deleted))
+	}
+	if movedFiles > 0 {
+		parts = append(parts, fmt.Sprintf("moved=%d", movedFiles))
+	}
+	if removedFiles > 0 {
+		parts = append(parts, fmt.Sprintf("removed=%d", removedFiles))
+	}
+	return strings.Join(parts, " ")
+}
+
+func maxDiffLineDigits(hunks []hashline.DiffHunk) int {
+	maxLine := 0
+	for _, h := range hunks {
+		for _, ln := range h.Lines {
+			if ln.OldLine > maxLine {
+				maxLine = ln.OldLine
+			}
+			if ln.NewLine > maxLine {
+				maxLine = ln.NewLine
+			}
+		}
+	}
+	if maxLine <= 0 {
+		return 1
+	}
+	return len(strconv.Itoa(maxLine))
+}
+
+func sanitizeTerminalText(s string) string {
+	s = ansiEscapeRE.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\t", "    ")
+	return s
+}
