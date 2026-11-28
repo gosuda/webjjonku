@@ -51,19 +51,20 @@ func (e *TagMismatchError) Unwrap() error {
 }
 
 type stagedSection struct {
-	displayPath string
-	canonical   string
-	moveDest    string
-	moveDisplay string
-	created     bool
-	removed     bool
-	changed     bool
-	beforeLines []string
-	afterLines  []string
-	afterRaw    string
-	oldTag      string
-	newTag      string
-	warnings    []string
+	displayPath       string
+	canonical         string
+	moveDest          string
+	moveDisplay       string
+	created           bool
+	removed           bool
+	changed           bool
+	beforeLines       []string
+	afterLines        []string
+	afterRaw          string
+	oldTag            string
+	newTag            string
+	warnings          []string
+	replacedSummaries []string
 }
 
 type virtualFile struct {
@@ -260,18 +261,24 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 			changed := afterRaw != rawText || moveDestCanonical != "" || hasRem
 			newTag := FileHash(afterRaw)
 
+			repSummaries := buildReplacedBoundarySummaries(tf.lines, rec.ops)
+			boundWarns := checkBoundaryWarnings(canonical, tf.normalized, tf.lines, afterRaw, rec.ops)
+			allWarnings = append(allWarnings, boundWarns...)
+
 			staged = append(staged, stagedSection{
-				displayPath: sec.Path,
-				canonical:   canonical,
-				moveDest:    moveDestCanonical,
-				moveDisplay: moveDisplay,
-				removed:     hasRem,
-				changed:     changed,
-				beforeLines: tf.lines,
-				afterLines:  rec.afterLines,
-				afterRaw:    afterRaw,
-				oldTag:      actualTag,
-				newTag:      newTag,
+				displayPath:       sec.Path,
+				canonical:         canonical,
+				moveDest:          moveDestCanonical,
+				moveDisplay:       moveDisplay,
+				removed:           hasRem,
+				changed:           changed,
+				beforeLines:       tf.lines,
+				afterLines:        rec.afterLines,
+				afterRaw:          afterRaw,
+				oldTag:            actualTag,
+				newTag:            newTag,
+				warnings:          boundWarns,
+				replacedSummaries: repSummaries,
 			})
 			updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
 			continue
@@ -324,18 +331,24 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		changed := afterRaw != rawText || moveDestCanonical != "" || hasRem
 		newTag := FileHash(afterRaw)
 
+		repSummaries := buildReplacedBoundarySummaries(tf.lines, resolved)
+		boundWarns := checkBoundaryWarnings(canonical, tf.normalized, tf.lines, afterRaw, resolved)
+		allWarnings = append(allWarnings, boundWarns...)
+
 		staged = append(staged, stagedSection{
-			displayPath: sec.Path,
-			canonical:   canonical,
-			moveDest:    moveDestCanonical,
-			moveDisplay: moveDisplay,
-			removed:     hasRem,
-			changed:     changed,
-			beforeLines: tf.lines,
-			afterLines:  afterLines,
-			afterRaw:    afterRaw,
-			oldTag:      actualTag,
-			newTag:      newTag,
+			displayPath:       sec.Path,
+			canonical:         canonical,
+			moveDest:          moveDestCanonical,
+			moveDisplay:       moveDisplay,
+			removed:           hasRem,
+			changed:           changed,
+			beforeLines:       tf.lines,
+			afterLines:        afterLines,
+			afterRaw:          afterRaw,
+			oldTag:            actualTag,
+			newTag:            newTag,
+			warnings:          boundWarns,
+			replacedSummaries: repSummaries,
 		})
 		updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
 	}
@@ -434,7 +447,20 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		}
 
 		preview := BuildCompactDiffPreview(st.displayPath, st.newTag, st.moveDisplay, st.beforeLines, st.afterLines)
-		outParts = append(outParts, preview)
+		sectionOut := preview
+		if len(st.replacedSummaries) > 0 || len(st.warnings) > 0 {
+			var extra strings.Builder
+			for _, sum := range st.replacedSummaries {
+				extra.WriteByte('\n')
+				extra.WriteString(sum)
+			}
+			for _, w := range st.warnings {
+				extra.WriteByte('\n')
+				extra.WriteString(w)
+			}
+			sectionOut = insertAfterPreviewHeader(preview, st.moveDisplay != "", extra.String())
+		}
+		outParts = append(outParts, sectionOut)
 
 		res.Changes = append(res.Changes, FileChange{
 			DisplayPath:   st.displayPath,
@@ -991,8 +1017,225 @@ func (s *EditStore) formatUnseenReveal(canonical, displayPath, tag, rawText stri
 	} else {
 		s.RecordSnapshot(canonical, rawText, shown)
 	}
+	if shiftDelta, ok := s.detectUniformUnseenShift(canonical, lines, shown); ok && shiftDelta != 0 {
+		fmt.Fprintf(&b, "Hint: lines shifted by %+d since a prior snapshot; retry directly using the line numbers above without calling read_file.\n", shiftDelta)
+	}
 	b.WriteString("These lines have been recorded as seen; retry the edit if they match your intent.")
 	return b.String(), slices.Clone(shown), false
+}
+
+func (s *EditStore) detectUniformUnseenShift(canonical string, currentLines []string, shown []int) (int, bool) {
+	if len(shown) == 0 {
+		return 0, false
+	}
+	retained := s.retainedVersions(canonical)
+	for i := len(retained) - 1; i >= 0; i-- {
+		prev := retained[i]
+		if len(prev.Lines) == 0 || slices.Equal(prev.Lines, currentLines) {
+			continue
+		}
+		revMap := BuildReverseLineMap(prev.Lines, currentLines)
+		first := true
+		var delta int
+		matched := 0
+		for _, ln := range shown {
+			prevLn, ok := revMap[ln]
+			if !ok {
+				continue
+			}
+			d := ln - prevLn
+			if first {
+				delta = d
+				first = false
+			} else if d != delta {
+				matched = 0
+				break
+			}
+			matched++
+		}
+		if matched > 0 && delta != 0 {
+			return delta, true
+		}
+	}
+	return 0, false
+}
+
+const (
+	maxReplacedSummaryLines = 8
+	maxBoundarySnippetRunes = 60
+)
+
+func buildReplacedBoundarySummaries(beforeLines []string, ops []resolvedOp) []string {
+	var out []string
+	omitted := 0
+	for _, r := range ops {
+		if !r.hasRange || r.start < 1 || r.end > len(beforeLines) || r.end < r.start {
+			continue
+		}
+		if len(out) >= maxReplacedSummaryLines {
+			omitted++
+			continue
+		}
+		first := compactBoundarySnippet(beforeLines[r.start-1])
+		if r.start == r.end {
+			out = append(out, fmt.Sprintf("- replaced %d: %q", r.start, first))
+			continue
+		}
+		last := compactBoundarySnippet(beforeLines[r.end-1])
+		out = append(out, fmt.Sprintf("- replaced %d..%d (%d: %q .. %d: %q)", r.start, r.end, r.start, first, r.end, last))
+	}
+	if omitted > 0 {
+		out = append(out, fmt.Sprintf("- (... +%d more replaced ranges)", omitted))
+	}
+	return out
+}
+
+func compactBoundarySnippet(line string) string {
+	s := strings.TrimSpace(line)
+	if utf8.RuneCountInString(s) <= maxBoundarySnippetRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxBoundarySnippetRunes-3 {
+			return s[:i] + "..."
+		}
+		count++
+	}
+	return s
+}
+
+func checkBoundaryWarnings(canonical, beforeNorm string, beforeLines []string, afterRaw string, ops []resolvedOp) []string {
+	afterNorm := parseTextFormat(afterRaw).normalized
+	wasClean := ParsesCleanly(canonical, beforeNorm)
+	isClean := ParsesCleanly(canonical, afterNorm)
+
+	var warns []string
+	var suspectBoundary string
+	for _, r := range ops {
+		if !r.hasRange || r.start < 1 || r.end > len(beforeLines) || r.end < r.start {
+			continue
+		}
+		if r.op.Kind != OpPutRange && r.op.Kind != OpPutBlock {
+			continue
+		}
+		endLine := strings.TrimSpace(beforeLines[r.end-1])
+		if !looksLikeStructuralBoundary(endLine) {
+			continue
+		}
+		oldPar, oldBrace, oldBrack := delimiterBalanceLines(beforeLines[r.start-1 : r.end])
+		newPar, newBrace, newBrack := delimiterBalanceLines(r.op.Lines)
+		if oldPar != newPar || oldBrace != newBrace || oldBrack != newBrack {
+			if suspectBoundary == "" {
+				suspectBoundary = fmt.Sprintf("inclusive end line %d (%q)", r.end, compactBoundarySnippet(endLine))
+			}
+		}
+	}
+
+	if wasClean && !isClean {
+		if suspectBoundary != "" {
+			warns = append(warns, fmt.Sprintf("[BOUNDARY WARNING: edit broke syntax/delimiter balance; check %s]", suspectBoundary))
+		} else {
+			warns = append(warns, "[BOUNDARY WARNING: edit broke syntax cleanliness; verify inclusive end lines]")
+		}
+	} else if !wasClean && suspectBoundary != "" {
+		warns = append(warns, fmt.Sprintf("[BOUNDARY WARNING: delimiter balance changed around %s; verify inclusive end line]", suspectBoundary))
+	}
+	return warns
+}
+
+func looksLikeStructuralBoundary(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	switch trimmed {
+	case ")", "}", "]", "),", "},", "],", ");", "};", "];":
+		return true
+	}
+	last := trimmed[len(trimmed)-1]
+	return last == '{' || last == '}' || last == ')' || last == '(' || last == '[' || last == ']'
+}
+
+func delimiterBalanceLines(lines []string) (paren, brace, bracket int) {
+	for _, line := range lines {
+		inSingle := false
+		inDouble := false
+		inBacktick := false
+		escaped := false
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if inDouble {
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == '"' {
+					inDouble = false
+				}
+				continue
+			}
+			if inSingle {
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == '\'' {
+					inSingle = false
+				}
+				continue
+			}
+			if inBacktick {
+				if c == '`' {
+					inBacktick = false
+				}
+				continue
+			}
+			if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+				break
+			}
+			switch c {
+			case '"':
+				inDouble = true
+			case '\'':
+				inSingle = true
+			case '`':
+				inBacktick = true
+			case '(':
+				paren++
+			case ')':
+				paren--
+			case '{':
+				brace++
+			case '}':
+				brace--
+			case '[':
+				bracket++
+			case ']':
+				bracket--
+			}
+		}
+	}
+	return paren, brace, bracket
+}
+
+func insertAfterPreviewHeader(preview string, hasMoveLine bool, extra string) string {
+	if extra == "" {
+		return preview
+	}
+	linesToSkip := 1
+	if hasMoveLine {
+		linesToSkip = 2
+	}
+	pos := 0
+	for i := 0; i < linesToSkip; i++ {
+		nl := strings.IndexByte(preview[pos:], '\n')
+		if nl < 0 {
+			return preview + extra
+		}
+		pos += nl + 1
+	}
+	// Insert right before the trailing newline of the header line(s).
+	return preview[:pos-1] + extra + preview[pos-1:]
 }
 
 func (s *EditStore) buildMismatchError(

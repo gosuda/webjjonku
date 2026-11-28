@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"gosuda.org/webjjonku/internal/gitops"
 	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/lsp"
 	"gosuda.org/webjjonku/internal/search"
@@ -19,12 +20,50 @@ import (
 
 // confinedFileIO implements hashline.FileIO strictly through workspace.Manager and pooled *os.Root handles.
 type confinedFileIO struct {
-	manager    *workspace.Manager
-	allowShell bool
+	manager     *workspace.Manager
+	allowShell  bool
+	checkpoints *gitops.CheckpointManager
+	ctx         context.Context
+	recordedCP  map[string]bool
 }
 
 func newConfinedFileIO(m *workspace.Manager, allowShell bool) *confinedFileIO {
 	return &confinedFileIO{manager: m, allowShell: allowShell}
+}
+
+func newConfinedFileIOWithCheckpoints(ctx context.Context, m *workspace.Manager, allowShell bool, cp *gitops.CheckpointManager) *confinedFileIO {
+	return &confinedFileIO{
+		manager:     m,
+		allowShell:  allowShell,
+		checkpoints: cp,
+		ctx:         ctx,
+		recordedCP:  make(map[string]bool),
+	}
+}
+
+func (f *confinedFileIO) recordPreMutation(resolved workspace.ResolvedPath) {
+	if f == nil || f.checkpoints == nil {
+		return
+	}
+	cpRoot := resolved.Root
+	if subRepo, ok := findEnclosingGitRepo(resolved.AbsPath, resolved.Root); ok {
+		cpRoot = subRepo
+	}
+	if cpRoot == "" {
+		return
+	}
+	if f.recordedCP != nil {
+		if f.recordedCP[cpRoot] {
+			return
+		}
+		f.recordedCP[cpRoot] = true
+	}
+	ctx := f.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	gitCtx := gitops.ContextWithEnv(ctx, f.manager.EnvForPath(cpRoot))
+	_ = f.checkpoints.RecordPreMutation(gitCtx, cpRoot)
 }
 
 func (f *confinedFileIO) ResolveCanonical(path string) (string, error) {
@@ -60,6 +99,7 @@ func (f *confinedFileIO) WriteFileAtomic(canonical string, data []byte) error {
 	if err := f.manager.CheckWriteAllowed(resolved.RelPath, f.allowShell); err != nil {
 		return err
 	}
+	f.recordPreMutation(resolved)
 	root, err := f.manager.OpenRoot(resolved.Root)
 	if err != nil {
 		return err
@@ -81,6 +121,7 @@ func (f *confinedFileIO) RemoveFile(canonical string) error {
 	if err := f.manager.CheckWriteAllowed(resolved.RelPath, f.allowShell); err != nil {
 		return err
 	}
+	f.recordPreMutation(resolved)
 	root, err := f.manager.OpenRoot(resolved.Root)
 	if err != nil {
 		return err
@@ -388,7 +429,11 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				}
 
 				if deps.Checkpoints != nil {
-					_ = deps.Checkpoints.RecordPreMutation(ctx, resolved.Root)
+					cpRoot := resolved.Root
+					if subRepo, ok := findEnclosingGitRepo(resolved.AbsPath, resolved.Root); ok {
+						cpRoot = subRepo
+					}
+					_ = deps.Checkpoints.RecordPreMutation(ctx, cpRoot)
 				}
 
 				if err := fileIO.WriteFileAtomic(resolved.AbsPath, []byte(writeContent)); err != nil {
@@ -490,7 +535,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					_ = deps.Checkpoints.RecordPreMutation(ctx, activeRoot)
 				}
 
-				fileIO := newConfinedFileIO(deps.Workspace, cfg.AllowShell)
+				fileIO := newConfinedFileIOWithCheckpoints(ctx, deps.Workspace, cfg.AllowShell, deps.Checkpoints)
 				var applyOpts hashline.ApplyOptions
 				if deps.Vault != nil {
 					applyOpts.Unmask = deps.Vault.UnmaskStrict
@@ -845,14 +890,15 @@ func isInternalEditError(ctx context.Context, err error) bool {
 func appendInlineLSPDiagnostics(ctx context.Context, pool *lsp.Pool, root string, files []ModifiedFile, baseText string) string {
 	var diagBuilder strings.Builder
 	for _, mf := range files {
-		diags, err := pool.PostEditDiagnostics(ctx, root, mf.AbsPath, mf.Content)
+		lspRoot := lsp.ResolveProjectRoot(mf.AbsPath, root)
+		diags, err := pool.PostEditDiagnostics(ctx, lspRoot, mf.AbsPath, mf.Content)
 		if err != nil || len(diags) == 0 {
 			continue
 		}
 		for _, d := range diags {
-			rel := d.RelPath
+			rel := mf.RelPath
 			if rel == "" {
-				rel = mf.RelPath
+				rel = d.RelPath
 			}
 			diagBuilder.WriteString("\n" + lsp.FormatDiagnostic(d, rel))
 		}

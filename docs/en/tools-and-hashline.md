@@ -27,9 +27,9 @@ This reference documents the MCP wire contract, all 32 native tools (Categories 
 ### Category B: File operations and search (8 tools)
 
 6. `read_file`: Reads workspace files or `artifact://N` logs with inline selectors (`:N`, `:A-B`, `:A+N`, `:-N`, `:A-B,C-D`, `:raw`), folding on 100+ line files, `[PATH#4HEX]` tags, and duplicate-read caching (`force=true` to re-emit).
-7. `batch_read`: Runs up to 16 parallel `read`, `grep`, and `glob` sub-requests with deduplication.
-8. `write_file`: Atomically writes files via `*os.Root` with optional `expected_tag` guard and inline post-edit LSP diagnostics.
-9. `edit`: Applies Hashline v2 patches (`PUT`, `CUT`, `@name` registers, `REM`, `MV`) with Myers stale-tag recovery and inline post-edit LSP diagnostics.
+7. `batch_read`: Runs up to 16 parallel `read`, `grep`, and `glob` sub-requests with deduplication, fair water-filling per-item budget quotas, and deferred read-cache/provenance commits (truncated reads never poison the duplicate-read cache).
+8. `write_file`: Atomically writes files via `*os.Root` with optional `expected_tag` guard, NUL byte rejection, edit-boundary reversible secret restoration, and protected inline post-edit LSP diagnostics.
+9. `edit`: Applies Hashline v2 patches (`PUT`, `CUT`, `@name` registers, `REM`, `MV`, `[PATH#NEW]`) with replaced-boundary summaries, delimiter/syntax balance warnings, Myers stale-tag recovery, and protected inline post-edit LSP diagnostics.
 10. `list_directory`: Lists directory entries with type and size metadata.
 11. `tree`: Bounded recursive ASCII directory tree.
 12. `glob`: `doublestar/v4` file matching sorted by mtime descending.

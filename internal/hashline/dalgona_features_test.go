@@ -212,3 +212,83 @@ func TestNewFileRejectsExistingFileAndInvalidOps(t *testing.T) {
 		t.Fatalf("recreated content = %q, want %q", after2, "recreated\n")
 	}
 }
+
+func TestReplacedBoundarySummaryBalanceWarningAndStructBlock(t *testing.T) {
+	t.Parallel()
+
+	src := strings.Join([]string{
+		"package demo",
+		"",
+		"import (",
+		"\t\"fmt\"",
+		"\t\"os\"",
+		")",
+		"",
+		"type Config struct {",
+		"\tHost string",
+		"\tPort int",
+		"}",
+		"",
+		"func Run() { fmt.Println(os.Args) }",
+		"",
+	}, "\n")
+
+	fs := newMemFileIO(map[string]string{"app.go": src})
+	store := NewEditStore()
+	tag := store.RecordSnapshot("/app.go", src, nil)
+
+	// 1. Inclusive end-line off-by-one: dropping line 6 ')' emits both - replaced summary and BOUNDARY WARNING.
+	badPatch := "[app.go#" + tag + "]\nPUT 4.=6:\n+\t\"fmt\"\n+\t\"strings\"\n"
+	res, err := store.Apply(context.Background(), badPatch, fs)
+	if err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if !strings.Contains(res.Output, `- replaced 4..6 (4: "\"fmt\"" .. 6: ")")`) {
+		t.Fatalf("missing replaced boundary summary in output:\n%s", res.Output)
+	}
+	if !strings.Contains(res.Output, "[BOUNDARY WARNING:") {
+		t.Fatalf("missing BOUNDARY WARNING when dropping closing ')':\n%s", res.Output)
+	}
+
+	// 2. PUT N*: replaces entire Go struct TypeSpec/GenDecl cleanly without off-by-one.
+	fs2 := newMemFileIO(map[string]string{"app.go": src})
+	store2 := NewEditStore()
+	tag2 := store2.RecordSnapshot("/app.go", src, nil)
+	blockPatch := "[app.go#" + tag2 + "]\nPUT 8*:\n+type Config struct {\n+\tHost string\n+\tPort int\n+\tTLS  bool\n+}\n"
+	res2, err := store2.Apply(context.Background(), blockPatch, fs2)
+	if err != nil {
+		t.Fatalf("PUT 8*: failed: %v", err)
+	}
+	if strings.Contains(res2.Output, "[BOUNDARY WARNING:") {
+		t.Fatalf("clean struct replacement should not emit BOUNDARY WARNING:\n%s", res2.Output)
+	}
+	got2, _ := fs2.get("app.go")
+	if !strings.Contains(got2, "TLS  bool") || !strings.Contains(got2, "func Run()") {
+		t.Fatalf("struct block edit corrupted file:\n%s", got2)
+	}
+}
+
+func TestUnseenRevealIncludesShiftHintAfterEarlierEdit(t *testing.T) {
+	t.Parallel()
+
+	orig := "line1\nline2\nline3\nline4\nline5\nline6\n"
+	fs := newMemFileIO(map[string]string{"shift.txt": orig})
+	store := NewEditStore()
+	tag := store.RecordSnapshot("/shift.txt", orig, nil)
+
+	// Edit line 1 inserting 2 extra lines -> lines 2..6 shift down by +2 and become unseen.
+	res1, err := store.Apply(context.Background(), "[shift.txt#"+tag+"]\nPUT 1:\n+new1a\n+new1b\n+new1c\n", fs)
+	if err != nil {
+		t.Fatalf("first edit failed: %v", err)
+	}
+	tag2 := res1.SectionTags["/shift.txt"]
+
+	// Editing shifted line 8 triggers UnseenLinesError with +2 shift hint and inline reveal.
+	_, err = store.Apply(context.Background(), "[shift.txt#"+tag2+"]\nPUT 8:\n+edited\n", fs)
+	if !errors.Is(err, ErrUnseenLines) {
+		t.Fatalf("expected ErrUnseenLines, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "shifted by +2") {
+		t.Fatalf("expected uniform shift hint (+2) in unseen error:\n%s", err.Error())
+	}
+}

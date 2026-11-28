@@ -84,10 +84,11 @@ func resolveGoBlock(filename string, lines []string, startLine int) (int, error)
 
 func isGoBlockNode(n ast.Node) bool {
 	switch n.(type) {
-	case *ast.FuncDecl, *ast.GenDecl, *ast.TypeSpec, *ast.BlockStmt,
-		*ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt,
-		*ast.TypeSwitchStmt, *ast.SelectStmt, *ast.CaseClause,
-		*ast.CommClause, *ast.CompositeLit, *ast.FuncLit:
+	case *ast.FuncDecl, *ast.GenDecl, *ast.TypeSpec, *ast.StructType,
+		*ast.InterfaceType, *ast.BlockStmt, *ast.IfStmt, *ast.ForStmt,
+		*ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt,
+		*ast.SelectStmt, *ast.CaseClause, *ast.CommClause,
+		*ast.CompositeLit, *ast.KeyValueExpr, *ast.FuncLit:
 		return true
 	default:
 		return false

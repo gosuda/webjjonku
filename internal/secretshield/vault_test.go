@@ -139,3 +139,47 @@ func TestVaultMaskJSONValueURLAndSecretKeys(t *testing.T) {
 		t.Fatalf("urlLine pass 2 not idempotent: (%q, %d)", u2, un2)
 	}
 }
+
+func TestSecretShieldSkipsCodeExprsAndTestMockSlugsButKeepsRealSecrets(t *testing.T) {
+	t.Parallel()
+
+	// Source code assignments and test mock fixtures MUST NOT be over-masked.
+	cleanLines := []string{
+		`	token = s.lease.token`,
+		`	secret := cfg.Auth.Secret`,
+		`	api_key = getAPIKey(ctx)`,
+		`	password = &cfg.Password`,
+		`	token: string`,
+		`	"access_token": "cli-test-token",`,
+		`	"api_key": "mock-access-token",`,
+		`	"client_secret": "fake_secret_value_1",`,
+	}
+	for _, line := range cleanLines {
+		masked, n := secretshield.MaskString(line)
+		if n != 0 || masked != line {
+			t.Fatalf("false positive on code/mock line %q: got (%q, %d)", line, masked, n)
+		}
+	}
+
+	// Real secrets and high-confidence prefixes MUST STILL be strictly masked.
+	ghTok := "ghp_" + strings.Repeat("1234abcd", 4) + "wxyz1234"
+	stripeTok := "sk_" + "test_" + strings.Repeat("9aB2", 6)
+	mustMask := []struct {
+		line   string
+		secret string
+	}{
+		{`DB_PASSWORD=realProdPassword99`, `realProdPassword99`},
+		{`"CLIENT_SECRET": "opaque_secret_val_42",`, `opaque_secret_val_42`},
+		{`token := "realHardcodedSecret99"`, `realHardcodedSecret99`},
+		{`"access_token": "` + ghTok + `"`, ghTok},
+		{`STRIPE_KEY="` + stripeTok + `"`, stripeTok},
+		{`API_KEY="test_a1b2c3d4e5f6g7h8"`, `test_a1b2c3d4e5f6g7h8`},
+	}
+	v := secretshield.NewVault()
+	for _, tc := range mustMask {
+		masked, n := v.MaskString(tc.line)
+		if n == 0 || strings.Contains(masked, tc.secret) {
+			t.Fatalf("failed to mask real secret in %q: got (%q, %d)", tc.line, masked, n)
+		}
+	}
+}

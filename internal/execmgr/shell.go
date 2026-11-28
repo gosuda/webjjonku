@@ -15,9 +15,9 @@ const (
 	// MinYieldMS is the minimum allowed single-call yield duration in milliseconds.
 	MinYieldMS = 250
 	// MaxYieldMS is the strict upper yield ceiling in milliseconds (prevents 504 timeouts).
-	MaxYieldMS = 25000
-	// DefaultExecYieldMS is the default yield duration for exec_command.
-	DefaultExecYieldMS = 10000
+	MaxYieldMS = 30000
+	// DefaultExecYieldMS is the default yield duration for exec_command (30s).
+	DefaultExecYieldMS = 30000
 	// DefaultWriteYieldMS is the default yield duration for write_stdin with non-empty chars.
 	DefaultWriteYieldMS = 250
 	// DefaultPollYieldMS is the default yield duration for write_stdin polling (empty chars).

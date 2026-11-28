@@ -78,6 +78,7 @@ PUT >$ @helper
 ## 3. Rules that prevent parse and validation failures
 
 - Do not partially overlap two range edits (`PUT` / `CUT`) in the same section.
+- Prefer `PUT N*:` over `PUT N.=M:` whenever replacing a complete syntactic block (`func`, `import (...)`, `if`/`for`/`switch`, `struct`, `interface`, indented Python/YAML blocks, or Markdown sections) so you never accidentally drop a closing `)` or `}` on inclusive end line `M`.
 - Use named `@name` registers whenever you perform more than one `CUT` before pasting, or when moving code across separate `edit` calls (named registers persist after a successful call; the anonymous buffer is cleared per call).
 - Use `write_file` for standalone new files or intentional full-file rewrites, or `[PATH#NEW]` inside `edit` when creating a file alongside existing-file edits (or pasting a `CUT @name` register into a new file).
 - Preserve indentation exactly after the leading `+` (tabs vs spaces). `edit` preserves each existing line's original LF or CRLF line ending and rejects files or patches containing NUL bytes.
@@ -85,6 +86,6 @@ PUT >$ @helper
 
 ## 4. Handle errors and verify without re-reading
 
-- **Unseen lines error**: If you reference lines that were not yet observed in `read_file` or `grep`, `edit` reveals up to 40 unseen lines inline (when lines are at most 512 columns wide) and marks them seen so you can retry immediately without an extra `read_file` call.
+- **Unseen lines error**: If you reference lines that were not yet observed in `read_file` or `grep` (including lines shifted down by an earlier edit), `edit` reveals up to 40 unseen lines inline (when lines are at most 512 columns wide), prints any uniform shift offset, and marks them seen so you can retry immediately without an extra `read_file` call.
 - **Tag mismatch / stale tag**: When a file changed since `#4HEX`, Hashline v2 automatically attempts Myers diff recovery guarded by 5 mislanding checks (adjacent context, uniform offset, enclosing syntax context, unshifted mislanding, syntax regression). If recovery fails closed, the error returns the current `[PATH#ACTUAL]` and `+/-2` lines around your anchors.
-- **Verification**: NEVER call `read_file` solely to verify a successful edit. Inspect the returned `[PATH#NEWTAG]`, compact diff preview, and inline LSP diagnostics directly, fix any new diagnostics immediately, and run `show_diff` once after completing the related change set.
+- **Verification**: NEVER call `read_file` solely to verify a successful edit. Inspect the returned `[PATH#NEWTAG]`, the `- replaced N..M (...)` boundary summary (confirming no unintended fields or closing delimiters were dropped), any `[BOUNDARY WARNING]`, and `<lsp_diagnostics>` directly, fix any issues immediately, and run `show_diff` once after completing the related change set.

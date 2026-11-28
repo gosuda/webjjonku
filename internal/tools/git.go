@@ -4,17 +4,73 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/gitops"
 )
 
+// findEnclosingGitRepo walks upward from absPath to rootBoundary (inclusive,
+// never escaping above rootBoundary) and returns the nearest directory that
+// contains a .git directory or worktree file.
+func findEnclosingGitRepo(absPath, rootBoundary string) (string, bool) {
+	if strings.TrimSpace(absPath) == "" {
+		return "", false
+	}
+	target := filepath.Clean(absPath)
+	bound := ""
+	if strings.TrimSpace(rootBoundary) != "" {
+		bound = filepath.Clean(rootBoundary)
+		rel, err := filepath.Rel(bound, target)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", false
+		}
+	}
+
+	dir := target
+	if info, err := os.Stat(target); err != nil || !info.IsDir() {
+		dir = filepath.Dir(target)
+	}
+
+	for {
+		if bound != "" {
+			rel, err := filepath.Rel(bound, dir)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return "", false
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir, true
+		}
+		if bound != "" && dir == bound {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return "", false
+}
+
 func resolveGitWorkdirAndFilter(deps *Deps, workspaceAlias, rawPath string) (workdir, pathFilter string, err error) {
 	if strings.TrimSpace(rawPath) != "" {
 		resolved, rErr := deps.Workspace.ResolvePathInWorkspace(workspaceAlias, rawPath)
 		if rErr != nil {
 			return "", "", rErr
+		}
+		if repoRoot, ok := findEnclosingGitRepo(resolved.AbsPath, resolved.Root); ok {
+			rel, relErr := filepath.Rel(repoRoot, resolved.AbsPath)
+			if relErr == nil {
+				rel = filepath.ToSlash(rel)
+				if rel == "." {
+					rel = ""
+				}
+				return repoRoot, rel, nil
+			}
 		}
 		return resolved.Root, resolved.RelPath, nil
 	}
@@ -201,6 +257,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"workspace": map[string]any{"type": "string"},
+					"workdir":   map[string]any{"type": "string"},
 					"message":   map[string]any{"type": "string", "minLength": 1},
 					"paths":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"stage_all": map[string]any{"type": "boolean"},
@@ -211,6 +268,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
 				args, err := DecodeArgs[struct {
 					Workspace string   `json:"workspace"`
+					Workdir   string   `json:"workdir"`
 					Message   string   `json:"message"`
 					Paths     []string `json:"paths"`
 					StageAll  bool     `json:"stage_all"`
@@ -231,7 +289,15 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				}
 
 				workdir := deps.Workspace.ActiveRoot()
-				if strings.TrimSpace(args.Workspace) != "" {
+				explicitWorkdir := false
+				if strings.TrimSpace(args.Workdir) != "" {
+					wd, _, wdErr := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Workdir)
+					if wdErr != nil {
+						return ToolOutcome{IsError: true, Text: wdErr.Error()}
+					}
+					workdir = wd
+					explicitWorkdir = true
+				} else if strings.TrimSpace(args.Workspace) != "" {
 					root, rErr := deps.Workspace.RootForWorkspace(args.Workspace)
 					if rErr != nil {
 						return ToolOutcome{IsError: true, Text: rErr.Error()}
@@ -247,12 +313,25 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					if err != nil {
 						return ToolOutcome{IsError: true, Text: err.Error()}
 					}
-					if i == 0 && strings.TrimSpace(args.Workspace) == "" && resolved.Root != "" {
-						workdir = resolved.Root
-					} else if resolved.Root != workdir {
-						return ToolOutcome{IsError: true, Text: fmt.Sprintf("path %q belongs to different workspace root %q than %q", p, resolved.Root, workdir)}
+					targetRepo := resolved.Root
+					targetRel := resolved.RelPath
+					if repoRoot, ok := findEnclosingGitRepo(resolved.AbsPath, resolved.Root); ok {
+						targetRepo = repoRoot
+						if rel, relErr := filepath.Rel(repoRoot, resolved.AbsPath); relErr == nil {
+							targetRel = filepath.ToSlash(rel)
+							if targetRel == "." {
+								targetRel = "."
+							}
+						}
 					}
-					relPaths = append(relPaths, resolved.RelPath)
+					if i == 0 && !explicitWorkdir && strings.TrimSpace(args.Workspace) == "" && targetRepo != "" {
+						workdir = targetRepo
+					} else if i == 0 && !explicitWorkdir && targetRepo != resolved.Root {
+						workdir = targetRepo
+					} else if targetRepo != workdir {
+						return ToolOutcome{IsError: true, Text: fmt.Sprintf("path %q belongs to different git repository %q than %q", p, targetRepo, workdir)}
+					}
+					relPaths = append(relPaths, targetRel)
 				}
 
 				gitCtx := gitops.ContextWithEnv(ctx, deps.Workspace.EnvForPath(workdir))
@@ -301,6 +380,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"workspace": map[string]any{"type": "string"},
+					"workdir":   map[string]any{"type": "string"},
 					"remote":    map[string]any{"type": "string"},
 					"branch":    map[string]any{"type": "string"},
 				},
@@ -309,6 +389,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
 				args, err := DecodeArgs[struct {
 					Workspace string `json:"workspace"`
+					Workdir   string `json:"workdir"`
 					Remote    string `json:"remote"`
 					Branch    string `json:"branch"`
 				}](rawArgs)
@@ -329,7 +410,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					remote = "origin"
 				}
 
-				workdir, _, err := resolveGitWorkdirAndFilter(deps, args.Workspace, "")
+				workdir, _, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Workdir)
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}

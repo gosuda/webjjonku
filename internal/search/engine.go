@@ -14,6 +14,8 @@ import (
 const (
 	// DefaultReadMaxBytes is the default output byte window for ReadFile (64 KiB).
 	DefaultReadMaxBytes = 64 * 1024
+	// DefaultBatchMaxBytes is the default combined output byte budget for BatchRead (32 KiB).
+	DefaultBatchMaxBytes = 32 * 1024
 	// DefaultGrepMaxBytes is the default output byte window for Grep (32 KiB).
 	DefaultGrepMaxBytes = 32 * 1024
 	// DefaultGrepMaxResults is the default match cap for Grep.
@@ -109,6 +111,15 @@ func WithDefaultReadBytes(n int) Option {
 	}
 }
 
+// WithDefaultBatchBytes overrides the default BatchRead combined output byte budget.
+func WithDefaultBatchBytes(n int) Option {
+	return func(e *Engine) {
+		if n > 0 {
+			e.defaultBatchBytes = n
+		}
+	}
+}
+
 // WithDefaultGrepBytes overrides the default Grep output byte budget.
 func WithDefaultGrepBytes(n int) Option {
 	return func(e *Engine) {
@@ -126,11 +137,12 @@ type Engine struct {
 	artifacts *artifact.Store
 	guard     *loopguard.Guard
 
-	forceGoGrep      bool
-	globTimeout      time.Duration
-	suffixTimeout    time.Duration
-	defaultReadBytes int
-	defaultGrepBytes int
+	forceGoGrep       bool
+	globTimeout       time.Duration
+	suffixTimeout     time.Duration
+	defaultReadBytes  int
+	defaultBatchBytes int
+	defaultGrepBytes  int
 }
 
 // NewEngine creates a search Engine bound to the shared workspace, edit store,
@@ -144,14 +156,15 @@ func NewEngine(
 	opts ...Option,
 ) *Engine {
 	e := &Engine{
-		workspace:        ws,
-		edits:            edits,
-		artifacts:        artifacts,
-		guard:            guard,
-		globTimeout:      DefaultGlobTimeout,
-		suffixTimeout:    DefaultSuffixRecoveryTimeout,
-		defaultReadBytes: DefaultReadMaxBytes,
-		defaultGrepBytes: DefaultGrepMaxBytes,
+		workspace:         ws,
+		edits:             edits,
+		artifacts:         artifacts,
+		guard:             guard,
+		globTimeout:       DefaultGlobTimeout,
+		suffixTimeout:     DefaultSuffixRecoveryTimeout,
+		defaultReadBytes:  DefaultReadMaxBytes,
+		defaultBatchBytes: DefaultBatchMaxBytes,
+		defaultGrepBytes:  DefaultGrepMaxBytes,
 	}
 	for _, opt := range opts {
 		if opt != nil {

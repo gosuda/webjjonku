@@ -18,7 +18,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 		{
 			Name:             "exec_command",
 			Title:            "Execute Shell Command",
-			Description:      "Executes a shell command with catastrophic guardrail, env scrubbing, lossless spill-before-minimize (artifact://N), and 25s session yield cap.",
+			Description:      "Executes a shell command with catastrophic guardrail, env scrubbing, lossless spill-before-minimize (artifact://N), and 30s session yield cap.",
 			ReadOnly:         false,
 			Idempotent:       false,
 			RequiresWrite:    false,
@@ -30,7 +30,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 					"cmd":               map[string]any{"type": "string", "minLength": 1},
 					"workspace":         map[string]any{"type": "string"},
 					"workdir":           map[string]any{"type": "string"},
-					"yield_time_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": 25000},
+					"yield_time_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": 30000},
 					"max_output_tokens": map[string]any{"type": "integer", "minimum": 0},
 					"shell":             map[string]any{"type": "string"},
 					"raw":               map[string]any{"type": "boolean"},
@@ -128,7 +128,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 				"properties": map[string]any{
 					"session_id":        map[string]any{"type": "integer", "minimum": 1},
 					"chars":             map[string]any{"type": "string"},
-					"yield_time_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": 25000},
+					"yield_time_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": 30000},
 					"max_output_tokens": map[string]any{"type": "integer", "minimum": 0},
 					"force_kill":        map[string]any{"type": "boolean"},
 				},

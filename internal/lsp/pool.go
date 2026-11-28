@@ -200,6 +200,72 @@ func (p *Pool) Close() error {
 	return errors.Join(errs...)
 }
 
+// ResolveProjectRoot walks upward from filepath.Dir(absPath) to workspaceRoot
+// (never escaping above workspaceRoot) and returns the nearest directory
+// containing a language project root marker (e.g. go.mod, package.json,
+// Cargo.toml, pyproject.toml). Falls back to workspaceRoot when none match.
+func ResolveProjectRoot(absPath, workspaceRoot string) string {
+	ws := strings.TrimSpace(workspaceRoot)
+	if ws != "" {
+		if a, err := filepath.Abs(ws); err == nil {
+			ws = filepath.Clean(a)
+		}
+	}
+	target := strings.TrimSpace(absPath)
+	if target == "" {
+		return ws
+	}
+	if a, err := filepath.Abs(target); err == nil {
+		target = filepath.Clean(a)
+	}
+	if ws != "" {
+		rel, err := filepath.Rel(ws, target)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return ws
+		}
+	}
+
+	markers := projectMarkersForExt(strings.ToLower(filepath.Ext(target)))
+	if len(markers) == 0 {
+		return ws
+	}
+
+	dir := filepath.Dir(target)
+	for {
+		for _, m := range markers {
+			if _, err := os.Stat(filepath.Join(dir, m)); err == nil {
+				return dir
+			}
+		}
+		if ws != "" && dir == ws {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ws
+}
+
+func projectMarkersForExt(ext string) []string {
+	switch ext {
+	case ".go":
+		return []string{"go.mod", "go.work"}
+	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs":
+		return []string{"tsconfig.json", "jsconfig.json", "package.json"}
+	case ".rs":
+		return []string{"Cargo.toml"}
+	case ".py", ".pyi":
+		return []string{"pyproject.toml", "pyrightconfig.json", "setup.py", "setup.cfg"}
+	case ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp":
+		return []string{"compile_commands.json", "CMakeLists.txt"}
+	default:
+		return nil
+	}
+}
+
 // PostEditDiagnostics computes immediate Go syntax diagnostics (for .go files) and
 // waits for LSP diagnostics if a server is available, returning only fresh diagnostics
 // filtered through DiagnosticsLedger and capped at MaxInlineDiagnostics (20).

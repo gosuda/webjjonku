@@ -1154,6 +1154,117 @@ func TestLoopGuardOscillationAndFailureLogSeparation(t *testing.T) {
 	}
 }
 
+func TestLargeEditPreservesInlineLSPDiagnosticsAndNestedMultiRepoGit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfgDir := t.TempDir()
+	wsDir := t.TempDir() // Non-git parent directory (like work3/)
+
+	subRepo := filepath.Join(wsDir, "portalite")
+	if err := os.MkdirAll(subRepo, 0o755); err != nil {
+		t.Fatalf("mkdir portalite: %v", err)
+	}
+	var bigGo strings.Builder
+	bigGo.WriteString("package portalite\n\nfunc Baseline() int {\n\treturn 1\n}\n")
+	initGitRepo(t, subRepo, map[string]string{
+		"go.mod": "module example.com/portalite\n\ngo 1.24\n",
+		"big.go": bigGo.String(),
+	})
+
+	cfg := config.Default()
+	cfg.Roots = []string{wsDir}
+	cfg.ActiveRoot = wsDir
+	cfg.AllowWrite = true
+	cfg.AllowShell = true
+
+	rt, err := NewRuntime(ctx, RuntimeOptions{ConfigDir: cfgDir, Config: cfg})
+	if err != nil {
+		t.Fatalf("NewRuntime failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
+	defer cleanup()
+
+	// 1. Read big.go, then apply a large edit (> 220 lines -> triggers Step 7 spill) with a Go syntax error.
+	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "read_file",
+		Arguments: map[string]any{"path": "portalite/big.go"},
+	})
+	if err != nil || readRes.IsError {
+		t.Fatalf("read_file(portalite/big.go): err=%v res=%v", err, readRes)
+	}
+	tagMatch := regexp.MustCompile(`\[portalite/big\.go#([0-9A-F]{4})\]`).FindStringSubmatch(firstTextContent(t, readRes))
+	if len(tagMatch) != 2 {
+		t.Fatalf("missing hashline tag in: %s", firstTextContent(t, readRes))
+	}
+
+	var largePatch strings.Builder
+	fmt.Fprintf(&largePatch, "[portalite/big.go#%s]\nPUT 3.=5:\n+func Baseline() int {\n", tagMatch[1])
+	for i := 1; i <= 240; i++ {
+		fmt.Fprintf(&largePatch, "+\t_ = %d\n", i)
+	}
+	// Deliberately omit closing '}' to introduce a Go syntax error!
+	largePatch.WriteString("+\treturn 1\n")
+
+	editRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "edit",
+		Arguments: map[string]any{"input": largePatch.String()},
+	})
+	if err != nil || editRes.IsError {
+		t.Fatalf("large edit failed: err=%v text=%s", err, firstTextContent(t, editRes))
+	}
+	editText := firstTextContent(t, editRes)
+	if !strings.Contains(editText, "<lsp_diagnostics>") || !strings.Contains(editText, "</lsp_diagnostics>") {
+		t.Fatalf("large edit dropped <lsp_diagnostics> during Step 7/8 spill/truncation:\n%s", editText)
+	}
+	if !strings.Contains(editText, "[BOUNDARY WARNING:") {
+		t.Fatalf("expected BOUNDARY WARNING on missing closing brace:\n%s", editText)
+	}
+
+	// 2. Nested git repo tools MUST auto-detect wsDir/portalite/.git even when wsDir is not a git repo.
+	stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "git_status",
+		Arguments: map[string]any{"path": "portalite"},
+	})
+	if err != nil || stRes.IsError {
+		t.Fatalf("git_status(path=portalite) failed: err=%v text=%s", err, firstTextContent(t, stRes))
+	}
+	if !strings.Contains(firstTextContent(t, stRes), "big.go") {
+		t.Fatalf("git_status(portalite) missing modified big.go: %s", firstTextContent(t, stRes))
+	}
+
+	diffRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "show_diff",
+		Arguments: map[string]any{"path": "portalite", "since": "git_head"},
+	})
+	if err != nil || diffRes.IsError {
+		t.Fatalf("show_diff(path=portalite) failed: err=%v text=%s", err, firstTextContent(t, diffRes))
+	}
+	if !strings.Contains(firstTextContent(t, diffRes), "big.go") {
+		t.Fatalf("show_diff(portalite) missing big.go: %s", firstTextContent(t, diffRes))
+	}
+
+	logRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "git_log",
+		Arguments: map[string]any{"path": "portalite", "count": 5},
+	})
+	if err != nil || logRes.IsError {
+		t.Fatalf("git_log(path=portalite) failed: err=%v text=%s", err, firstTextContent(t, logRes))
+	}
+
+	commitRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "git_commit",
+		Arguments: map[string]any{
+			"paths":   []string{"portalite/big.go"},
+			"message": "test nested repo commit",
+		},
+	})
+	if err != nil || commitRes.IsError {
+		t.Fatalf("git_commit(paths=[portalite/big.go]) failed: err=%v text=%s", err, firstTextContent(t, commitRes))
+	}
+}
+
 func TestSelfBudgetedToolsBypassStep7AndStep8Truncation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

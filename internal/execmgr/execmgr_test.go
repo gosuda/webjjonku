@@ -145,7 +145,7 @@ func TestShellAllowlistAndArgs(t *testing.T) {
 	})
 }
 
-// TestClampYieldMS verifies strict [250, 25000]ms yield clamping and default fallback.
+// TestClampYieldMS verifies strict [250, 30000]ms yield clamping and default fallback.
 func TestClampYieldMS(t *testing.T) {
 	t.Parallel()
 
@@ -155,18 +155,18 @@ func TestClampYieldMS(t *testing.T) {
 		def       int
 		wantMS    int
 	}{
-		{"zero uses exec default", 0, DefaultExecYieldMS, 10000},
+		{"zero uses exec default", 0, DefaultExecYieldMS, 30000},
 		{"negative uses poll default", -500, DefaultPollYieldMS, 5000},
 		{"zero uses write default", 0, DefaultWriteYieldMS, 250},
 		{"below min clamps to 250", 1, DefaultExecYieldMS, 250},
 		{"below min 249 clamps to 250", 249, DefaultExecYieldMS, 250},
 		{"exact min preserved", 250, DefaultExecYieldMS, 250},
 		{"mid value preserved", 1234, DefaultExecYieldMS, 1234},
-		{"exact max preserved", 25000, DefaultExecYieldMS, 25000},
-		{"above max clamps to 25000", 25001, DefaultExecYieldMS, 25000},
-		{"huge value clamps to 25000", 999999, DefaultExecYieldMS, 25000},
+		{"exact max preserved", 30000, DefaultExecYieldMS, 30000},
+		{"above max clamps to 30000", 30001, DefaultExecYieldMS, 30000},
+		{"huge value clamps to 30000", 999999, DefaultExecYieldMS, 30000},
 		{"small default also clamped to min", 0, 10, 250},
-		{"huge default also clamped to max", 0, 60000, 25000},
+		{"huge default also clamped to max", 0, 60000, 30000},
 	}
 
 	for _, tc := range cases {

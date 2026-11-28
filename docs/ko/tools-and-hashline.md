@@ -27,9 +27,9 @@
 ### 카테고리 B: 파일 작업 및 검색 (8개)
 
 6. `read_file`: 워크스페이스 파일 또는 `artifact://N`을 인라인 범위 선택자(`:N`, `:A-B`, `:A+N`, `:-N`, `:A-B,C-D`, `:raw`), `[PATH#4HEX]` 태그, 100줄 이상 폴딩, 중복 읽기 캐시(`force=true`로 강제 재출력)와 함께 읽습니다.
-7. `batch_read`: 최대 16개의 `read`, `grep`, `glob` 요청을 병렬 실행합니다.
-8. `write_file`: `*os.Root` 기반 원자적 파일 쓰기, 선택적 `expected_tag` 검증, 인라인 LSP 진단을 수행합니다.
-9. `edit`: Hashline v2 패치(`PUT`, `CUT`, `@name` 레지스터, `REM`, `MV`)와 Myers 오래된 태그 복구, 인라인 LSP 진단을 수행합니다.
+7. `batch_read`: 최대 16개의 `read`, `grep`, `glob` 요청을 병렬 실행하며, 항목별 공정 워터필링(water-filling) 쿼터와 지연 커밋으로 잘린 파일이 중복 읽기 캐시를 오염시키지 않도록 보장합니다.
+8. `write_file`: `*os.Root` 기반 원자적 파일 쓰기, 선택적 `expected_tag` 검증, NUL 바이트 거부, 편집 경계 시크릿 플레이스홀더 복원, 보호된 인라인 LSP 진단을 수행합니다.
+9. `edit`: Hashline v2 패치(`PUT`, `CUT`, `@name` 레지스터, `REM`, `MV`, `[PATH#NEW]`)와 교체 원본 경계 요약, 경계 불균형 경고, Myers 오래된 태그 복구, 보호된 인라인 LSP 진단을 수행합니다.
 10. `list_directory`: 디렉터리 항목과 크기/타입을 조회합니다.
 11. `tree`: 제한된 깊이의 재귀 디렉터리 트리를 출력합니다.
 12. `glob`: `doublestar/v4` 패턴으로 파일을 찾아 최신 수정 시간 순으로 반환합니다.

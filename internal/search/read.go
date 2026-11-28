@@ -23,9 +23,10 @@ import (
 
 // ReadRequest specifies parameters for Engine.ReadFile.
 type ReadRequest struct {
-	Path     string `json:"path"`
-	Force    bool   `json:"force,omitempty"`
-	MaxBytes int    `json:"max_bytes,omitempty"`
+	Path        string `json:"path"`
+	Force       bool   `json:"force,omitempty"`
+	MaxBytes    int    `json:"max_bytes,omitempty"`
+	DeferCommit bool   `json:"-"`
 }
 
 // ReadResult holds the formatted output and metadata from Engine.ReadFile.
@@ -39,6 +40,7 @@ type ReadResult struct {
 	Folded        bool
 	RecoveredFrom string
 	Truncated     bool
+	Commit        func(allowReadCache bool)
 }
 
 // ReadFile performs a smart workspace or artifact read supporting inline
@@ -120,7 +122,7 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 
 	// Large files > MaxTaggedFileBytes (64 MiB) are streamed to avoid OOM and remain untagged.
 	if info.Size() > hashline.MaxTaggedFileBytes {
-		return e.readLargeUntaggedFile(ctx, rootHandle, resolved, info, sel, req.Force, maxBytes, recoveredFrom)
+		return e.readLargeUntaggedFile(ctx, rootHandle, resolved, info, sel, req.Force, req.DeferCommit, maxBytes, recoveredFrom)
 	}
 
 	data, err := readConfinedFileBytes(rootHandle, resolved.RelPath)
@@ -176,12 +178,19 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 		out.WriteString(body)
 	}
 
-	if e.edits != nil && canSnapshot {
-		e.edits.RecordSnapshot(resolved.AbsPath, text, seenLines)
+	commitFn := func(allowReadCache bool) {
+		if e.edits != nil && canSnapshot {
+			e.edits.RecordSnapshot(resolved.AbsPath, text, seenLines)
+		}
+		if e.guard != nil {
+			if allowReadCache {
+				e.guard.RecordReadCache(cacheKey, tag)
+			}
+			e.guard.RecordFileRead(resolved.RelPath)
+		}
 	}
-	if e.guard != nil {
-		e.guard.RecordReadCache(cacheKey, tag)
-		e.guard.RecordFileRead(resolved.RelPath)
+	if !req.DeferCommit {
+		commitFn(true)
 	}
 
 	return ReadResult{
@@ -194,6 +203,7 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 		Folded:        folded,
 		RecoveredFrom: recoveredFrom,
 		Truncated:     truncated,
+		Commit:        commitFn,
 	}, nil
 }
 
@@ -247,6 +257,7 @@ func (e *Engine) readLargeUntaggedFile(
 	info fs.FileInfo,
 	sel ParsedSelector,
 	force bool,
+	deferCommit bool,
 	maxBytes int,
 	recoveredFrom string,
 ) (ReadResult, error) {
@@ -379,9 +390,16 @@ func (e *Engine) readLargeUntaggedFile(
 	if truncated {
 		out.WriteString("\n" + readBudgetTruncatedMarker)
 	}
-	if e.guard != nil {
-		e.guard.RecordReadCache(cacheKey, "")
-		e.guard.RecordFileRead(resolved.RelPath)
+	commitFn := func(allowReadCache bool) {
+		if e.guard != nil {
+			if allowReadCache {
+				e.guard.RecordReadCache(cacheKey, "")
+			}
+			e.guard.RecordFileRead(resolved.RelPath)
+		}
+	}
+	if !deferCommit {
+		commitFn(true)
 	}
 
 	return ReadResult{
@@ -391,6 +409,7 @@ func (e *Engine) readLargeUntaggedFile(
 		TotalLines:    lineNum,
 		RecoveredFrom: recoveredFrom,
 		Truncated:     truncated,
+		Commit:        commitFn,
 	}, nil
 }
 

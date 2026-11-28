@@ -154,24 +154,32 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 		activeRoot = r.ActiveRoot()
 		text := outcome.Text
 
-		// Step 6: Inline LSP diagnostics on modified files.
+		// Step 6: Inline LSP diagnostics on modified files (computed here, appended
+		// AFTER Step 7/8 spill and budget truncation so diagnostics are never dropped).
 		var diagLines []string
-		if !outcome.IsError && len(outcome.ModifiedFiles) > 0 && r.lspPool != nil && activeRoot != "" {
+		if !outcome.IsError && len(outcome.ModifiedFiles) > 0 && r.lspPool != nil {
 			for _, mf := range outcome.ModifiedFiles {
-				diags, err := r.lspPool.PostEditDiagnostics(ctx, activeRoot, mf.AbsPath, mf.Content)
+				wsRoot := activeRoot
+				if r.workspace != nil && mf.AbsPath != "" {
+					if resolved, rErr := r.workspace.ResolvePath(mf.AbsPath); rErr == nil && resolved.Root != "" {
+						wsRoot = resolved.Root
+					}
+				}
+				if wsRoot == "" {
+					continue
+				}
+				lspRoot := lsp.ResolveProjectRoot(mf.AbsPath, wsRoot)
+				diags, err := r.lspPool.PostEditDiagnostics(ctx, lspRoot, mf.AbsPath, mf.Content)
 				if err != nil || len(diags) == 0 {
 					continue
 				}
 				for _, d := range diags {
-					rel := d.RelPath
+					rel := mf.RelPath
 					if rel == "" {
-						rel = mf.RelPath
+						rel = d.RelPath
 					}
 					diagLines = append(diagLines, lsp.FormatDiagnostic(d, rel))
 				}
-			}
-			if len(diagLines) > 0 {
-				text += "\n\n<lsp_diagnostics>\n" + strings.Join(diagLines, "\n") + "\n</lsp_diagnostics>"
 			}
 		}
 
@@ -187,10 +195,14 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			}
 		}
 
-		// Step 8: 3-Layer UTF-8 Budget, LoopGuard warning, and Plan Reminder footer.
+		// Step 8: 3-Layer UTF-8 Budget, protected inline LSP diagnostics, LoopGuard warning, and Plan Reminder footer.
 		if !outcome.SkipBudget && !handlesOwnBudget(def.Name) {
 			text, _ = budget.TruncateLines(text, budget.DefaultMaxLineBytes)
 			text, _ = budget.TruncateTokens(text, defaultToolMaxTokens)
+		}
+
+		if len(diagLines) > 0 {
+			text += "\n\n<lsp_diagnostics>\n" + strings.Join(diagLines, "\n") + "\n</lsp_diagnostics>"
 		}
 
 		var parsedArgs map[string]any
@@ -328,7 +340,7 @@ func isSuccessfulMutation(toolName string, outcome tools.ToolOutcome) bool {
 
 func handlesOwnSpill(toolName string) bool {
 	switch toolName {
-	case "exec_command", "write_stdin", "show_diff", "get_agent_brief", "get_project_doc", "read_file", "session_handoff":
+	case "exec_command", "write_stdin", "show_diff", "get_agent_brief", "get_project_doc", "read_file", "batch_read", "session_handoff":
 		return true
 	default:
 		return false
@@ -337,7 +349,7 @@ func handlesOwnSpill(toolName string) bool {
 
 func handlesOwnBudget(toolName string) bool {
 	switch toolName {
-	case "get_agent_brief", "get_project_doc", "read_file":
+	case "get_agent_brief", "get_project_doc", "read_file", "batch_read":
 		return true
 	default:
 		return false

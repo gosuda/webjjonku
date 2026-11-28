@@ -534,12 +534,24 @@ func findSecretSettingSpans(s string) []span {
 					key := effective[m[6]:m[7]]
 					closeQ := effective[m[8]:m[9]]
 					if openQ == closeQ && isSecretKey(key) {
+						sepTrim := strings.TrimSpace(effective[m[10]:m[11]])
 						valRelStart := m[12]
 						valRaw := effective[valRelStart:]
+						isGoShortDecl := false
+						if sepTrim == ":" && strings.HasPrefix(valRaw, "=") {
+							isGoShortDecl = true
+							trimAfter := strings.TrimLeft(valRaw[1:], " \t")
+							valRelStart += len(valRaw) - len(trimAfter)
+							valRaw = trimAfter
+						}
 						innerStart, innerEnd, quoted, ok := extractSettingValueSpan(valRaw)
 						if ok {
 							valStr := valRaw[innerStart:innerEnd]
-							if !isPlaceholder(valStr) {
+							if !quoted && (isGoShortDecl || looksLikeUnquotedCodeExpr(valStr)) {
+								// Skip unquoted source-code expressions such as "token = s.lease.token"
+								// or "token := getToken()". High-confidence token prefixes are still
+								// caught independently by higher-priority rules.
+							} else if !isPlaceholder(valStr) {
 								spans = append(spans, span{
 									start:       offset + prefixLen + valRelStart + innerStart,
 									end:         offset + prefixLen + valRelStart + innerEnd,
@@ -743,7 +755,128 @@ func isPlaceholder(val string) bool {
 			return true
 		}
 	}
+	if isTestMockSlug(lower) {
+		return true
+	}
 	return false
+}
+
+// isTestMockSlug detects short, low-entropy hyphen/underscore mock tokens such as
+// "cli-test-token" or "mock-access-token" so unit-test fixtures are not over-masked
+// by the generic secret-setting rule. High-confidence token prefixes (sk-, ghp_, AKIA,
+// eyJ, etc.) bypass isPlaceholder and remain strictly masked.
+func isTestMockSlug(lower string) bool {
+	if len(lower) > 40 || strings.ContainsAny(lower, " \t\r\n") || !strings.ContainsAny(lower, "-_") {
+		return false
+	}
+	parts := strings.FieldsFunc(lower, func(r rune) bool { return r == '-' || r == '_' })
+	if len(parts) < 2 {
+		return false
+	}
+	hasMockWord := false
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		switch p {
+		case "test", "testing", "mock", "fake", "dummy", "example", "sample", "fixture", "stub", "placeholder":
+			hasMockWord = true
+			continue
+		}
+		// Reject anything resembling a real random key/hash segment.
+		if len(p) >= 16 {
+			return false
+		}
+		if len(p) >= 10 && hasMixedAlphaDigit(p) {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+				return false
+			}
+		}
+	}
+	return hasMockWord
+}
+
+func hasMixedAlphaDigit(s string) bool {
+	hasAlpha := false
+	hasDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			hasAlpha = true
+		} else if c >= '0' && c <= '9' {
+			hasDigit = true
+		}
+	}
+	return hasAlpha && hasDigit
+}
+
+// looksLikeUnquotedCodeExpr identifies obvious source-code RHS expressions
+// (field access chains like s.lease.token, function calls like getToken(),
+// pointer/deref/index expressions, or type annotations) so generic setting
+// scanning does not redact Go/TS/Python code while still catching raw secrets.
+func looksLikeUnquotedCodeExpr(val string) bool {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return false
+	}
+	// Language type declarations (e.g. "token: string", "secret: []byte", "apiKey: string | null").
+	lower := strings.ToLower(v)
+	switch lower {
+	case "string", "str", "[]byte", "bytes", "int", "int64", "uint64", "bool", "boolean",
+		"any", "unknown", "never", "void", "error", "interface{}", "object",
+		"string | null", "string | undefined", "string | null | undefined":
+		return true
+	}
+	// Pointer/dereference/channel/negation prefixes.
+	if v[0] == '&' || v[0] == '*' || v[0] == '!' || strings.HasPrefix(v, "<-") {
+		return true
+	}
+	// Function/method call, indexing, arrow functions, logical/comparison/arithmetic operators.
+	if strings.ContainsAny(v, "()[]") {
+		return true
+	}
+	for _, op := range []string{"->", "=>", "&&", "||", "==", "!=", "<-", " + ", " - "} {
+		if strings.Contains(v, op) {
+			return true
+		}
+	}
+	// Dotted identifier chain (e.g. s.lease.token, cfg.Auth.Token, this.token).
+	if isDottedIdentifierChain(v) {
+		return true
+	}
+	return false
+}
+
+func isDottedIdentifierChain(v string) bool {
+	if strings.HasPrefix(v, "eyJ") || !strings.Contains(v, ".") || strings.ContainsAny(v, " \t:/@-") {
+		return false
+	}
+	segs := strings.Split(v, ".")
+	if len(segs) < 2 {
+		return false
+	}
+	for _, seg := range segs {
+		if seg == "" || len(seg) > 24 {
+			return false
+		}
+		if !((seg[0] >= 'a' && seg[0] <= 'z') || (seg[0] >= 'A' && seg[0] <= 'Z') || seg[0] == '_') {
+			return false
+		}
+		for i := 1; i < len(seg); i++ {
+			c := seg[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+				return false
+			}
+		}
+		if len(seg) >= 12 && hasMixedAlphaDigit(strings.ToLower(seg)) {
+			return false
+		}
+	}
+	return true
 }
 
 // isHarmlessContainerUncovered reports whether the bytes inside a container span that

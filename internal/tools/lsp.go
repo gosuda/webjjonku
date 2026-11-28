@@ -63,7 +63,7 @@ func RegisterLSPTool(deps *Deps) []ToolDef {
 						return ToolOutcome{IsError: true, Text: err.Error()}
 					}
 					absPath = resolved.AbsPath
-					rootPath = resolved.Root
+					rootPath = lsp.ResolveProjectRoot(resolved.AbsPath, resolved.Root)
 				} else {
 					rootPath = deps.Workspace.ActiveRoot()
 				}
