@@ -118,7 +118,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 				}
 
 				return ToolOutcome{
-					Text:       formatExecResult(res),
+					Text:       formatExecResult(res, chatID, cfg.WatchdogReminder),
 					Structured: res,
 					LiveMeta:   ExecLiveMeta{Workdir: workdir, Result: res},
 				}
@@ -199,7 +199,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 				}
 
 				return ToolOutcome{
-					Text:       formatExecResult(res),
+					Text:       formatExecResult(res, chatID, cfg.WatchdogReminder),
 					Structured: res,
 					LiveMeta:   ExecLiveMeta{Result: res},
 				}
@@ -208,7 +208,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 	}
 }
 
-func formatExecResult(res execmgr.ExecResult) string {
+func formatExecResult(res execmgr.ExecResult, chatID string, watchdogReminder bool) string {
 	var parts []string
 	if res.Exited {
 		exitCode := 0
@@ -231,6 +231,13 @@ func formatExecResult(res execmgr.ExecResult) string {
 	sb.WriteString("[" + strings.Join(parts, " | ") + "]")
 	if !res.Exited {
 		sb.WriteString(fmt.Sprintf("\nProcess still running. Poll or send input with write_stdin(session_id=%d); send \"\\u0003\" to interrupt.", res.SessionID))
+		if watchdogReminder {
+			chatHint := "your chat_id"
+			if chatctx.IsExplicitID(chatID) {
+				chatHint = fmt.Sprintf("chat_id=%s", chatID)
+			}
+			sb.WriteString(fmt.Sprintf("\n[Watchdog reminder: If a scheduler tool is available and no one-shot watchdog is active, call clock_curr_time and set a one-shot watchdog for NOW + 10m (never recurring) with %s and session_id=%d.]", chatHint, res.SessionID))
+		}
 	}
 	if res.Output != "" {
 		sb.WriteString("\n")

@@ -50,6 +50,7 @@ type ConfigPatch struct {
 	ShieldSecrets            *bool                `json:"shieldSecrets,omitempty"`
 	KeepAwake                *bool                `json:"keepAwake,omitempty"`
 	ForceReadOnlyAnnotations *bool                `json:"forceReadOnlyAnnotations,omitempty"`
+	WatchdogReminder         *bool                `json:"watchdogReminder,omitempty"`
 	TrustProxy               *bool                `json:"trustProxy,omitempty"`
 	BasePath                 *string              `json:"basePath,omitempty"`
 	PublicURL                *string              `json:"publicUrl,omitempty"`
@@ -82,6 +83,7 @@ type Event struct {
 	StatusCode  int                 `json:"statusCode,omitempty"`
 	DurationMs  int64               `json:"durationMs,omitempty"`
 	RPCMethod   string              `json:"rpcMethod,omitempty"`
+	ChatID      string              `json:"chatId,omitempty"`
 	Tool        string              `json:"tool,omitempty"`
 	ToolStatus  string              `json:"toolStatus,omitempty"`
 	Workspace   string              `json:"workspace,omitempty"`

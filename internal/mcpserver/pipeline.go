@@ -66,6 +66,10 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 		} else {
 			ctx = chatctx.WithID(ctx, chatctx.DefaultID)
 		}
+		loggedChatID := ""
+		if chatctx.IsExplicitID(chatID) {
+			loggedChatID = chatID
+		}
 
 		activeRoot := r.ActiveRootFor(chatID)
 
@@ -88,6 +92,7 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 							Str("tool", def.Name).
 							Interface("panic", p).
 							Str("call_id", callID).
+							Str("chat_id", loggedChatID).
 							Msg("panic recovered in tool execution")
 					}
 				}()
@@ -137,6 +142,7 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 				Component: "mcpserver",
 				Tool:      def.Name,
 				CallID:    callID,
+				ChatID:    loggedChatID,
 				Error:     fmt.Sprintf("recovered panic: %v", panicVal),
 				Args:      rawArgs,
 				Stack:     panicStack,
@@ -147,6 +153,7 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 				Component: "tools",
 				Tool:      def.Name,
 				CallID:    callID,
+				ChatID:    loggedChatID,
 				Error:     outcome.Text,
 				Args:      rawArgs,
 			})
@@ -284,6 +291,7 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 		ev := audit.Event{
 			Timestamp:  nowUTC,
 			CallID:     callID,
+			ChatID:     loggedChatID,
 			Category:   "tool",
 			Tool:       def.Name,
 			Action:     "call",
@@ -301,7 +309,7 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 		}
 		r.emitSSE("audit", ev)
 
-		liveEv := buildToolLiveEvent(r, nowUTC, callID, def.Name, status, durationMs, activeRoot, parsedArgs, outcome, diagLines, errField, cfg.ShieldSecrets)
+		liveEv := buildToolLiveEvent(r, nowUTC, callID, loggedChatID, def.Name, status, durationMs, activeRoot, parsedArgs, outcome, diagLines, errField, cfg.ShieldSecrets)
 		r.emitSSE("tool_live", liveEv)
 
 		return &mcp.CallToolResult{

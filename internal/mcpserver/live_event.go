@@ -63,6 +63,7 @@ type LiveBody struct {
 type ToolLiveEvent struct {
 	Time        time.Time
 	CallID      string
+	ChatID      string
 	Tool        string
 	Status      string
 	DurationMs  int64
@@ -84,7 +85,7 @@ type ToolLiveEvent struct {
 func buildToolLiveEvent(
 	r *Runtime,
 	ts time.Time,
-	callID, toolName, status string,
+	callID, chatID, toolName, status string,
 	durationMs int64,
 	activeRoot string,
 	parsedArgs map[string]any,
@@ -119,6 +120,7 @@ func buildToolLiveEvent(
 	ev := ToolLiveEvent{
 		Time:       ts,
 		CallID:     callID,
+		ChatID:     chatID,
 		Tool:       toolName,
 		Status:     status,
 		DurationMs: durationMs,

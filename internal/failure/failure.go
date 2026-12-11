@@ -87,6 +87,7 @@ type Record struct {
 	Component     string    `json:"component,omitempty"`
 	Tool          string    `json:"tool,omitempty"`
 	CallID        string    `json:"callId,omitempty"`
+	ChatID        string    `json:"chatId,omitempty"`
 	Error         string    `json:"error"`
 	Args          string    `json:"args,omitempty"`
 	Detail        string    `json:"detail,omitempty"`
@@ -102,6 +103,7 @@ type Input struct {
 	Component string
 	Tool      string
 	CallID    string
+	ChatID    string
 	Error     string
 	Args      any
 	Detail    string
@@ -468,6 +470,7 @@ func (s *Store) buildRecord(in Input) Record {
 		Component:     strings.TrimSpace(in.Component),
 		Tool:          strings.TrimSpace(in.Tool),
 		CallID:        strings.TrimSpace(in.CallID),
+		ChatID:        strings.TrimSpace(in.ChatID),
 		Error:         errText,
 		Args:          argsText,
 		Detail:        detailText,

@@ -18,7 +18,7 @@ func TestDefaultValuesAndCapabilities(t *testing.T) {
 	if cfg.Port != 3847 {
 		t.Fatalf("unexpected default port: %d", cfg.Port)
 	}
-	if !cfg.AllowWrite || !cfg.AllowShell || !cfg.Git.AllowPush || !cfg.ShieldSecrets || !cfg.KeepAwake {
+	if !cfg.AllowWrite || !cfg.AllowShell || !cfg.Git.AllowPush || !cfg.ShieldSecrets || !cfg.KeepAwake || !cfg.WatchdogReminder {
 		t.Fatalf("expected all core capabilities enabled by default: %+v", cfg)
 	}
 	if cfg.ForceReadOnlyAnnotations || cfg.TrustProxy {
@@ -53,6 +53,7 @@ func TestLoadMissingAndExplicitFalseBooleans(t *testing.T) {
 		"allowShell": false,
 		"git": {"allowPush": false, "allowedGitEmails": ["alice@corp.com"]},
 		"shieldSecrets": false,
+		"watchdogReminder": false,
 		"auth": {"magicLinkEnabled": true, "bearerEnabled": false, "oauthEnabled": false},
 		"snapCompact": {"enabled": false}
 	}`
@@ -64,7 +65,7 @@ func TestLoadMissingAndExplicitFalseBooleans(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load explicit false failed: %v", err)
 	}
-	if cfg.AllowWrite || cfg.AllowShell || cfg.Git.AllowPush || cfg.ShieldSecrets || cfg.SnapCompact.Enabled {
+	if cfg.AllowWrite || cfg.AllowShell || cfg.Git.AllowPush || cfg.ShieldSecrets || cfg.WatchdogReminder || cfg.SnapCompact.Enabled {
 		t.Fatalf("explicit false booleans were overwritten: %+v", cfg)
 	}
 	if cfg.Auth.BearerEnabled || cfg.Auth.OAuthEnabled || !cfg.Auth.MagicLinkEnabled {
@@ -72,6 +73,18 @@ func TestLoadMissingAndExplicitFalseBooleans(t *testing.T) {
 	}
 	if cfg.Port != 3847 || cfg.SnapCompact.FrameSize != 2048 {
 		t.Fatalf("omitted fields did not retain defaults: %+v", cfg)
+	}
+	// Legacy config.json omitting watchdogReminder must retain default true.
+	legacyRaw := `{"allowWrite": true}`
+	if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(legacyRaw), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	legacyCfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatalf("Load legacy config failed: %v", err)
+	}
+	if !legacyCfg.WatchdogReminder {
+		t.Fatalf("expected legacy config without watchdogReminder to default true")
 	}
 }
 

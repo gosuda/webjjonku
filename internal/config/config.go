@@ -106,6 +106,7 @@ type Config struct {
 	ShieldSecrets            bool              `json:"shieldSecrets"`
 	ForceReadOnlyAnnotations bool              `json:"forceReadOnlyAnnotations"`
 	KeepAwake                bool              `json:"keepAwake"`
+	WatchdogReminder         bool              `json:"watchdogReminder"`
 	Auth                     AuthConfig        `json:"auth"`
 	Relay                    RelayConfig       `json:"relay"`
 	Tunnel                   TunnelConfig      `json:"tunnel,omitempty"`
@@ -127,6 +128,7 @@ func Default() *Config {
 		ShieldSecrets:            true,
 		ForceReadOnlyAnnotations: false,
 		KeepAwake:                true,
+		WatchdogReminder:         true,
 		Auth: AuthConfig{
 			MagicLinkEnabled:   true,
 			BearerEnabled:      true,

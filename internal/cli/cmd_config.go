@@ -160,6 +160,9 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 	addBool("force-read-only", "Set force read-only tool annotations",
 		func(v bool) hub.ConfigPatch { return hub.ConfigPatch{ForceReadOnlyAnnotations: &v} },
 		func(cfg *config.Config, v bool) { cfg.ForceReadOnlyAnnotations = v })
+	addBool("watchdog-reminder", "Enable/disable watchdog reminders on update_plan and long-running exec_command",
+		func(v bool) hub.ConfigPatch { return hub.ConfigPatch{WatchdogReminder: &v} },
+		func(cfg *config.Config, v bool) { cfg.WatchdogReminder = v })
 	addBool("trust-proxy", "Trust X-Forwarded-For / X-Real-IP headers",
 		func(v bool) hub.ConfigPatch { return hub.ConfigPatch{TrustProxy: &v} },
 		func(cfg *config.Config, v bool) { cfg.TrustProxy = v })

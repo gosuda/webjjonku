@@ -20,6 +20,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"gosuda.org/webjjonku/internal/auth"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/secretshield"
 )
@@ -46,6 +47,7 @@ type HTTPLogEvent struct {
 	DurationMs int64
 	RemoteAddr string
 	RPCMethod  string
+	ChatID     string
 	Error      string
 	IsOAuth    bool
 	IsHealth   bool
@@ -423,9 +425,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := s.now()
-	rpcMethod := ""
+	rpcMethod, chatID := "", ""
 	if r.Method == http.MethodPost && isMCPEndpointPath(r.URL.Path, s.basePath) {
-		rpcMethod = peekJSONRPCMethod(r)
+		rpcMethod, chatID = peekJSONRPCMeta(r)
 	}
 
 	cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
@@ -451,6 +453,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		DurationMs: s.now().Sub(start).Milliseconds(),
 		RemoteAddr: rateLimitKey(r, s.trustProxy),
 		RPCMethod:  rpcMethod,
+		ChatID:     chatID,
 		Error:      errMsg,
 		IsOAuth:    isOAuth,
 		IsHealth:   isHealth,
@@ -813,56 +816,97 @@ type multiReadCloser struct {
 	io.Closer
 }
 
-func peekJSONRPCMethod(r *http.Request) string {
+func peekJSONRPCMeta(r *http.Request) (method, chatID string) {
 	if r == nil || r.Body == nil {
-		return ""
+		return "", ""
 	}
 	const maxPeek = 4096
 	buf := make([]byte, maxPeek)
 	n, err := io.ReadFull(r.Body, buf)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		r.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(buf[:n]), r.Body), Closer: r.Body}
-		return ""
+		return "", ""
 	}
 	prefix := buf[:n]
 	r.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix), r.Body), Closer: r.Body}
 
 	var env struct {
-		Method string `json:"method"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
 	}
-	if json.Unmarshal(prefix, &env) == nil && env.Method != "" {
-		return env.Method
+	if json.Unmarshal(prefix, &env) == nil {
+		if env.Method == "tools/call" && len(env.Params) > 0 {
+			var params struct {
+				Arguments struct {
+					ChatID string `json:"chat_id"`
+				} `json:"arguments"`
+			}
+			if json.Unmarshal(env.Params, &params) == nil {
+				chatID = sanitizePeekChatID(params.Arguments.ChatID)
+			}
+		}
+		return env.Method, chatID
 	}
 	// Fallback token scan when a valid JSON-RPC payload exceeds 4 KiB.
 	dec := json.NewDecoder(bytes.NewReader(prefix))
 	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
+	if err == nil && tok == json.Delim('{') {
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				break
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				break
+			}
+			if key == "method" {
+				valTok, err := dec.Token()
+				if err == nil {
+					if m, ok := valTok.(string); ok {
+						method = m
+					}
+				}
+				break
+			}
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				break
+			}
+		}
+	}
+	if method == "tools/call" {
+		chatID = sanitizePeekChatID(peekJSONStringField(prefix, "chat_id"))
+	}
+	return method, chatID
+}
+
+func sanitizePeekChatID(raw string) string {
+	norm, err := chatctx.Normalize(raw)
+	if err != nil || !chatctx.IsExplicitID(norm) {
 		return ""
 	}
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			break
+	return norm
+}
+
+func peekJSONStringField(prefix []byte, field string) string {
+	needle := []byte(`"` + field + `"`)
+	rest := prefix
+	for {
+		idx := bytes.Index(rest, needle)
+		if idx < 0 {
+			return ""
 		}
-		key, ok := keyTok.(string)
-		if !ok {
-			break
+		rest = bytes.TrimLeft(rest[idx+len(needle):], " \t\r\n")
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
 		}
-		if key == "method" {
-			valTok, err := dec.Token()
-			if err == nil {
-				if m, ok := valTok.(string); ok {
-					return m
-				}
-			}
-			break
-		}
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
-			break
+		rest = bytes.TrimLeft(rest[1:], " \t\r\n")
+		var val string
+		if err := json.NewDecoder(bytes.NewReader(rest)).Decode(&val); err == nil {
+			return strings.TrimSpace(val)
 		}
 	}
-	return ""
 }
 
 func isMCPEndpointPath(rawPath, basePath string) bool {

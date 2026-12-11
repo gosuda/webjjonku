@@ -182,7 +182,7 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 		{
 			Name:             "update_plan",
 			Title:            "Update Plan",
-			Description:      "Updates current execution plan checklist (at most one in_progress step) and resets the plan-reminder counter.",
+			Description:      "Updates current execution plan checklist (at most one in_progress step) and resets the plan-reminder counter. When starting a multi-step task with a scheduler tool available, set a one-shot watchdog (clock_curr_time + 10m) right away.",
 			ReadOnly:         false,
 			Idempotent:       true,
 			RequiresWrite:    true,
@@ -233,9 +233,13 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 				root := deps.Workspace.ActiveRootFor(chatID)
 				steps := make([]memory.PlanStep, 0, len(args.Plan))
 				inProgressCount := 0
+				hasIncomplete := false
 				for _, s := range args.Plan {
 					if s.Status == memory.StatusInProgress {
 						inProgressCount++
+					}
+					if s.Status != memory.StatusCompleted {
+						hasIncomplete = true
 					}
 					steps = append(steps, memory.PlanStep{
 						Step:   s.Step,
@@ -253,6 +257,14 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 
 				if g := guardFor(deps, ctx); g != nil {
 					g.ResetPlanCounter()
+				}
+
+				if cfg.WatchdogReminder && hasIncomplete {
+					chatHint := "your chat_id"
+					if chatctx.IsExplicitID(chatID) {
+						chatHint = fmt.Sprintf("chat_id=%s", chatID)
+					}
+					checklist += fmt.Sprintf("\n[Watchdog reminder: If a scheduler tool is available and no one-shot watchdog is active for this task, call clock_curr_time and set a one-shot watchdog for NOW + 10m (never recurring) with %s.]", chatHint)
 				}
 
 				return ToolOutcome{Text: checklist}

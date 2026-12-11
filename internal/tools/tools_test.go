@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"gosuda.org/webjjonku/internal/artifact"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/execmgr"
 	"gosuda.org/webjjonku/internal/gitops"
@@ -609,6 +610,9 @@ func TestExecToolsEndToEnd(t *testing.T) {
 		if longOut.IsError || !strings.Contains(longOut.Text, "session_id=") {
 			t.Fatalf("expected interactive exec_command to yield session_id, got isErr=%v text=%s", longOut.IsError, longOut.Text)
 		}
+		if !strings.Contains(longOut.Text, "[Watchdog reminder:") {
+			t.Errorf("expected watchdog reminder on long-running exec_command by default, got: %s", longOut.Text)
+		}
 		execRes, ok := longOut.Structured.(execmgr.ExecResult)
 		if !ok || execRes.SessionID <= 0 {
 			t.Fatalf("expected structured ExecResult with SessionID > 0, got %+v", longOut.Structured)
@@ -625,6 +629,23 @@ func TestExecToolsEndToEnd(t *testing.T) {
 		if inOut.IsError || !strings.Contains(inOut.Text, "got:ping") || !strings.Contains(inOut.Text, "exit_code=0") {
 			t.Fatalf("write_stdin failed: isErr=%v text=%s", inOut.IsError, inOut.Text)
 		}
+
+		// Disabling WatchdogReminder suppresses the reminder on long-running exec_command.
+		h.cfg.WatchdogReminder = false
+		noWdOut := h.call("exec_command", map[string]any{
+			"cmd":           "read line",
+			"yield_time_ms": 200,
+		})
+		if noWdOut.IsError || !strings.Contains(noWdOut.Text, "session_id=") {
+			t.Fatalf("expected interactive exec_command with WatchdogReminder=false to yield session_id, got isErr=%v text=%s", noWdOut.IsError, noWdOut.Text)
+		}
+		if strings.Contains(noWdOut.Text, "[Watchdog reminder:") {
+			t.Errorf("expected no watchdog reminder when WatchdogReminder=false, got: %s", noWdOut.Text)
+		}
+		if noWdRes, ok := noWdOut.Structured.(execmgr.ExecResult); ok && noWdRes.SessionID > 0 {
+			_ = h.call("write_stdin", map[string]any{"session_id": noWdRes.SessionID, "force_kill": true})
+		}
+		h.cfg.WatchdogReminder = true
 	}
 
 	// Disabled shell rejects both exec_command and write_stdin
@@ -737,6 +758,43 @@ func TestMemoryAndHandoffToolsEndToEnd(t *testing.T) {
 	if planOut.IsError || !strings.Contains(planOut.Text, "run tests") {
 		t.Fatalf("update_plan failed: isErr=%v text=%s", planOut.IsError, planOut.Text)
 	}
+	if !strings.Contains(planOut.Text, "[Watchdog reminder:") || !strings.Contains(planOut.Text, "with your chat_id.") {
+		t.Errorf("expected watchdog reminder with generic chat_id hint when omitted, got: %s", planOut.Text)
+	}
+
+	// Explicit chat_id in context includes concrete chat_id=<id> in watchdog reminder.
+	explicitRaw, _ := json.Marshal(map[string]any{
+		"plan": []map[string]any{{"step": "run tests", "status": "in_progress"}},
+	})
+	explicitPlan := h.toolMap["update_plan"].Handler(chatctx.WithID(context.Background(), "c_explicit99"), explicitRaw)
+	if explicitPlan.IsError || !strings.Contains(explicitPlan.Text, "with chat_id=c_explicit99.") {
+		t.Errorf("expected explicit chat_id in watchdog reminder, got isErr=%v text=%s", explicitPlan.IsError, explicitPlan.Text)
+	}
+
+	// Completed plan omits watchdog reminder even when WatchdogReminder=true.
+	donePlan := h.call("update_plan", map[string]any{
+		"explanation": "all done",
+		"plan": []map[string]any{
+			{"step": "audit tools", "status": "completed"},
+			{"step": "run tests", "status": "completed"},
+		},
+	})
+	if donePlan.IsError || strings.Contains(donePlan.Text, "[Watchdog reminder:") {
+		t.Errorf("expected no watchdog reminder when all plan steps are completed, got isErr=%v text=%s", donePlan.IsError, donePlan.Text)
+	}
+
+	// Disabling WatchdogReminder omits the reminder on incomplete update_plan.
+	h.cfg.WatchdogReminder = false
+	noWdPlan := h.call("update_plan", map[string]any{
+		"explanation": "no watchdog",
+		"plan": []map[string]any{
+			{"step": "run tests", "status": "in_progress"},
+		},
+	})
+	if noWdPlan.IsError || strings.Contains(noWdPlan.Text, "[Watchdog reminder:") {
+		t.Errorf("expected no watchdog reminder when WatchdogReminder=false, got isErr=%v text=%s", noWdPlan.IsError, noWdPlan.Text)
+	}
+	h.cfg.WatchdogReminder = true
 
 	// Spill an artifact and record file ops before session_handoff
 	if _, err := h.artifacts.Spill("test-session", []byte("build log line\n")); err != nil {

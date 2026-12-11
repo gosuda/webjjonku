@@ -108,6 +108,9 @@ func printFailureDetail(w interface{ Write([]byte) (int, error) }, rec failure.R
 	if rec.CallID != "" {
 		fmt.Fprintf(w, "Call ID:     %s\n", rec.CallID)
 	}
+	if rec.ChatID != "" {
+		fmt.Fprintf(w, "Chat ID:     %s\n", rec.ChatID)
+	}
 	fmt.Fprintf(w, "Version:     %s (%s/%s)\n", rec.Version, rec.OS, rec.Arch)
 	fmt.Fprintf(w, "Fingerprint: %s\n", rec.Fingerprint)
 	fmt.Fprintf(w, "Error:       %s\n", rec.Error)

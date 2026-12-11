@@ -154,6 +154,9 @@ func (r *liveRenderer) Render(ev hub.Event) {
 		if ev.RPCMethod != "" {
 			e = e.Str("rpc", ev.RPCMethod)
 		}
+		if ev.ChatID != "" {
+			e = e.Str("chat", ev.ChatID)
+		}
 		if ev.Error != "" {
 			e = e.Str("err", ev.Error)
 		}
@@ -162,6 +165,9 @@ func (r *liveRenderer) Render(ev hub.Event) {
 	case "tool":
 		e := r.logger.WithLevel(lvl).
 			Str("name", ev.Tool)
+		if ev.ChatID != "" {
+			e = e.Str("chat", ev.ChatID)
+		}
 		if ev.Action != "" {
 			e = e.Str("action", ev.Action)
 		}
@@ -234,9 +240,12 @@ func (r *liveRenderer) Render(ev hub.Event) {
 		e.Msg(ev.Summary)
 
 	default:
-		r.logger.WithLevel(lvl).
-			Str("kind", ev.Kind).
-			Msg(ev.Summary)
+		e := r.logger.WithLevel(lvl).
+			Str("kind", ev.Kind)
+		if ev.ChatID != "" {
+			e = e.Str("chat", ev.ChatID)
+		}
+		e.Msg(ev.Summary)
 	}
 }
 

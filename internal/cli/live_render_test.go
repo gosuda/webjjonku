@@ -479,3 +479,46 @@ func TestLiveRendererErrorCardLongExecAndNestedSnippets(t *testing.T) {
 		t.Errorf("color mode expected bold cyan $ command line:\n%q", colorOut)
 	}
 }
+
+func TestLiveRendererIncludesChatIDWhenPresent(t *testing.T) {
+	t.Parallel()
+
+	noColor := false
+	var buf bytes.Buffer
+	r := newLiveRenderer(&buf, t.TempDir(), true, &noColor)
+
+	r.Render(hub.Event{
+		Time:       time.Now(),
+		Level:      "info",
+		Kind:       "http",
+		Method:     "POST",
+		Path:       "/mcp",
+		StatusCode: 200,
+		DurationMs: 5,
+		RPCMethod:  "tools/call",
+		ChatID:     "c_http123456",
+	})
+	r.Render(hub.Event{
+		Time:       time.Now(),
+		Level:      "info",
+		Kind:       "tool",
+		Tool:       "read_file",
+		ToolStatus: "ok",
+		DurationMs: 3,
+		ChatID:     "c_tool123456",
+	})
+	r.Render(hub.Event{
+		Time:    time.Now(),
+		Level:   "info",
+		Kind:    "custom",
+		Summary: "hello",
+		ChatID:  "c_misc123456",
+	})
+
+	out := buf.String()
+	for _, want := range []string{"chat=c_http123456", "chat=c_tool123456", "chat=c_misc123456"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in rendered output:\n%s", want, out)
+		}
+	}
+}

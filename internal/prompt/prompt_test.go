@@ -343,7 +343,7 @@ func TestGemPromptsCompliance(t *testing.T) {
 	if hangulRE.MatchString(en) {
 		t.Error("GemPromptEN must remain English-only")
 	}
-	for _, tok := range []string{"get_agent_brief", ProjectDocSeparator, "edit", "write_file", "exec_command", "write_stdin", "skills_read", "PUT N.=M:", "PUT N*:", "CUT N.=M [@name]", "list_projects", "chat_id", "./.webjjonku_chat_id", "clock_curr_time", "ONE-SHOT WATCHDOG", "NOW + 10 MINUTES"} {
+	for _, tok := range []string{"get_agent_brief", ProjectDocSeparator, "edit", "write_file", "exec_command", "write_stdin", "skills_read", "PUT N.=M:", "PUT N*:", "CUT N.=M [@name]", "list_projects", "chat_id", "./.webjjonku_chat_id", "update_plan", "clock_curr_time", "ONE-SHOT WATCHDOG", "NOW + 10 MINUTES"} {
 		if !strings.Contains(en, tok) {
 			t.Errorf("GemPromptEN missing %q", tok)
 		}

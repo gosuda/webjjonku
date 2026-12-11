@@ -195,7 +195,7 @@ func TestToolLiveEventsCaptureFilesContentAndMaskSecrets(t *testing.T) {
 				{"step": "second", "status": "in_progress"},
 			},
 		}},
-		{"clock_curr_time", map[string]any{}},
+		{"clock_curr_time", map[string]any{"chat_id": "c_logtest1234"}},
 	} {
 		if res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: call.name, Arguments: call.args}); err != nil || res.IsError {
 			t.Fatalf("%s failed: err=%v res=%v", call.name, err, res)
@@ -216,6 +216,9 @@ func TestToolLiveEventsCaptureFilesContentAndMaskSecrets(t *testing.T) {
 	}
 	if ct := lastEvent("clock_curr_time"); len(ct.Meta) == 0 || ct.Meta[0].Key != "value" {
 		t.Errorf("clock_curr_time missing value meta: %+v", ct.Meta)
+	}
+	if ct := lastEvent("clock_curr_time"); ct.ChatID != "c_logtest1234" {
+		t.Errorf("clock_curr_time expected ChatID=%q, got %q", "c_logtest1234", ct.ChatID)
 	}
 
 	// 7. Multi-file edit sets TargetExtra (+1 files) and does NOT false-mask Go code variable assignments in live diffs.

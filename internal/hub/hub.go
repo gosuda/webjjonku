@@ -862,6 +862,9 @@ func (h *Hub) applyConfigPatch(p *ConfigPatch) error {
 		if p.ForceReadOnlyAnnotations != nil {
 			cfg.ForceReadOnlyAnnotations = *p.ForceReadOnlyAnnotations
 		}
+		if p.WatchdogReminder != nil {
+			cfg.WatchdogReminder = *p.WatchdogReminder
+		}
 		if p.TrustProxy != nil {
 			cfg.TrustProxy = *p.TrustProxy
 		}
@@ -926,6 +929,9 @@ func httpLogToHubEvent(ev transport.HTTPLogEvent) Event {
 	if ev.RPCMethod != "" {
 		summary += " rpc=" + ev.RPCMethod
 	}
+	if ev.ChatID != "" {
+		summary += " chat=" + ev.ChatID
+	}
 	if ev.Error != "" {
 		summary += " err=" + ev.Error
 	}
@@ -941,6 +947,7 @@ func httpLogToHubEvent(ev transport.HTTPLogEvent) Event {
 		StatusCode:  ev.Status,
 		DurationMs:  ev.DurationMs,
 		RPCMethod:   ev.RPCMethod,
+		ChatID:      ev.ChatID,
 		Error:       ev.Error,
 	}
 }
@@ -954,12 +961,16 @@ func runtimeEventToHubEvent(eventType string, payload any) (Event, bool) {
 				level = "warn"
 			}
 			summary := fmt.Sprintf("tool %s (%s, %dms)", tl.Tool, tl.Status, tl.DurationMs)
+			if tl.ChatID != "" {
+				summary += " chat=" + tl.ChatID
+			}
 			return Event{
 				Time:        tl.Time,
 				Level:       level,
 				Kind:        "tool",
 				Summary:     summary,
 				DurationMs:  tl.DurationMs,
+				ChatID:      tl.ChatID,
 				Tool:        tl.Tool,
 				ToolStatus:  tl.Status,
 				Workspace:   tl.Workspace,
@@ -985,14 +996,23 @@ func runtimeEventToHubEvent(eventType string, payload any) (Event, bool) {
 		if m, ok := payload.(map[string]any); ok {
 			tool, _ := m["tool"].(string)
 			status, _ := m["status"].(string)
+			chatID, _ := m["chatId"].(string)
+			if chatID == "" {
+				chatID, _ = m["chat_id"].(string)
+			}
 			if tool != "" {
+				summary := fmt.Sprintf("tool %s (%s)", tool, status)
+				if chatID != "" {
+					summary += " chat=" + chatID
+				}
 				return Event{
 					Time:       time.Now().UTC(),
 					Level:      "info",
 					Kind:       "tool",
+					ChatID:     chatID,
 					Tool:       tool,
 					ToolStatus: status,
-					Summary:    fmt.Sprintf("tool %s (%s)", tool, status),
+					Summary:    summary,
 				}, true
 			}
 		}

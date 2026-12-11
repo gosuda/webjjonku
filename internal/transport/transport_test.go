@@ -269,10 +269,41 @@ func TestOnHTTPRequestRedactsMagicKeyAndPeeksRPCMethod(t *testing.T) {
 	}
 	_ = resp401.Body.Close()
 
+	// 3. Magic Link tools/call POST extracts chat_id from params.arguments into HTTPLogEvent.
+	callBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"clock_curr_time","arguments":{"chat_id":"c_peek123456"}}}`
+	reqCall, _ := http.NewRequest(http.MethodPost, ts.URL+"/m/"+authEng.MagicKey()+"/mcp", strings.NewReader(callBody))
+	reqCall.Header.Set("Content-Type", "application/json")
+	reqCall.Header.Set("Accept", "application/json")
+	respCall, err := http.DefaultClient.Do(reqCall)
+	if err != nil {
+		t.Fatalf("POST magic tools/call: %v", err)
+	}
+	_ = respCall.Body.Close()
+
+	// 4. Invalid/log-injection chat_id in pre-auth HTTP body must be dropped, while >4KiB valid tools/call extracts chat_id.
+	badChatBody := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"clock_curr_time","arguments":{"chat_id":"c_bad\nerr=injected"}}}`
+	reqBad, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(badChatBody))
+	reqBad.Header.Set("Content-Type", "application/json")
+	respBad, err := http.DefaultClient.Do(reqBad)
+	if err != nil {
+		t.Fatalf("POST /mcp bad chat_id: %v", err)
+	}
+	_ = respBad.Body.Close()
+
+	bigPad := strings.Repeat("x", 5000)
+	bigCallBody := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_file","arguments":{"chat_id":"c_large987654","content":"` + bigPad + `"}}}`
+	reqBig, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(bigCallBody))
+	reqBig.Header.Set("Content-Type", "application/json")
+	respBig, err := http.DefaultClient.Do(reqBig)
+	if err != nil {
+		t.Fatalf("POST /mcp large body: %v", err)
+	}
+	_ = respBig.Body.Close()
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(events) != 2 {
-		t.Fatalf("expected 2 HTTP log events, got %d: %+v", len(events), events)
+	if len(events) != 5 {
+		t.Fatalf("expected 5 HTTP log events, got %d: %+v", len(events), events)
 	}
 	if strings.Contains(events[0].Path, authEng.MagicKey()) || events[0].Path != "/m/[REDACTED]/mcp" {
 		t.Fatalf("magic key leaked or wrong sanitized path: %q", events[0].Path)
@@ -282,6 +313,15 @@ func TestOnHTTPRequestRedactsMagicKeyAndPeeksRPCMethod(t *testing.T) {
 	}
 	if events[1].Status != http.StatusUnauthorized || events[1].Error == "" {
 		t.Fatalf("expected 401 with error summary in event[1]: %+v", events[1])
+	}
+	if events[2].RPCMethod != "tools/call" || events[2].ChatID != "c_peek123456" {
+		t.Fatalf("expected RPCMethod=tools/call and ChatID=c_peek123456 in event[2]: %+v", events[2])
+	}
+	if events[3].RPCMethod != "tools/call" || events[3].ChatID != "" {
+		t.Fatalf("expected invalid/injected chat_id to be dropped in event[3]: %+v", events[3])
+	}
+	if events[4].RPCMethod != "tools/call" || events[4].ChatID != "c_large987654" {
+		t.Fatalf("expected large >4KiB tools/call to extract ChatID=c_large987654 in event[4]: %+v", events[4])
 	}
 }
 

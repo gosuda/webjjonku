@@ -32,6 +32,7 @@ const (
 type Event struct {
 	Timestamp  time.Time      `json:"timestamp"`
 	CallID     string         `json:"callId,omitempty"`
+	ChatID     string         `json:"chatId,omitempty"`
 	Category   string         `json:"category,omitempty"`
 	Tool       string         `json:"tool,omitempty"`
 	Action     string         `json:"action,omitempty"`
