@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,7 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/loopguard"
 	"gosuda.org/webjjonku/internal/snapcompact"
 	"gosuda.org/webjjonku/internal/workspace"
 )
@@ -45,6 +48,31 @@ func getConfig(deps *Deps) *config.Config {
 	return config.Default()
 }
 
+func guardFor(deps *Deps, ctx context.Context) *loopguard.Guard {
+	if deps == nil {
+		return nil
+	}
+	if deps.GuardFor != nil {
+		if g := deps.GuardFor(ctx); g != nil {
+			return g
+		}
+	}
+	return deps.Guard
+}
+
+func invalidateReadCache(deps *Deps, ctx context.Context, canonicalPath string) {
+	if deps == nil || canonicalPath == "" {
+		return
+	}
+	if deps.InvalidateReadCache != nil {
+		deps.InvalidateReadCache(canonicalPath)
+		return
+	}
+	if g := guardFor(deps, ctx); g != nil {
+		g.InvalidatePath(canonicalPath)
+	}
+}
+
 func randomHex(nBytes int) (string, error) {
 	buf := make([]byte, nBytes)
 	if _, err := rand.Read(buf); err != nil {
@@ -56,10 +84,14 @@ func randomHex(nBytes int) (string, error) {
 // readFileConfined reads a regular file strictly inside the workspace manager's pooled *os.Root.
 // If maxBytes > 0 and the file exceeds maxBytes, an error is returned without reading unbounded data.
 func readFileConfined(m *workspace.Manager, target string, maxBytes int64) (workspace.ResolvedPath, []byte, error) {
+	return readFileConfinedFor(m, chatctx.DefaultID, target, maxBytes)
+}
+
+func readFileConfinedFor(m *workspace.Manager, chatID, target string, maxBytes int64) (workspace.ResolvedPath, []byte, error) {
 	if m == nil {
 		return workspace.ResolvedPath{}, nil, errors.New("workspace manager not initialized")
 	}
-	resolved, err := m.ResolvePath(target)
+	resolved, err := m.ResolvePathFor(chatID, target)
 	if err != nil {
 		return workspace.ResolvedPath{}, nil, err
 	}

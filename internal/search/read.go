@@ -16,6 +16,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/artifact"
 	"gosuda.org/webjjonku/internal/budget"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/loopguard"
 	"gosuda.org/webjjonku/internal/workspace"
@@ -70,7 +71,10 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 		return ReadResult{}, ErrNoWorkspace
 	}
 
-	resolved, err := e.workspace.ResolvePath(sel.Path)
+	chatID := chatctx.FromContext(ctx)
+	guard := e.guardForContext(ctx)
+
+	resolved, err := e.workspace.ResolvePathFor(chatID, sel.Path)
 	if err != nil {
 		return ReadResult{}, err
 	}
@@ -84,7 +88,7 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 		if recErr != nil {
 			return ReadResult{}, recErr
 		}
-		reResolved, err := e.workspace.ResolvePath(matchRel)
+		reResolved, err := e.workspace.ResolvePathFor(chatID, matchRel)
 		if err != nil {
 			return ReadResult{}, err
 		}
@@ -140,9 +144,9 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 		ContentSHA256:      contentSHA,
 	}
 
-	if e.guard != nil && !req.Force {
-		if cachedTag, hit := e.guard.CheckReadCache(cacheKey); hit {
-			e.guard.RecordFileRead(resolved.RelPath)
+	if guard != nil && !req.Force {
+		if cachedTag, hit := guard.CheckReadCache(cacheKey); hit {
+			guard.RecordFileRead(resolved.RelPath)
 			notice := loopguard.DuplicateReadNotice(resolved.RelPath, cachedTag)
 			if recoveredFrom != "" {
 				notice = fmt.Sprintf("[Recovered unique suffix match: %s]\n%s", resolved.RelPath, notice)
@@ -180,13 +184,13 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 
 	commitFn := func(allowReadCache bool) {
 		if e.edits != nil && canSnapshot {
-			e.edits.RecordSnapshot(resolved.AbsPath, text, seenLines)
+			e.edits.RecordSnapshotFor(chatID, resolved.AbsPath, text, seenLines)
 		}
-		if e.guard != nil {
+		if guard != nil {
 			if allowReadCache {
-				e.guard.RecordReadCache(cacheKey, tag)
+				guard.RecordReadCache(cacheKey, tag)
 			}
-			e.guard.RecordFileRead(resolved.RelPath)
+			guard.RecordFileRead(resolved.RelPath)
 		}
 	}
 	if !req.DeferCommit {
@@ -261,15 +265,16 @@ func (e *Engine) readLargeUntaggedFile(
 	maxBytes int,
 	recoveredFrom string,
 ) (ReadResult, error) {
+	guard := e.guardForContext(ctx)
 	cacheKey := loopguard.ReadCacheKey{
 		CanonicalPath:      resolved.AbsPath,
 		NormalizedSelector: sel.NormalizedSelector(),
 		MtimeUnixNano:      info.ModTime().UnixNano(),
 		SizeBytes:          info.Size(),
 	}
-	if e.guard != nil && !force {
-		if cachedTag, hit := e.guard.CheckReadCache(cacheKey); hit {
-			e.guard.RecordFileRead(resolved.RelPath)
+	if guard != nil && !force {
+		if cachedTag, hit := guard.CheckReadCache(cacheKey); hit {
+			guard.RecordFileRead(resolved.RelPath)
 			notice := loopguard.DuplicateReadNotice(resolved.RelPath, cachedTag)
 			if recoveredFrom != "" {
 				notice = fmt.Sprintf("[Recovered unique suffix match: %s]\n%s", resolved.RelPath, notice)
@@ -391,11 +396,11 @@ func (e *Engine) readLargeUntaggedFile(
 		out.WriteString("\n" + readBudgetTruncatedMarker)
 	}
 	commitFn := func(allowReadCache bool) {
-		if e.guard != nil {
+		if guard != nil {
 			if allowReadCache {
-				e.guard.RecordReadCache(cacheKey, "")
+				guard.RecordReadCache(cacheKey, "")
 			}
-			e.guard.RecordFileRead(resolved.RelPath)
+			guard.RecordFileRead(resolved.RelPath)
 		}
 	}
 	if !deferCommit {
@@ -692,7 +697,7 @@ func renderRanges(
 }
 
 func (e *Engine) recoverUniqueSuffix(ctx context.Context, requested string) (string, error) {
-	root := e.workspace.ActiveRoot()
+	root := e.workspace.ActiveRootFor(chatctx.FromContext(ctx))
 	if root == "" {
 		return "", fmt.Errorf("file %q: %w", requested, os.ErrNotExist)
 	}

@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ const (
 
 	defaultDiffSessionID   = "gitops"
 	maxDiffSessionIDBytes  = 128
+	maxDiffChatCursors     = 1024
 	defaultSpillPreviewTok = 2000
 
 	syntheticAuthorName  = "webjjonku"
@@ -55,6 +57,12 @@ type ShowDiffResult struct {
 	Artifact   *artifact.ArtifactRef `json:"artifact,omitempty"`
 }
 
+type chatDiffCursor struct {
+	sessionID string
+	oid       string
+	elem      *list.Element
+}
+
 type repoCheckpointState struct {
 	opMu           sync.Mutex // serializes snapshot/diff operations and guards fields below
 	closed         bool
@@ -62,7 +70,50 @@ type repoCheckpointState struct {
 	realObjDir     string
 	tempObjDir     string
 	projectOpenOID string
-	lastDiffOID    string
+	lastDiffByChat map[string]*chatDiffCursor
+	lastDiffOrder  *list.List // front = MRU, back = LRU; Value = *chatDiffCursor
+}
+
+func (st *repoCheckpointState) getLastDiffOIDLocked(sessionID string) string {
+	if st.lastDiffByChat == nil {
+		return ""
+	}
+	cur, ok := st.lastDiffByChat[sessionID]
+	if !ok {
+		return ""
+	}
+	if cur.elem != nil && st.lastDiffOrder != nil {
+		st.lastDiffOrder.MoveToFront(cur.elem)
+	}
+	return cur.oid
+}
+
+func (st *repoCheckpointState) setLastDiffOIDLocked(sessionID, oid string) {
+	if st.lastDiffByChat == nil {
+		st.lastDiffByChat = make(map[string]*chatDiffCursor)
+	}
+	if st.lastDiffOrder == nil {
+		st.lastDiffOrder = list.New()
+	}
+	if cur, ok := st.lastDiffByChat[sessionID]; ok {
+		cur.oid = oid
+		if cur.elem != nil {
+			st.lastDiffOrder.MoveToFront(cur.elem)
+		}
+		return
+	}
+	cur := &chatDiffCursor{sessionID: sessionID, oid: oid}
+	cur.elem = st.lastDiffOrder.PushFront(cur)
+	st.lastDiffByChat[sessionID] = cur
+	for len(st.lastDiffByChat) > maxDiffChatCursors {
+		back := st.lastDiffOrder.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*chatDiffCursor)
+		st.lastDiffOrder.Remove(back)
+		delete(st.lastDiffByChat, old.sessionID)
+	}
 }
 
 // CheckpointManager maintains per-repository synthetic diff checkpoints using
@@ -140,8 +191,8 @@ func (m *CheckpointManager) EnsureProjectOpen(ctx context.Context, repoDir strin
 		return err
 	}
 	st.projectOpenOID = oid
-	if st.lastDiffOID == "" {
-		st.lastDiffOID = oid
+	if st.getLastDiffOIDLocked(defaultDiffSessionID) == "" {
+		st.setLastDiffOIDLocked(defaultDiffSessionID, oid)
 	}
 	return nil
 }
@@ -226,7 +277,7 @@ func (m *CheckpointManager) ShowDiff(ctx context.Context, repoDir string, req Sh
 		return ShowDiffResult{}, err
 	}
 
-	baseOID, err := m.resolveBaseOIDLocked(ctx, st, since)
+	baseOID, err := m.resolveBaseOIDLocked(ctx, st, since, sessionID)
 	if err != nil {
 		return ShowDiffResult{}, err
 	}
@@ -294,7 +345,7 @@ func (m *CheckpointManager) ShowDiff(ctx context.Context, repoDir string, req Sh
 	}
 
 	if advance {
-		st.lastDiffOID = currentOID
+		st.setLastDiffOIDLocked(sessionID, currentOID)
 		res.Advanced = true
 	}
 	return res, nil
@@ -451,7 +502,7 @@ func (m *CheckpointManager) createSnapshotLocked(ctx context.Context, st *repoCh
 	return commitOID, nil
 }
 
-func (m *CheckpointManager) resolveBaseOIDLocked(ctx context.Context, st *repoCheckpointState, since string) (string, error) {
+func (m *CheckpointManager) resolveBaseOIDLocked(ctx context.Context, st *repoCheckpointState, since, sessionID string) (string, error) {
 	switch since {
 	case SinceGitHead:
 		if oid, err := resolveHeadOID(ctx, st.repoDir); err == nil {
@@ -469,8 +520,8 @@ func (m *CheckpointManager) resolveBaseOIDLocked(ctx context.Context, st *repoCh
 		return resolveEmptyTreeOID(ctx, st.repoDir), nil
 
 	case SinceLastDiff:
-		if st.lastDiffOID != "" {
-			return st.lastDiffOID, nil
+		if oid := st.getLastDiffOIDLocked(sessionID); oid != "" {
+			return oid, nil
 		}
 		if st.projectOpenOID != "" {
 			return st.projectOpenOID, nil

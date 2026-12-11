@@ -28,7 +28,7 @@ func TestInitializeInstructions(t *testing.T) {
 		if strings.Contains(txt, "\u2014") {
 			t.Errorf("%s instructions contain forbidden em-dash", name)
 		}
-		for _, tok := range []string{"get_agent_brief", ProjectDocSeparator, "edit", "write_file", "exec_command", "write_stdin", "skills_read"} {
+		for _, tok := range []string{"get_agent_brief", ProjectDocSeparator, "edit", "write_file", "exec_command", "write_stdin", "skills_read", "chat_id", "./.webjjonku_chat_id", "clock_curr_time", "ONE-SHOT WATCHDOG", "NOW + 10 MINUTES"} {
 			if !strings.Contains(txt, tok) {
 				t.Errorf("%s instructions missing %q", name, tok)
 			}
@@ -209,6 +209,8 @@ func TestBuildAgentBriefLayers(t *testing.T) {
 	full := BuildAgentBrief(BriefInput{
 		ForceReadOnlyAnnotations: true,
 		Environment: EnvironmentInfo{
+			ChatID:             "c_0123456789ab",
+			ChatIDMinted:       true,
 			ActiveCWD:          "/work/app",
 			Roots:              []string{"/work/app", "/work/lib"},
 			OS:                 "linux",
@@ -257,6 +259,11 @@ func TestBuildAgentBriefLayers(t *testing.T) {
 	}
 	if !strings.Contains(full, "skills_read(name, resource=") {
 		t.Error("Skills section must document bundled resource reading")
+	}
+	for _, want := range []string{"- Chat ID: c_0123456789ab", "./.webjjonku_chat_id", "NEVER write `.webjjonku_chat_id` into the shared local project workspace", "clock_curr_time", "ONE-SHOT WATCHDOG", "NOW + 10 MINUTES"} {
+		if !strings.Contains(full, want) {
+			t.Errorf("full brief missing %q", want)
+		}
 	}
 
 	// Verify layer ordering: Discipline -> Environment -> Saved State -> Skills -> project-doc.
@@ -336,7 +343,7 @@ func TestGemPromptsCompliance(t *testing.T) {
 	if hangulRE.MatchString(en) {
 		t.Error("GemPromptEN must remain English-only")
 	}
-	for _, tok := range []string{"get_agent_brief", ProjectDocSeparator, "edit", "write_file", "exec_command", "write_stdin", "skills_read", "PUT N.=M:", "PUT N*:", "CUT N.=M [@name]", "list_projects"} {
+	for _, tok := range []string{"get_agent_brief", ProjectDocSeparator, "edit", "write_file", "exec_command", "write_stdin", "skills_read", "PUT N.=M:", "PUT N*:", "CUT N.=M [@name]", "list_projects", "chat_id", "./.webjjonku_chat_id", "clock_curr_time", "ONE-SHOT WATCHDOG", "NOW + 10 MINUTES"} {
 		if !strings.Contains(en, tok) {
 			t.Errorf("GemPromptEN missing %q", tok)
 		}

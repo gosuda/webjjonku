@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"gosuda.org/webjjonku/internal/chatctx"
 )
 
 // GlobRequest specifies parameters for Engine.Glob.
@@ -64,7 +65,7 @@ func (e *Engine) Glob(ctx context.Context, req GlobRequest) (GlobResult, error) 
 	if strings.TrimSpace(baseTarget) == "" {
 		baseTarget = "."
 	}
-	resolved, err := e.workspace.ResolvePath(baseTarget)
+	resolved, err := e.workspace.ResolvePathFor(chatctx.FromContext(ctx), baseTarget)
 	if err != nil {
 		return GlobResult{}, err
 	}

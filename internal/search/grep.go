@@ -20,6 +20,7 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 
 	"gosuda.org/webjjonku/internal/artifact"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/security"
 )
@@ -196,7 +197,7 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 		return GrepResult{Output: "", UsedRipgrep: usedRG}, nil
 	}
 
-	return e.formatAndSeedGrep(selected, totalMatches, fairnessTruncated, maxBytes, usedRG), nil
+	return e.formatAndSeedGrepFor(ctx, selected, totalMatches, fairnessTruncated, maxBytes, usedRG), nil
 }
 
 func (e *Engine) grepWorkspaceTargets(
@@ -214,8 +215,9 @@ func (e *Engine) grepWorkspaceTargets(
 	groupsByRoot := make(map[string]*rootGroup)
 	var rootOrder []string
 
+	chatID := chatctx.FromContext(ctx)
 	for _, raw := range rawTargets {
-		resolved, err := e.workspace.ResolvePath(raw)
+		resolved, err := e.workspace.ResolvePathFor(chatID, raw)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1495,6 +1497,18 @@ func (e *Engine) formatAndSeedGrep(
 	maxBytes int,
 	usedRG bool,
 ) GrepResult {
+	return e.formatAndSeedGrepFor(context.Background(), files, matchCount, fairnessTruncated, maxBytes, usedRG)
+}
+
+func (e *Engine) formatAndSeedGrepFor(
+	ctx context.Context,
+	files []*grepFileHits,
+	matchCount int,
+	fairnessTruncated bool,
+	maxBytes int,
+	usedRG bool,
+) GrepResult {
+	chatID := chatctx.FromContext(ctx)
 	rootsByAbs := make(map[string]*os.Root)
 	var rootClosers []func()
 	defer func() {
@@ -1509,7 +1523,7 @@ func (e *Engine) formatAndSeedGrep(
 		if !fh.isArtifact && fh.absPath != "" {
 			rootAbs := fh.rootAbs
 			if rootAbs == "" && e != nil && e.workspace != nil {
-				rootAbs = e.workspace.ActiveRoot()
+				rootAbs = e.workspace.ActiveRootFor(chatID)
 			}
 			if rootAbs != "" {
 				rootHandle, ok := rootsByAbs[rootAbs]
@@ -1635,8 +1649,8 @@ func (e *Engine) formatAndSeedGrep(
 			if len(seen) == 0 {
 				seen = []int{0}
 			}
-			e.edits.RecordSnapshot(rec.rf.hits.absPath, rec.rf.fullText, seen)
-			e.edits.RecordSeenLines(rec.rf.hits.absPath, rec.rf.tag, seen)
+			e.edits.RecordSnapshotFor(chatID, rec.rf.hits.absPath, rec.rf.fullText, seen)
+			e.edits.RecordSeenLinesFor(chatID, rec.rf.hits.absPath, rec.rf.tag, seen)
 		}
 	}
 

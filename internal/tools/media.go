@@ -13,6 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/gitops"
 	"gosuda.org/webjjonku/internal/secretshield"
@@ -64,7 +65,8 @@ func RegisterMediaTools(deps *Deps) []ToolDef {
 					}
 				}
 
-				resolved, data, err := readFileConfined(deps.Workspace, args.Path, snapcompact.MaxImageInputBytes)
+				chatID := chatctx.FromContext(ctx)
+				resolved, data, err := readFileConfinedFor(deps.Workspace, chatID, args.Path, snapcompact.MaxImageInputBytes)
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
@@ -74,8 +76,8 @@ func RegisterMediaTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("image decode/resize failed: %v", err)}
 				}
 
-				if deps.Guard != nil {
-					deps.Guard.RecordFileRead(resolved.RelPath)
+				if g := guardFor(deps, ctx); g != nil {
+					g.RecordFileRead(resolved.RelPath)
 				}
 
 				imgContent := &mcp.ImageContent{
@@ -173,7 +175,8 @@ func RegisterMediaTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("invalid mode %q: expected mcp_image or file_only", reqMode)}
 				}
 
-				activeRoot := deps.Workspace.ActiveRoot()
+				chatID := chatctx.FromContext(ctx)
+				activeRoot := deps.Workspace.ActiveRootFor(chatID)
 				var combinedText strings.Builder
 				for i, src := range args.Sources {
 					content, label, srcErr := loadPackSource(ctx, deps, activeRoot, src.Kind, src.Target)
@@ -334,14 +337,15 @@ func loadPackSource(ctx context.Context, deps *Deps, activeRoot, kind, target st
 		return "", "", errors.New("target must be non-empty")
 	}
 
+	chatID := chatctx.FromContext(ctx)
 	switch kind {
 	case "file":
-		resolved, data, err := readFileConfined(deps.Workspace, trimmed, 0)
+		resolved, data, err := readFileConfinedFor(deps.Workspace, chatID, trimmed, 0)
 		if err != nil {
 			return "", "", err
 		}
-		if deps.Guard != nil {
-			deps.Guard.RecordFileRead(resolved.RelPath)
+		if g := guardFor(deps, ctx); g != nil {
+			g.RecordFileRead(resolved.RelPath)
 		}
 		return string(data), "file: " + filepath.ToSlash(resolved.RelPath), nil
 
@@ -374,7 +378,7 @@ func loadPackSource(ctx context.Context, deps *Deps, activeRoot, kind, target st
 		case gitops.SinceLastDiff, gitops.SinceProjectOpen, gitops.SinceGitHead:
 			since = trimmed
 		default:
-			resolved, err := deps.Workspace.ResolvePath(trimmed)
+			resolved, err := deps.Workspace.ResolvePathFor(chatID, trimmed)
 			if err != nil {
 				return "", "", err
 			}
@@ -382,11 +386,16 @@ func loadPackSource(ctx context.Context, deps *Deps, activeRoot, kind, target st
 		}
 		advance := false
 		includePatch := true
+		diffSessionID := ""
+		if chatctx.IsExplicitID(chatID) {
+			diffSessionID = chatctx.StorageKey(chatID)
+		}
 		diffRes, err := deps.Checkpoints.ShowDiff(ctx, activeRoot, gitops.ShowDiffRequest{
 			Since:        since,
 			Advance:      &advance,
 			IncludePatch: &includePatch,
 			Path:         pathFilter,
+			SessionID:    diffSessionID,
 		})
 		if err != nil {
 			return "", "", err
@@ -406,11 +415,11 @@ func loadPackSource(ctx context.Context, deps *Deps, activeRoot, kind, target st
 		return text, label, nil
 
 	case "handoff":
-		relPath, err := resolveHandoffTarget(deps, activeRoot, trimmed)
+		relPath, err := resolveHandoffTarget(deps, chatID, activeRoot, trimmed)
 		if err != nil {
 			return "", "", err
 		}
-		resolved, data, err := readFileConfined(deps.Workspace, relPath, 0)
+		resolved, data, err := readFileConfinedFor(deps.Workspace, chatID, relPath, 0)
 		if err != nil {
 			return "", "", err
 		}
@@ -421,7 +430,7 @@ func loadPackSource(ctx context.Context, deps *Deps, activeRoot, kind, target st
 	}
 }
 
-func resolveHandoffTarget(deps *Deps, activeRoot, target string) (string, error) {
+func resolveHandoffTarget(deps *Deps, chatID, activeRoot, target string) (string, error) {
 	if strings.EqualFold(target, "latest") {
 		if activeRoot == "" {
 			return "", errors.New("no active workspace root is set")
@@ -455,7 +464,7 @@ func resolveHandoffTarget(deps *Deps, activeRoot, target string) (string, error)
 
 	if !strings.ContainsAny(target, `/\`) {
 		candidate := filepath.Join(".webjjonku", "handoffs", target)
-		if resolved, err := deps.Workspace.ResolvePath(candidate); err == nil && resolved.Exists {
+		if resolved, err := deps.Workspace.ResolvePathFor(chatID, candidate); err == nil && resolved.Exists {
 			return candidate, nil
 		}
 	}

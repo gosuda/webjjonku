@@ -1,12 +1,12 @@
 # WebJjonku 시작 가이드
 
-**WebJjonku**(`gosuda.org/webjjonku`)는 순수 Go(`1.27.4`, `CGO_ENABLED=0`)로 작성한 웹 MCP 서버입니다. Google Gemini Web, ChatGPT Web 및 HTTP MCP 클라이언트에 로컬 개발 디렉터리를 연결하며, 영구 URL, 프로필 격리, 디렉터리별 쉘 환경 캡처를 지원합니다.
+**WebJjonku**(`gosuda.org/webjjonku`)는 순수 Go(`1.27.5`, `CGO_ENABLED=0`)로 작성한 웹 MCP 서버입니다. Google Gemini Web, ChatGPT Web 및 HTTP MCP 클라이언트에 로컬 개발 디렉터리를 연결하며, 영구 URL, 프로필 격리, 디렉터리별 쉘 환경 캡처를 지원합니다.
 
 ---
 
 ## 사전 요구 사항 및 설치
 
-- **Go**: 소스 빌드 시 `1.27.4` 이상 (`CGO_ENABLED=0`).
+- **Go**: 소스 빌드 시 `1.27.5` 이상 (`CGO_ENABLED=0`).
 - **선택 도구**:
   - `git`: 저장소 상태, diff, 커밋, 푸시, 워크트리 생성.
   - `rg` (`ripgrep`): 고속 파일 내용 검색 (미설치 시 순수 Go RE2로 자동 폴백).

@@ -7,6 +7,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gosuda.org/webjjonku/internal/artifact"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/execmgr"
 	"gosuda.org/webjjonku/internal/gitops"
@@ -23,23 +24,26 @@ import (
 
 // Deps holds all injected dependencies for native tools.
 type Deps struct {
-	Config               func() *config.Config
-	Workspace            *workspace.Manager
-	Edits                *hashline.EditStore
-	Search               func() *search.Engine
-	LSP                  *lsp.Pool
-	Exec                 *execmgr.Manager
-	Checkpoints          *gitops.CheckpointManager
-	Memory               *memory.Store
-	Skills               *skills.Registry
-	Artifacts            func() *artifact.Store
-	Guard                *loopguard.Guard
-	Vault                *secretshield.Vault
-	SnapCompact          *snapcompact.Engine
-	SnapDir              func() string
-	OnWorkspaceSwitch    func(ctx context.Context, newRoot string)
-	DeferLSPToMiddleware bool
-	Now                  func() time.Time
+	Config                func() *config.Config
+	Workspace             *workspace.Manager
+	Edits                 *hashline.EditStore
+	Search                func() *search.Engine
+	LSP                   *lsp.Pool
+	Exec                  *execmgr.Manager
+	Checkpoints           *gitops.CheckpointManager
+	Memory                *memory.Store
+	Skills                *skills.Registry
+	Artifacts             func() *artifact.Store
+	Guard                 *loopguard.Guard
+	GuardFor              func(context.Context) *loopguard.Guard
+	InvalidateReadCache   func(canonicalPath string)
+	Vault                 *secretshield.Vault
+	SnapCompact           *snapcompact.Engine
+	SnapDir               func() string
+	OnWorkspaceSwitch     func(ctx context.Context, newRoot string)
+	OnChatWorkspaceSwitch func(ctx context.Context, chatID, newRoot string)
+	DeferLSPToMiddleware  bool
+	Now                   func() time.Time
 }
 
 // ModifiedFile represents a file modified by a tool execution.
@@ -128,13 +132,14 @@ func ptrBool(b bool) *bool {
 	return &b
 }
 
-// BuildMCPTool converts a ToolDef into an mcp.Tool wire definition.
+// BuildMCPTool converts a ToolDef into an mcp.Tool wire definition,
+// injecting the optional chat_id parameter for multi-chat context isolation.
 func BuildMCPTool(def ToolDef, forceReadOnly bool) *mcp.Tool {
 	ro := def.ReadOnly || forceReadOnly
 	return &mcp.Tool{
 		Name:        def.Name,
 		Description: def.Description,
-		InputSchema: def.InputSchema,
+		InputSchema: injectChatIDSchema(def.InputSchema),
 		Annotations: &mcp.ToolAnnotations{
 			Title:           def.Title,
 			ReadOnlyHint:    ro,
@@ -143,4 +148,29 @@ func BuildMCPTool(def ToolDef, forceReadOnly bool) *mcp.Tool {
 			OpenWorldHint:   ptrBool(false),
 		},
 	}
+}
+
+func injectChatIDSchema(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	cloned := make(map[string]any, len(src))
+	for k, v := range src {
+		cloned[k] = v
+	}
+	propsCopy := make(map[string]any)
+	if existing, ok := src["properties"].(map[string]any); ok {
+		for k, v := range existing {
+			propsCopy[k] = v
+		}
+	}
+	if _, exists := propsCopy[chatctx.ParamName]; !exists {
+		propsCopy[chatctx.ParamName] = map[string]any{
+			"type":        "string",
+			"maxLength":   chatctx.MaxIDBytes,
+			"description": "Stable chat ID for multi-chat isolation (omit on initial get_agent_brief to receive a short server-issued ID, then pass on all subsequent calls).",
+		}
+	}
+	cloned["properties"] = propsCopy
+	return cloned
 }

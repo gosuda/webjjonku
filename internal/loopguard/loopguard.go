@@ -2,6 +2,7 @@ package loopguard
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,8 @@ const (
 	LoopRingSize = 32
 	// DefaultMaxFileOps is the default display cap for FormatFileOps.
 	DefaultMaxFileOps = 20
+	// MaxReadCacheEntries bounds per-guard duplicate-read fingerprints so large multi-chat hubs stay memory-bounded.
+	MaxReadCacheEntries = 512
 )
 
 var volatileArgKeys = map[string]struct{}{
@@ -56,6 +59,12 @@ type loopEntry struct {
 	resultHash [sha256.Size]byte
 }
 
+type readCacheEntry struct {
+	key  ReadCacheKey
+	tag  string
+	elem *list.Element
+}
+
 // Guard provides thread-safe repetition detection, duplicate-read caching,
 // plan-update reminders, and session file-operation tracking.
 type Guard struct {
@@ -65,7 +74,8 @@ type Guard struct {
 	ringHead  int // next write slot
 	ringCount int // valid entries in ring (0..LoopRingSize)
 
-	readCache map[ReadCacheKey]string
+	readCache      map[ReadCacheKey]*readCacheEntry
+	readCacheOrder *list.List // front = MRU, back = LRU; Value = *readCacheEntry
 
 	mutations int
 
@@ -76,9 +86,10 @@ type Guard struct {
 // NewGuard constructs an initialized Guard.
 func NewGuard() *Guard {
 	return &Guard{
-		readCache: make(map[ReadCacheKey]string),
-		readSet:   make(map[string]struct{}),
-		writeSet:  make(map[string]struct{}),
+		readCache:      make(map[ReadCacheKey]*readCacheEntry),
+		readCacheOrder: list.New(),
+		readSet:        make(map[string]struct{}),
+		writeSet:       make(map[string]struct{}),
 	}
 }
 
@@ -146,24 +157,56 @@ func (g *Guard) CheckReadCache(key ReadCacheKey) (tag string, hit bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	tag, hit = g.readCache[key]
-	return tag, hit
+	entry, ok := g.readCache[key]
+	if !ok {
+		return "", false
+	}
+	if entry.elem != nil && g.readCacheOrder != nil {
+		g.readCacheOrder.MoveToFront(entry.elem)
+	}
+	return entry.tag, true
 }
 
 // RecordReadCache stores the snapshot tag associated with a read fingerprint.
-// Older fingerprints for the same path and selector are pruned to bound memory.
+// Older fingerprints for the same path and selector are pruned, and the total
+// map size is bounded by MaxReadCacheEntries via LRU eviction.
 func (g *Guard) RecordReadCache(key ReadCacheKey, tag string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	for existing := range g.readCache {
+	if g.readCacheOrder == nil {
+		g.readCacheOrder = list.New()
+	}
+	for existing, entry := range g.readCache {
 		if existing != key &&
 			existing.CanonicalPath == key.CanonicalPath &&
 			existing.NormalizedSelector == key.NormalizedSelector {
+			if entry.elem != nil {
+				g.readCacheOrder.Remove(entry.elem)
+			}
 			delete(g.readCache, existing)
 		}
 	}
-	g.readCache[key] = tag
+	if entry, ok := g.readCache[key]; ok {
+		entry.tag = tag
+		if entry.elem != nil {
+			g.readCacheOrder.MoveToFront(entry.elem)
+		}
+		return
+	}
+	entry := &readCacheEntry{key: key, tag: tag}
+	entry.elem = g.readCacheOrder.PushFront(entry)
+	g.readCache[key] = entry
+
+	for len(g.readCache) > MaxReadCacheEntries {
+		back := g.readCacheOrder.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*readCacheEntry)
+		g.readCacheOrder.Remove(back)
+		delete(g.readCache, old.key)
+	}
 }
 
 // InvalidatePath removes all cached read fingerprints for canonicalPath.
@@ -171,8 +214,11 @@ func (g *Guard) InvalidatePath(canonicalPath string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	for k := range g.readCache {
+	for k, entry := range g.readCache {
 		if k.CanonicalPath == canonicalPath {
+			if entry.elem != nil && g.readCacheOrder != nil {
+				g.readCacheOrder.Remove(entry.elem)
+			}
 			delete(g.readCache, k)
 		}
 	}

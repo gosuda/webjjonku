@@ -1,13 +1,13 @@
 WebJjonku License and Third-Party Notices
-Built with go1.27.4 | 32 components
+Built with go1.27.5 | 32 components
 
 Components:
 - gosuda.org/webjjonku [project]
-- std (go1.27.4) [stdlib]
-- std/vendor/golang.org/x/crypto (go1.27.4) [stdlib-vendor]
-- std/vendor/golang.org/x/net (go1.27.4) [stdlib-vendor]
-- std/vendor/golang.org/x/sys (go1.27.4) [stdlib-vendor]
-- std/vendor/golang.org/x/text (go1.27.4) [stdlib-vendor]
+- std (go1.27.5) [stdlib]
+- std/vendor/golang.org/x/crypto (go1.27.5) [stdlib-vendor]
+- std/vendor/golang.org/x/net (go1.27.5) [stdlib-vendor]
+- std/vendor/golang.org/x/sys (go1.27.5) [stdlib-vendor]
+- std/vendor/golang.org/x/text (go1.27.5) [stdlib-vendor]
 - github.com/bmatcuk/doublestar/v4 (v4.10.7) [module]
 - github.com/decred/dcrd/dcrec/secp256k1/v4 (v4.4.1) [module]
 - github.com/gofrs/flock (v0.13.2) [module]
@@ -64,7 +64,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Component: std (go1.27.4) [stdlib]
+Component: std (go1.27.5) [stdlib]
 ==============================================================================
 
 --- File: LICENSE ---
@@ -123,7 +123,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 ==============================================================================
-Component: std/vendor/golang.org/x/crypto (go1.27.4) [stdlib-vendor]
+Component: std/vendor/golang.org/x/crypto (go1.27.5) [stdlib-vendor]
 ==============================================================================
 
 --- File: LICENSE ---
@@ -182,7 +182,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 ==============================================================================
-Component: std/vendor/golang.org/x/net (go1.27.4) [stdlib-vendor]
+Component: std/vendor/golang.org/x/net (go1.27.5) [stdlib-vendor]
 ==============================================================================
 
 --- File: LICENSE ---
@@ -241,7 +241,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 ==============================================================================
-Component: std/vendor/golang.org/x/sys (go1.27.4) [stdlib-vendor]
+Component: std/vendor/golang.org/x/sys (go1.27.5) [stdlib-vendor]
 ==============================================================================
 
 --- File: LICENSE ---
@@ -300,7 +300,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 ==============================================================================
-Component: std/vendor/golang.org/x/text (go1.27.4) [stdlib-vendor]
+Component: std/vendor/golang.org/x/text (go1.27.5) [stdlib-vendor]
 ==============================================================================
 
 --- File: LICENSE ---

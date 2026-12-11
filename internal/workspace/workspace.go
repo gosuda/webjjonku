@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -10,11 +11,17 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"gosuda.org/webjjonku/internal/chatctx"
 )
 
-// MaxSymlinkHops is the maximum number of symlink expansions permitted while
-// resolving a single workspace path.
-const MaxSymlinkHops = 16
+const (
+	// MaxSymlinkHops is the maximum number of symlink expansions permitted while
+	// resolving a single workspace path.
+	MaxSymlinkHops = 16
+	// MaxChatSessions is the in-memory LRU cap for per-chat active workspace overrides.
+	MaxChatSessions = 1024
+)
 
 var (
 	// ErrEmptyPath indicates an empty or whitespace-only path was supplied.
@@ -88,15 +95,24 @@ func WithWorktreeCreator(fn WorktreeCreator) Option {
 	}
 }
 
+type chatRootState struct {
+	chatID     string
+	activeRoot string
+	changed    bool
+	elem       *list.Element
+}
+
 // Manager enforces multi-root workspace confinement, cached *os.Root handle pooling,
-// symlink hop limits, and sensitive path filtering.
+// symlink hop limits, per-chat active root isolation, and sensitive path filtering.
 type Manager struct {
-	mu               sync.RWMutex // guards roots, mounts, activeRoot, openRoots, workspaceChanged, closed
+	mu               sync.RWMutex // guards roots, mounts, activeRoot, openRoots, workspaceChanged, sessions, closed
 	roots            []string
 	mounts           []*Mount
 	activeRoot       string
 	openRoots        map[string]*os.Root
 	workspaceChanged bool
+	sessions         map[string]*chatRootState
+	sessionOrder     *list.List // front = MRU, back = LRU; Value = *chatRootState
 	closed           bool
 
 	env             sensitiveEnv
@@ -118,6 +134,8 @@ func NewManager(roots []string, activeRoot string, opts ...Option) (*Manager, er
 	m := &Manager{
 		roots:           make([]string, 0, len(roots)),
 		openRoots:       make(map[string]*os.Root),
+		sessions:        make(map[string]*chatRootState),
+		sessionOrder:    list.New(),
 		env:             env,
 		worktreeCreator: cfg.worktreeCreator,
 	}
@@ -153,11 +171,94 @@ func NewManager(roots []string, activeRoot string, opts ...Option) (*Manager, er
 	return m, nil
 }
 
-// ActiveRoot returns the canonical active workspace root, or empty if unbound.
+// ActiveRoot returns the canonical default active workspace root, or empty if unbound.
 func (m *Manager) ActiveRoot() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.activeRoot
+}
+
+// ActiveRootFor returns the canonical active workspace root for chatID, falling
+// back to the default active root when chatID has no valid per-chat override.
+func (m *Manager) ActiveRootFor(chatID string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.activeRootForLocked(chatID)
+}
+
+func (m *Manager) activeRootForLocked(chatID string) string {
+	if !chatctx.IsExplicitID(chatID) {
+		return m.activeRoot
+	}
+	if st, ok := m.sessions[chatID]; ok && st.activeRoot != "" {
+		if _, _, allowed := m.matchAllowedRootLocked(st.activeRoot); allowed {
+			return st.activeRoot
+		}
+	}
+	return m.activeRoot
+}
+
+// RestoreActiveRootFor binds a previously persisted activeRoot for an explicit chatID
+// if targetPath still exists inside allowed roots, without flipping workspaceChanged.
+func (m *Manager) RestoreActiveRootFor(chatID, targetPath string) bool {
+	if !chatctx.IsExplicitID(chatID) || strings.TrimSpace(targetPath) == "" {
+		return false
+	}
+	canon, err := m.validateExistingDir(targetPath)
+	if err != nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
+	if _, _, allowed := m.matchAllowedRootLocked(canon); !allowed {
+		return false
+	}
+	st := m.touchChatLocked(chatID)
+	if st.activeRoot == "" {
+		st.activeRoot = canon
+	}
+	return true
+}
+
+func (m *Manager) touchChatLocked(chatID string) *chatRootState {
+	if m.sessions == nil {
+		m.sessions = make(map[string]*chatRootState)
+	}
+	if m.sessionOrder == nil {
+		m.sessionOrder = list.New()
+	}
+	if st, ok := m.sessions[chatID]; ok {
+		m.sessionOrder.MoveToFront(st.elem)
+		return st
+	}
+	st := &chatRootState{chatID: chatID}
+	st.elem = m.sessionOrder.PushFront(st)
+	m.sessions[chatID] = st
+	for len(m.sessions) > MaxChatSessions {
+		back := m.sessionOrder.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*chatRootState)
+		m.sessionOrder.Remove(back)
+		delete(m.sessions, old.chatID)
+	}
+	return st
+}
+
+func (m *Manager) pruneInvalidSessionRootsLocked() {
+	for _, st := range m.sessions {
+		if st.activeRoot == "" {
+			continue
+		}
+		if _, _, ok := m.matchAllowedRootLocked(st.activeRoot); !ok {
+			st.activeRoot = ""
+			st.changed = true
+		}
+	}
 }
 
 // Roots returns a snapshot copy of all allowed canonical workspace roots.
@@ -318,6 +419,7 @@ func (m *Manager) DetachMount(id string) error {
 			m.workspaceChanged = true
 		}
 	}
+	m.pruneInvalidSessionRootsLocked()
 	return errors.Join(closeErrs...)
 }
 
@@ -399,9 +501,14 @@ func (m *Manager) RootForWorkspace(workspaceRef string) (string, error) {
 // (subParam such as "path" or "workdir") when workspaceRef matches a subdirectory
 // under the active workspace root.
 func (m *Manager) RootForWorkspaceHint(workspaceRef, subParam string) (string, error) {
+	return m.RootForWorkspaceHintFor(chatctx.DefaultID, workspaceRef, subParam)
+}
+
+// RootForWorkspaceHintFor resolves workspaceRef using chatID's active workspace root.
+func (m *Manager) RootForWorkspaceHintFor(chatID, workspaceRef, subParam string) (string, error) {
 	ref := strings.TrimSpace(workspaceRef)
 	if ref == "" {
-		active := m.ActiveRoot()
+		active := m.ActiveRootFor(chatID)
 		if active == "" {
 			return "", ErrNoActiveRoot
 		}
@@ -440,9 +547,10 @@ func (m *Manager) RootForWorkspaceHint(workspaceRef, subParam string) (string, e
 	if len(aliases) > 0 {
 		hints = append(hints, fmt.Sprintf("available workspaces: %s", strings.Join(aliases, ", ")))
 	}
-	if m.activeRoot != "" && !filepath.IsAbs(ref) && !strings.Contains(ref, "..") {
-		cand := filepath.Clean(filepath.Join(m.activeRoot, ref))
-		if _, ok := withinRoot(m.activeRoot, cand, isCaseInsensitiveOS(m.env.goos)); ok {
+	activeRoot := m.activeRootForLocked(chatID)
+	if activeRoot != "" && !filepath.IsAbs(ref) && !strings.Contains(ref, "..") {
+		cand := filepath.Clean(filepath.Join(activeRoot, ref))
+		if _, ok := withinRoot(activeRoot, cand, isCaseInsensitiveOS(m.env.goos)); ok {
 			if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
 				kind := "subdirectory"
 				if _, gitErr := os.Stat(filepath.Join(cand, ".git")); gitErr == nil {
@@ -465,20 +573,25 @@ func (m *Manager) RootForWorkspaceHint(workspaceRef, subParam string) (string, e
 // ResolvePathInWorkspace resolves relOrAbs relative to workspaceRef (a mount alias or root path)
 // without mutating global activeRoot. If workspaceRef is empty, it delegates to ResolvePath.
 func (m *Manager) ResolvePathInWorkspace(workspaceRef, relOrAbs string) (ResolvedPath, error) {
+	return m.ResolvePathInWorkspaceFor(chatctx.DefaultID, workspaceRef, relOrAbs)
+}
+
+// ResolvePathInWorkspaceFor resolves relOrAbs relative to workspaceRef using chatID's active root.
+func (m *Manager) ResolvePathInWorkspaceFor(chatID, workspaceRef, relOrAbs string) (ResolvedPath, error) {
 	if strings.TrimSpace(workspaceRef) == "" {
-		return m.ResolvePath(relOrAbs)
+		return m.ResolvePathFor(chatID, relOrAbs)
 	}
-	baseRoot, err := m.RootForWorkspace(workspaceRef)
+	baseRoot, err := m.RootForWorkspaceHintFor(chatID, workspaceRef, "")
 	if err != nil {
 		return ResolvedPath{}, err
 	}
 	if strings.TrimSpace(relOrAbs) == "" || strings.TrimSpace(relOrAbs) == "." {
-		return m.ResolvePath(baseRoot)
+		return m.ResolvePathFor(chatID, baseRoot)
 	}
 	if filepath.IsAbs(relOrAbs) {
-		return m.ResolvePath(relOrAbs)
+		return m.ResolvePathFor(chatID, relOrAbs)
 	}
-	return m.resolveRelativeTo(baseRoot, relOrAbs)
+	return m.resolveRelativeToFor(chatID, baseRoot, relOrAbs)
 }
 
 func (m *Manager) uniqueAliasLocked(base string) string {
@@ -555,15 +668,22 @@ func (m *Manager) RemoveRoot(dir string) error {
 			m.workspaceChanged = true
 		}
 	}
+	m.pruneInvalidSessionRootsLocked()
 
 	return errors.Join(closeErrs...)
 }
 
-// SetActiveRoot switches the active workspace root to targetPath, which must be
+// SetActiveRoot switches the default active workspace root to targetPath, which must be
 // an allowed root or a subdirectory inside one. When createWorktree is true, the
 // configured WorktreeCreator is invoked outside the manager lock and the created
 // worktree directory is registered and bound as the active root.
 func (m *Manager) SetActiveRoot(ctx context.Context, targetPath string, createWorktree bool) (RootInfo, error) {
+	return m.SetActiveRootFor(ctx, chatctx.DefaultID, targetPath, createWorktree)
+}
+
+// SetActiveRootFor switches the active workspace root strictly for chatID (without
+// affecting other chats or the default root when chatID is explicit).
+func (m *Manager) SetActiveRootFor(ctx context.Context, chatID, targetPath string, createWorktree bool) (RootInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return RootInfo{}, err
 	}
@@ -571,12 +691,14 @@ func (m *Manager) SetActiveRoot(ctx context.Context, targetPath string, createWo
 		return RootInfo{}, err
 	}
 
+	explicit := chatctx.IsExplicitID(chatID)
+
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
 		return RootInfo{}, ErrClosed
 	}
-	curActive := m.activeRoot
+	curActive := m.activeRootForLocked(chatID)
 	creator := m.worktreeCreator
 	m.mu.RUnlock()
 
@@ -610,7 +732,14 @@ func (m *Manager) SetActiveRoot(ctx context.Context, targetPath string, createWo
 		if _, _, stillAllowed := m.matchAllowedRootLocked(canon); !stillAllowed {
 			return RootInfo{}, fmt.Errorf("%q: %w", canon, ErrOutsideWorkspace)
 		}
-		if !samePath(m.activeRoot, canon, m.env.goos) {
+		if explicit {
+			st := m.touchChatLocked(chatID)
+			prev := m.activeRootForLocked(chatID)
+			if !samePath(prev, canon, m.env.goos) {
+				st.changed = true
+			}
+			st.activeRoot = canon
+		} else if !samePath(m.activeRoot, canon, m.env.goos) {
 			m.activeRoot = canon
 			m.workspaceChanged = true
 		}
@@ -638,7 +767,14 @@ func (m *Manager) SetActiveRoot(ctx context.Context, targetPath string, createWo
 	if !m.hasRootLocked(wtCanon) {
 		m.roots = append(m.roots, wtCanon)
 	}
-	if !samePath(m.activeRoot, wtCanon, m.env.goos) {
+	if explicit {
+		st := m.touchChatLocked(chatID)
+		prev := m.activeRootForLocked(chatID)
+		if !samePath(prev, wtCanon, m.env.goos) {
+			st.changed = true
+		}
+		st.activeRoot = wtCanon
+	} else if !samePath(m.activeRoot, wtCanon, m.env.goos) {
 		m.activeRoot = wtCanon
 		m.workspaceChanged = true
 	}
@@ -723,17 +859,39 @@ func (m *Manager) Close() error {
 	return errors.Join(errs...)
 }
 
-// WorkspaceChanged reports whether the active workspace root has changed since the last ack.
+// WorkspaceChanged reports whether the default active workspace root has changed since the last ack.
 func (m *Manager) WorkspaceChanged() bool {
+	return m.WorkspaceChangedFor(chatctx.DefaultID)
+}
+
+// WorkspaceChangedFor reports whether chatID's active workspace root has changed since the last ack.
+func (m *Manager) WorkspaceChangedFor(chatID string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if chatctx.IsExplicitID(chatID) {
+		if st, ok := m.sessions[chatID]; ok {
+			return st.changed
+		}
+		return false
+	}
 	return m.workspaceChanged
 }
 
-// AckWorkspaceChanged clears the workspace-changed indicator.
+// AckWorkspaceChanged clears the default workspace-changed indicator.
 func (m *Manager) AckWorkspaceChanged() {
+	m.AckWorkspaceChangedFor(chatctx.DefaultID)
+}
+
+// AckWorkspaceChangedFor clears chatID's workspace-changed indicator.
+func (m *Manager) AckWorkspaceChangedFor(chatID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if chatctx.IsExplicitID(chatID) {
+		if st, ok := m.sessions[chatID]; ok {
+			st.changed = false
+		}
+		return
+	}
 	m.workspaceChanged = false
 }
 
@@ -746,6 +904,11 @@ func (m *Manager) IsSensitivePath(p string) bool {
 // follows symlinks and dangling-symlink ancestors up to MaxSymlinkHops, enforces containment
 // within allowed roots, and rejects paths on the OS sensitive path denylist.
 func (m *Manager) ResolvePath(relOrAbs string) (ResolvedPath, error) {
+	return m.ResolvePathFor(chatctx.DefaultID, relOrAbs)
+}
+
+// ResolvePathFor resolves relOrAbs using chatID's active workspace root.
+func (m *Manager) ResolvePathFor(chatID, relOrAbs string) (ResolvedPath, error) {
 	if err := checkBasicPath(relOrAbs); err != nil {
 		return ResolvedPath{}, err
 	}
@@ -755,7 +918,7 @@ func (m *Manager) ResolvePath(relOrAbs string) (ResolvedPath, error) {
 		m.mu.RUnlock()
 		return ResolvedPath{}, ErrClosed
 	}
-	active := m.activeRoot
+	active := m.activeRootForLocked(chatID)
 	rootsCopy := make([]string, len(m.roots))
 	copy(rootsCopy, m.roots)
 	mountsCopy := make([]Mount, 0, len(m.mounts))
@@ -789,7 +952,7 @@ func (m *Manager) ResolvePath(relOrAbs string) (ResolvedPath, error) {
 	return m.finalizeResolvedPath(relOrAbs, rawCandidate, rootsCopy, mountsCopy, active)
 }
 
-func (m *Manager) resolveRelativeTo(baseRoot, rel string) (ResolvedPath, error) {
+func (m *Manager) resolveRelativeToFor(chatID, baseRoot, rel string) (ResolvedPath, error) {
 	if err := checkBasicPath(rel); err != nil {
 		return ResolvedPath{}, err
 	}
@@ -798,7 +961,7 @@ func (m *Manager) resolveRelativeTo(baseRoot, rel string) (ResolvedPath, error) 
 		m.mu.RUnlock()
 		return ResolvedPath{}, ErrClosed
 	}
-	active := m.activeRoot
+	active := m.activeRootForLocked(chatID)
 	rootsCopy := make([]string, len(m.roots))
 	copy(rootsCopy, m.roots)
 	mountsCopy := make([]Mount, 0, len(m.mounts))

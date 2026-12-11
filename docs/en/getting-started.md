@@ -1,12 +1,12 @@
 # Getting started with WebJjonku
 
-**WebJjonku** (`gosuda.org/webjjonku`) is a Pure Go (`1.27.4`, `CGO_ENABLED=0`) Web MCP server built on `github.com/modelcontextprotocol/go-sdk` (`v1.8.0`). It connects multiple local developer workspaces to Google Gemini Web, ChatGPT Web, and HTTP MCP clients with persistent URLs, isolated profiles, and per-directory shell environments.
+**WebJjonku** (`gosuda.org/webjjonku`) is a Pure Go (`1.27.5`, `CGO_ENABLED=0`) Web MCP server built on `github.com/modelcontextprotocol/go-sdk` (`v1.8.0`). It connects multiple local developer workspaces to Google Gemini Web, ChatGPT Web, and HTTP MCP clients with persistent URLs, isolated profiles, and per-directory shell environments.
 
 ---
 
 ## Prerequisites and installation
 
-- **Go**: `1.27.4` or newer for building from source (`CGO_ENABLED=0`).
+- **Go**: `1.27.5` or newer for building from source (`CGO_ENABLED=0`).
 - **Optional runtime companions**:
   - `git` for repository status, diff, commit, push, and worktree creation.
   - `rg` (ripgrep) for fast content search (falls back to Pure Go RE2 when absent).

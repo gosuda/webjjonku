@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/gitops"
 	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/lsp"
@@ -21,6 +22,7 @@ import (
 // confinedFileIO implements hashline.FileIO strictly through workspace.Manager and pooled *os.Root handles.
 type confinedFileIO struct {
 	manager     *workspace.Manager
+	chatID      string
 	allowShell  bool
 	checkpoints *gitops.CheckpointManager
 	ctx         context.Context
@@ -28,12 +30,17 @@ type confinedFileIO struct {
 }
 
 func newConfinedFileIO(m *workspace.Manager, allowShell bool) *confinedFileIO {
-	return &confinedFileIO{manager: m, allowShell: allowShell}
+	return newConfinedFileIOFor(m, chatctx.DefaultID, allowShell)
 }
 
-func newConfinedFileIOWithCheckpoints(ctx context.Context, m *workspace.Manager, allowShell bool, cp *gitops.CheckpointManager) *confinedFileIO {
+func newConfinedFileIOFor(m *workspace.Manager, chatID string, allowShell bool) *confinedFileIO {
+	return &confinedFileIO{manager: m, chatID: chatID, allowShell: allowShell}
+}
+
+func newConfinedFileIOWithCheckpoints(ctx context.Context, m *workspace.Manager, chatID string, allowShell bool, cp *gitops.CheckpointManager) *confinedFileIO {
 	return &confinedFileIO{
 		manager:     m,
+		chatID:      chatID,
 		allowShell:  allowShell,
 		checkpoints: cp,
 		ctx:         ctx,
@@ -70,7 +77,7 @@ func (f *confinedFileIO) ResolveCanonical(path string) (string, error) {
 	if f == nil || f.manager == nil {
 		return "", errors.New("workspace manager not initialized")
 	}
-	resolved, err := f.manager.ResolvePath(path)
+	resolved, err := f.manager.ResolvePathFor(f.chatID, path)
 	if err != nil {
 		return "", err
 	}
@@ -81,7 +88,7 @@ func (f *confinedFileIO) ReadFile(canonical string) ([]byte, error) {
 	if f == nil || f.manager == nil {
 		return nil, errors.New("workspace manager not initialized")
 	}
-	_, data, err := readFileConfined(f.manager, canonical, 0)
+	_, data, err := readFileConfinedFor(f.manager, f.chatID, canonical, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +99,7 @@ func (f *confinedFileIO) WriteFileAtomic(canonical string, data []byte) error {
 	if f == nil || f.manager == nil {
 		return errors.New("workspace manager not initialized")
 	}
-	resolved, err := f.manager.ResolvePath(canonical)
+	resolved, err := f.manager.ResolvePathFor(f.chatID, canonical)
 	if err != nil {
 		return err
 	}
@@ -111,7 +118,7 @@ func (f *confinedFileIO) RemoveFile(canonical string) error {
 	if f == nil || f.manager == nil {
 		return errors.New("workspace manager not initialized")
 	}
-	resolved, err := f.manager.ResolvePath(canonical)
+	resolved, err := f.manager.ResolvePathFor(f.chatID, canonical)
 	if err != nil {
 		return err
 	}
@@ -143,11 +150,11 @@ func (f *confinedFileIO) RenameFile(oldCanonical, newCanonical string) error {
 	if f == nil || f.manager == nil {
 		return errors.New("workspace manager not initialized")
 	}
-	oldRes, err := f.manager.ResolvePath(oldCanonical)
+	oldRes, err := f.manager.ResolvePathFor(f.chatID, oldCanonical)
 	if err != nil {
 		return err
 	}
-	newRes, err := f.manager.ResolvePath(newCanonical)
+	newRes, err := f.manager.ResolvePathFor(f.chatID, newCanonical)
 	if err != nil {
 		return err
 	}
@@ -387,7 +394,8 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					writeContent = unmasked
 				}
 
-				resolved, err := deps.Workspace.ResolvePath(args.Path)
+				chatID := chatctx.FromContext(ctx)
+				resolved, err := deps.Workspace.ResolvePathFor(chatID, args.Path)
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
@@ -395,7 +403,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
 
-				fileIO := newConfinedFileIO(deps.Workspace, cfg.AllowShell)
+				fileIO := newConfinedFileIOFor(deps.Workspace, chatID, cfg.AllowShell)
 
 				var beforeLines []string
 				var beforeTag string
@@ -442,11 +450,11 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 
 				newTag := hashline.FileHash(writeContent)
 				if deps.Edits != nil {
-					newTag = deps.Edits.RecordSnapshot(resolved.AbsPath, writeContent, nil)
+					newTag = deps.Edits.RecordSnapshotFor(chatID, resolved.AbsPath, writeContent, nil)
 				}
-				if deps.Guard != nil {
-					deps.Guard.InvalidatePath(resolved.AbsPath)
-					deps.Guard.RecordFileWrite(resolved.RelPath)
+				invalidateReadCache(deps, ctx, resolved.AbsPath)
+				if g := guardFor(deps, ctx); g != nil {
+					g.RecordFileWrite(resolved.RelPath)
 				}
 
 				modifiedFiles := []ModifiedFile{{
@@ -532,13 +540,16 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
 				}
 
-				activeRoot := deps.Workspace.ActiveRoot()
+				chatID := chatctx.FromContext(ctx)
+				activeRoot := deps.Workspace.ActiveRootFor(chatID)
 				if deps.Checkpoints != nil && activeRoot != "" {
 					_ = deps.Checkpoints.RecordPreMutation(ctx, activeRoot)
 				}
 
-				fileIO := newConfinedFileIOWithCheckpoints(ctx, deps.Workspace, cfg.AllowShell, deps.Checkpoints)
-				var applyOpts hashline.ApplyOptions
+				fileIO := newConfinedFileIOWithCheckpoints(ctx, deps.Workspace, chatID, cfg.AllowShell, deps.Checkpoints)
+				applyOpts := hashline.ApplyOptions{
+					ChatID: chatID,
+				}
 				if deps.Vault != nil {
 					applyOpts.Unmask = deps.Vault.UnmaskStrict
 				}
@@ -549,15 +560,16 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 
 				seenMod := make(map[string]bool)
 				var modFiles []ModifiedFile
+				g := guardFor(deps, ctx)
 
 				recordModPath := func(p string) {
-					resolved, rErr := deps.Workspace.ResolvePath(p)
+					resolved, rErr := deps.Workspace.ResolvePathFor(chatID, p)
 					if rErr != nil {
 						return
 					}
-					if deps.Guard != nil {
-						deps.Guard.InvalidatePath(resolved.AbsPath)
-						deps.Guard.RecordFileWrite(resolved.RelPath)
+					invalidateReadCache(deps, ctx, resolved.AbsPath)
+					if g != nil {
+						g.RecordFileWrite(resolved.RelPath)
 					}
 					if seenMod[resolved.AbsPath] {
 						return
@@ -578,13 +590,13 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				}
 
 				for _, p := range res.Removed {
-					if resolved, rErr := deps.Workspace.ResolvePath(p); rErr == nil {
-						if deps.Guard != nil {
-							deps.Guard.InvalidatePath(resolved.AbsPath)
-							deps.Guard.RecordFileWrite(resolved.RelPath)
+					if resolved, rErr := deps.Workspace.ResolvePathFor(chatID, p); rErr == nil {
+						invalidateReadCache(deps, ctx, resolved.AbsPath)
+						if g != nil {
+							g.RecordFileWrite(resolved.RelPath)
 						}
-					} else if deps.Guard != nil {
-						deps.Guard.InvalidatePath(p)
+					} else {
+						invalidateReadCache(deps, ctx, p)
 					}
 				}
 
@@ -596,13 +608,13 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					sort.Strings(oldKeys)
 					for _, oldP := range oldKeys {
 						newP := res.Moved[oldP]
-						if resolvedOld, rErr := deps.Workspace.ResolvePath(oldP); rErr == nil {
-							if deps.Guard != nil {
-								deps.Guard.InvalidatePath(resolvedOld.AbsPath)
-								deps.Guard.RecordFileWrite(resolvedOld.RelPath)
+						if resolvedOld, rErr := deps.Workspace.ResolvePathFor(chatID, oldP); rErr == nil {
+							invalidateReadCache(deps, ctx, resolvedOld.AbsPath)
+							if g != nil {
+								g.RecordFileWrite(resolvedOld.RelPath)
 							}
-						} else if deps.Guard != nil {
-							deps.Guard.InvalidatePath(oldP)
+						} else {
+							invalidateReadCache(deps, ctx, oldP)
 						}
 						recordModPath(newP)
 					}

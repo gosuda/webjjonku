@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -129,6 +130,14 @@ func WithDefaultGrepBytes(n int) Option {
 	}
 }
 
+// WithGuardResolver supplies a per-context loopguard resolver so concurrent chats
+// maintain isolated duplicate-read caches and file-op trackers.
+func WithGuardResolver(fn func(context.Context) *loopguard.Guard) Option {
+	return func(e *Engine) {
+		e.guardFor = fn
+	}
+}
+
 // Engine coordinates smart file reading, prefix-folded search, globbing,
 // directory listing, ASCII tree rendering, and concurrent batch reads.
 type Engine struct {
@@ -136,6 +145,7 @@ type Engine struct {
 	edits     *hashline.EditStore
 	artifacts *artifact.Store
 	guard     *loopguard.Guard
+	guardFor  func(context.Context) *loopguard.Guard
 
 	forceGoGrep       bool
 	globTimeout       time.Duration
@@ -172,6 +182,18 @@ func NewEngine(
 		}
 	}
 	return e
+}
+
+func (e *Engine) guardForContext(ctx context.Context) *loopguard.Guard {
+	if e == nil {
+		return nil
+	}
+	if e.guardFor != nil {
+		if g := e.guardFor(ctx); g != nil {
+			return g
+		}
+	}
+	return e.guard
 }
 
 // splitNormalizedLines strips a leading UTF-8 BOM, normalizes CRLF to LF, and

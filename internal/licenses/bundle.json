@@ -1,5 +1,5 @@
 {
-  "go_version": "go1.27.4",
+  "go_version": "go1.27.5",
   "entries": [
     {
       "module": "gosuda.org/webjjonku",
@@ -13,7 +13,7 @@
     },
     {
       "module": "std",
-      "version": "go1.27.4",
+      "version": "go1.27.5",
       "kind": "stdlib",
       "files": [
         {
@@ -28,7 +28,7 @@
     },
     {
       "module": "std/vendor/golang.org/x/crypto",
-      "version": "go1.27.4",
+      "version": "go1.27.5",
       "kind": "stdlib-vendor",
       "files": [
         {
@@ -43,7 +43,7 @@
     },
     {
       "module": "std/vendor/golang.org/x/net",
-      "version": "go1.27.4",
+      "version": "go1.27.5",
       "kind": "stdlib-vendor",
       "files": [
         {
@@ -58,7 +58,7 @@
     },
     {
       "module": "std/vendor/golang.org/x/sys",
-      "version": "go1.27.4",
+      "version": "go1.27.5",
       "kind": "stdlib-vendor",
       "files": [
         {
@@ -73,7 +73,7 @@
     },
     {
       "module": "std/vendor/golang.org/x/text",
-      "version": "go1.27.4",
+      "version": "go1.27.5",
       "kind": "stdlib-vendor",
       "files": [
         {

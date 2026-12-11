@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gosuda.org/webjjonku/internal/artifact"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/gitops"
 	"gosuda.org/webjjonku/internal/loopguard"
 	"gosuda.org/webjjonku/internal/memory"
@@ -42,8 +43,9 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "memory store not initialized"}
 				}
 
-				root := deps.Workspace.ActiveRoot()
-				summary, _, err := deps.Memory.Recall(root)
+				chatID := chatctx.FromContext(ctx)
+				root := deps.Workspace.ActiveRootFor(chatID)
+				summary, _, err := deps.Memory.RecallForChat(root, chatID)
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("recall failed: %v", err)}
 				}
@@ -86,7 +88,7 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
 				}
 
-				root := deps.Workspace.ActiveRoot()
+				root := deps.Workspace.ActiveRootFor(chatctx.FromContext(ctx))
 				if err := deps.Memory.Remember(root, args.Key, args.Value); err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("remember failed: %v", err)}
 				}
@@ -129,7 +131,7 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
 				}
 
-				root := deps.Workspace.ActiveRoot()
+				root := deps.Workspace.ActiveRootFor(chatctx.FromContext(ctx))
 				if err := deps.Memory.UpdateNote(root, args.Key, args.Value); err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("update memory note failed: %v", err)}
 				}
@@ -170,7 +172,7 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
 				}
 
-				root := deps.Workspace.ActiveRoot()
+				root := deps.Workspace.ActiveRootFor(chatctx.FromContext(ctx))
 				if err := deps.Memory.ForgetNote(root, args.Key); err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("forget memory note failed: %v", err)}
 				}
@@ -227,7 +229,8 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
 				}
 
-				root := deps.Workspace.ActiveRoot()
+				chatID := chatctx.FromContext(ctx)
+				root := deps.Workspace.ActiveRootFor(chatID)
 				steps := make([]memory.PlanStep, 0, len(args.Plan))
 				inProgressCount := 0
 				for _, s := range args.Plan {
@@ -243,13 +246,13 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "at most one step can be in_progress at a time"}
 				}
 
-				checklist, err := deps.Memory.UpdatePlan(root, args.Explanation, steps)
+				checklist, err := deps.Memory.UpdatePlanForChat(root, chatID, args.Explanation, steps)
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("update plan failed: %v", err)}
 				}
 
-				if deps.Guard != nil {
-					deps.Guard.ResetPlanCounter()
+				if g := guardFor(deps, ctx); g != nil {
+					g.ResetPlanCounter()
 				}
 
 				return ToolOutcome{Text: checklist}
@@ -297,17 +300,18 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
 				}
 
-				workdir := deps.Workspace.ActiveRoot()
+				chatID := chatctx.FromContext(ctx)
+				workdir := deps.Workspace.ActiveRootFor(chatID)
 				var fileOps []loopguard.FileOp
-				if deps.Guard != nil {
-					fileOps = deps.Guard.FileOpsSummary()
+				if g := guardFor(deps, ctx); g != nil {
+					fileOps = g.FileOpsSummary()
 				}
 
 				diffStat, _ := gitops.DiffStat(ctx, workdir)
 
 				var failedCmds []memory.FailedCommandRecord
 				if deps.Exec != nil {
-					for _, fc := range deps.Exec.RecentFailedCommands(10) {
+					for _, fc := range deps.Exec.RecentFailedCommandsFor(chatID, 10) {
 						failedCmds = append(failedCmds, memory.FailedCommandRecord{
 							Command:     fc.Cmd,
 							ExitCode:    fc.ExitCode,
@@ -320,12 +324,17 @@ func RegisterMemoryTools(deps *Deps) []ToolDef {
 				var artifactsList []artifact.ArtifactMeta
 				if deps.Artifacts != nil {
 					if store := deps.Artifacts(); store != nil {
-						artifactsList = store.List()
+						if chatctx.IsExplicitID(chatID) {
+							artifactsList = store.ListForSession(chatctx.StorageKey(chatID))
+						} else {
+							artifactsList = store.List()
+						}
 					}
 				}
 
 				res, err := deps.Memory.BuildSessionHandoff(memory.HandoffRequest{
 					WorkspaceRoot:  workdir,
+					ChatID:         chatID,
 					Goal:           args.Goal,
 					Constraints:    args.Constraints,
 					KeyDecisions:   args.KeyDecisions,

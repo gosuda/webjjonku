@@ -793,6 +793,70 @@ func TestIdleReaperTerminatesExpiredSessions(t *testing.T) {
 	}
 }
 
+func TestIdleReaperPreservesActiveOutputAndOwnerIsolation(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("posix shell integration test")
+	}
+
+	if DefaultIdleTimeout < 30*time.Minute {
+		t.Fatalf("DefaultIdleTimeout = %v, want >= 30m for 10m watchdog safety", DefaultIdleTimeout)
+	}
+
+	tmp := t.TempDir()
+	mgr := New(
+		WithArtifactStore(artifact.NewStore(tmp)),
+		WithDefaultWorkdir(tmp),
+		WithIdleTimeout(250*time.Millisecond),
+		WithReaperInterval(50*time.Millisecond),
+	)
+	defer func() { _ = mgr.Close() }()
+
+	ctx := context.Background()
+	// Emit output every 60ms for ~480ms (> 250ms idleTimeout): stdout activity must keep session alive.
+	res, err := mgr.ExecCommand(ctx, ExecRequest{
+		Cmd:         "i=0; while [ $i -lt 8 ]; do echo tick-$i; sleep 0.06; i=$((i+1)); done",
+		Shell:       "sh",
+		YieldTimeMS: 100,
+		OwnerChatID: "c_aaaaaaaaaaaa",
+	})
+	if err != nil || res.Exited {
+		t.Fatalf("expected running session, got res=%+v err=%v", res, err)
+	}
+
+	// Another chat must not be able to poll or kill chat A's session.
+	if _, err := mgr.WriteStdin(ctx, WriteStdinRequest{
+		SessionID:   res.SessionID,
+		OwnerChatID: "c_bbbbbbbbbbbb",
+	}); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("cross-chat WriteStdin err = %v, want ErrSessionNotFound", err)
+	}
+	if got := mgr.ActiveCountFor("c_bbbbbbbbbbbb"); got != 0 {
+		t.Fatalf("ActiveCountFor(chatB) = %d, want 0", got)
+	}
+	if got := mgr.ActiveCountFor("c_aaaaaaaaaaaa"); got != 1 {
+		t.Fatalf("ActiveCountFor(chatA) = %d, want 1", got)
+	}
+
+	// Sleep past idleTimeout (320ms > 250ms) without polling; stdout ticks must prevent reaping.
+	time.Sleep(320 * time.Millisecond)
+
+	poll, err := mgr.WriteStdin(ctx, WriteStdinRequest{
+		SessionID:   res.SessionID,
+		YieldTimeMS: 2000,
+		OwnerChatID: "c_aaaaaaaaaaaa",
+	})
+	if err != nil {
+		t.Fatalf("owner WriteStdin after active output failed (prematurely reaped?): %v", err)
+	}
+	if !poll.Exited || poll.ExitCode == nil || *poll.ExitCode != 0 {
+		t.Fatalf("expected clean exit=0, got %+v", poll)
+	}
+	if !strings.Contains(poll.Output, "tick-7") {
+		t.Fatalf("expected final tick-7 output, got:\n%s", poll.Output)
+	}
+}
+
 func TestEdgeCasesLifecycleCloseAndWraparound(t *testing.T) {
 	t.Parallel()
 

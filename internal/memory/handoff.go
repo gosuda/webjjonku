@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gosuda.org/webjjonku/internal/artifact"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/loopguard"
 )
 
@@ -29,6 +30,7 @@ type FailedCommandRecord struct {
 // HandoffRequest supplies inputs for assembling a 6-section session handoff document.
 type HandoffRequest struct {
 	WorkspaceRoot  string
+	ChatID         string
 	Goal           string
 	Constraints    string
 	KeyDecisions   string
@@ -61,7 +63,7 @@ func (s *Store) BuildSessionHandoff(req HandoffRequest) (HandoffResult, error) {
 		return HandoffResult{}, ErrEmptyWorkspace
 	}
 
-	data, err := s.Load(canonical)
+	data, err := s.LoadForChat(canonical, req.ChatID)
 	if err != nil {
 		return HandoffResult{}, fmt.Errorf("load memory for handoff: %w", err)
 	}
@@ -85,7 +87,7 @@ func (s *Store) BuildSessionHandoff(req HandoffRequest) (HandoffResult, error) {
 	}
 
 	relPath := path.Join(".webjjonku", "handoffs", fileName)
-	resumePrompt := buildResumePrompt(relPath, req.Goal)
+	resumePrompt := buildResumePrompt(relPath, req.Goal, req.ChatID)
 
 	return HandoffResult{
 		FilePath:     absPath,
@@ -288,10 +290,14 @@ func renderArtifactIndex(artifacts []artifact.ArtifactMeta) string {
 	return b.String()
 }
 
-func buildResumePrompt(relPath, goal string) string {
+func buildResumePrompt(relPath, goal, chatID string) string {
 	var b strings.Builder
 	b.WriteString("Resume work from the saved session handoff:\n")
-	b.WriteString("1. Call `get_agent_brief` and `recall` to load workspace context and saved state.\n")
+	if chatctx.IsExplicitID(chatID) {
+		fmt.Fprintf(&b, "1. Call `get_agent_brief(chat_id=%q)` and `recall(chat_id=%q)` to load workspace context and saved state (reuse `chat_id=%q` on all subsequent tool calls).\n", chatID, chatID, chatID)
+	} else {
+		b.WriteString("1. Call `get_agent_brief` and `recall` to load workspace context and saved state.\n")
+	}
 	fmt.Fprintf(&b, "2. Read `%s` using `read_file` for full progress, touched files, diff summary, and artifacts.\n", relPath)
 	b.WriteString("3. Verify load-bearing claims in the handoff against the current codebase before making edits.\n")
 	if trimmedGoal := strings.TrimSpace(goal); trimmedGoal != "" {

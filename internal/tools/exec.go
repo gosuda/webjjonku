@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/execmgr"
 )
 
@@ -66,9 +67,10 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "exec manager not initialized"}
 				}
 
-				rootPath := deps.Workspace.ActiveRoot()
+				chatID := chatctx.FromContext(ctx)
+				rootPath := deps.Workspace.ActiveRootFor(chatID)
 				if strings.TrimSpace(args.Workspace) != "" {
-					wsRoot, rErr := deps.Workspace.RootForWorkspaceHint(args.Workspace, "workdir")
+					wsRoot, rErr := deps.Workspace.RootForWorkspaceHintFor(chatID, args.Workspace, "workdir")
 					if rErr != nil {
 						return ToolOutcome{IsError: true, Text: rErr.Error()}
 					}
@@ -76,7 +78,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 				}
 				workdir := rootPath
 				if args.Workdir != "" {
-					resolved, err := deps.Workspace.ResolvePathInWorkspace(args.Workspace, args.Workdir)
+					resolved, err := deps.Workspace.ResolvePathInWorkspaceFor(chatID, args.Workspace, args.Workdir)
 					if err != nil {
 						return ToolOutcome{IsError: true, Text: err.Error()}
 					}
@@ -108,6 +110,7 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 					MaxOutputTokens: args.MaxOutputTokens,
 					Shell:           args.Shell,
 					Raw:             args.Raw,
+					OwnerChatID:     chatID,
 					Env:             deps.Workspace.EnvForPath(rootPath),
 				})
 				if err != nil {
@@ -165,16 +168,18 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "exec manager not initialized"}
 				}
 
+				chatID := chatctx.FromContext(ctx)
 				res, err := deps.Exec.WriteStdin(ctx, execmgr.WriteStdinRequest{
 					SessionID:       args.SessionID,
 					Chars:           args.Chars,
 					YieldTimeMS:     args.YieldTimeMs,
 					MaxOutputTokens: args.MaxOutputTokens,
 					ForceKill:       args.ForceKill,
+					OwnerChatID:     chatID,
 				})
 				if err != nil {
 					if errors.Is(err, execmgr.ErrSessionNotFound) {
-						active := deps.Exec.ActiveSessions()
+						active := deps.Exec.ActiveSessionsFor(chatID)
 						if len(active) == 0 {
 							return ToolOutcome{
 								IsError: true,

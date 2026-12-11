@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"gosuda.org/webjjonku/internal/chatctx"
 )
 
 const (
@@ -33,6 +34,9 @@ const (
 	memoryFileName   = "memory.json"
 	memoryLockName   = "memory.lock"
 	projectsDirName  = "projects"
+	chatsDirName     = "chats"
+	chatPlanTTL      = 30 * 24 * time.Hour
+	maxChatPlanFiles = 4096
 	handoverClaimMsg = "Note: Verify load-bearing claims from saved memory against current code before acting."
 )
 
@@ -59,6 +63,16 @@ var (
 type PlanStep struct {
 	Step   string `json:"step"`
 	Status string `json:"status"`
+}
+
+// ChatPlanData holds a persisted per-chat plan checklist isolated from other chats
+// sharing the same workspace.
+type ChatPlanData struct {
+	ChatID          string     `json:"chatId"`
+	WorkspaceRoot   string     `json:"workspaceRoot"`
+	Plan            []PlanStep `json:"plan"`
+	PlanExplanation string     `json:"planExplanation,omitempty"`
+	UpdatedAt       time.Time  `json:"updatedAt,omitempty"`
 }
 
 // MemoryData holds the persisted plan and working memory notes for a workspace.
@@ -129,10 +143,43 @@ func (s *Store) Load(workspaceRoot string) (MemoryData, error) {
 	return result, nil
 }
 
+// LoadForChat loads workspace-shared notes combined with chatID's isolated plan.
+// When chatID is empty or DefaultID, it delegates directly to Load.
+func (s *Store) LoadForChat(workspaceRoot, chatID string) (MemoryData, error) {
+	if !chatctx.IsExplicitID(chatID) {
+		return s.Load(workspaceRoot)
+	}
+	base, err := s.Load(workspaceRoot)
+	if err != nil {
+		return MemoryData{}, err
+	}
+	// Replace shared default plan with this chat's isolated plan while keeping workspace-shared Notes.
+	base.Plan = []PlanStep{}
+	base.PlanExplanation = ""
+	err = s.withChatPlanLock(workspaceRoot, chatID, false, func(planPath, canonical string) error {
+		cp, readErr := readChatPlanFile(planPath, chatID, canonical)
+		if readErr != nil {
+			return readErr
+		}
+		base.Plan = cp.Plan
+		base.PlanExplanation = cp.PlanExplanation
+		return nil
+	})
+	if err != nil {
+		return MemoryData{}, err
+	}
+	return base, nil
+}
+
 // Recall loads and renders the current plan checklist and alphabetically sorted
 // notes for workspaceRoot.
 func (s *Store) Recall(workspaceRoot string) (string, MemoryData, error) {
-	data, err := s.Load(workspaceRoot)
+	return s.RecallForChat(workspaceRoot, chatctx.DefaultID)
+}
+
+// RecallForChat loads and renders chatID's isolated plan together with workspace-shared notes.
+func (s *Store) RecallForChat(workspaceRoot, chatID string) (string, MemoryData, error) {
+	data, err := s.LoadForChat(workspaceRoot, chatID)
 	if err != nil {
 		return "", MemoryData{}, err
 	}
@@ -267,10 +314,50 @@ func (s *Store) UpdatePlan(workspaceRoot, explanation string, steps []PlanStep) 
 	return rendered, nil
 }
 
+// UpdatePlanForChat validates and persists chatID's isolated plan checklist under lock
+// while leaving workspace-shared Notes and other chats untouched.
+func (s *Store) UpdatePlanForChat(workspaceRoot, chatID, explanation string, steps []PlanStep) (string, error) {
+	if !chatctx.IsExplicitID(chatID) {
+		return s.UpdatePlan(workspaceRoot, explanation, steps)
+	}
+	normalized, err := validatePlanSteps(steps)
+	if err != nil {
+		return "", err
+	}
+	trimmedExplanation := strings.TrimSpace(explanation)
+
+	var rendered string
+	err = s.withChatPlanLock(workspaceRoot, chatID, true, func(planPath, canonical string) error {
+		cp := ChatPlanData{
+			ChatID:          chatID,
+			WorkspaceRoot:   canonical,
+			Plan:            normalized,
+			PlanExplanation: trimmedExplanation,
+			UpdatedAt:       s.now().UTC(),
+		}
+		if writeErr := writeChatPlanFile(planPath, cp); writeErr != nil {
+			return writeErr
+		}
+		rendered = RenderPlan(cp.Plan, cp.PlanExplanation)
+		s.pruneOldChatPlanFiles(filepath.Dir(planPath))
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return rendered, nil
+}
+
 // HasIncompletePlan reports whether workspaceRoot has any saved plan step in
 // pending or in_progress status.
 func (s *Store) HasIncompletePlan(workspaceRoot string) bool {
-	data, err := s.Load(workspaceRoot)
+	return s.HasIncompletePlanForChat(workspaceRoot, chatctx.DefaultID)
+}
+
+// HasIncompletePlanForChat reports whether chatID's plan in workspaceRoot has any
+// pending or in_progress step.
+func (s *Store) HasIncompletePlanForChat(workspaceRoot, chatID string) bool {
+	data, err := s.LoadForChat(workspaceRoot, chatID)
 	if err != nil {
 		return false
 	}
@@ -439,6 +526,113 @@ func (s *Store) withLock(workspaceRoot string, createDir bool, fn func(memPath, 
 		unlockErr = fmt.Errorf("release memory lock %s: %v", lockPath, unlockErr)
 	}
 	return errors.Join(fnErr, unlockErr)
+}
+
+func (s *Store) withChatPlanLock(workspaceRoot, chatID string, createDir bool, fn func(planPath, canonical string) error) error {
+	if s == nil || s.configDir == "" {
+		return ErrEmptyConfigDir
+	}
+	canonical := canonicalizeWorkspaceRoot(workspaceRoot)
+	if canonical == "" {
+		return ErrEmptyWorkspace
+	}
+
+	chatsDir := filepath.Join(s.projectDir(canonical), chatsDirName)
+	stem := chatctx.StorageKey(chatID)
+	planPath := filepath.Join(chatsDir, stem+".json")
+	lockPath := filepath.Join(chatsDir, stem+".lock")
+
+	pm := s.pathMutex(lockPath)
+	pm.Lock()
+	defer pm.Unlock()
+
+	if createDir {
+		if err := ensurePrivateDir(chatsDir); err != nil {
+			return fmt.Errorf("create chat plan directory: %w", err)
+		}
+	} else {
+		if _, err := os.Stat(planPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fn(planPath, canonical)
+			}
+			return fmt.Errorf("stat chat plan file: %w", err)
+		}
+	}
+
+	fl := flock.New(lockPath)
+	if err := fl.Lock(); err != nil {
+		return fmt.Errorf("acquire chat plan lock %s: %v", lockPath, err)
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(lockPath, 0o600)
+	}
+
+	fnErr := fn(planPath, canonical)
+	unlockErr := fl.Unlock()
+	if unlockErr != nil {
+		unlockErr = fmt.Errorf("release chat plan lock %s: %v", lockPath, unlockErr)
+	}
+	return errors.Join(fnErr, unlockErr)
+}
+
+func readChatPlanFile(planPath, chatID, canonicalRoot string) (ChatPlanData, error) {
+	empty := ChatPlanData{
+		ChatID:        chatID,
+		WorkspaceRoot: canonicalRoot,
+		Plan:          []PlanStep{},
+	}
+	raw, err := os.ReadFile(planPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return empty, nil
+		}
+		return ChatPlanData{}, fmt.Errorf("read chat plan file %s: %w", planPath, err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return empty, nil
+	}
+	var data ChatPlanData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return ChatPlanData{}, fmt.Errorf("parse chat plan file %s: %w", planPath, err)
+	}
+	if data.Plan == nil {
+		data.Plan = []PlanStep{}
+	}
+	return data, nil
+}
+
+func writeChatPlanFile(planPath string, data ChatPlanData) error {
+	if data.Plan == nil {
+		data.Plan = []PlanStep{}
+	}
+	encoded, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode chat plan file: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	return writeFileAtomic(planPath, encoded)
+}
+
+func (s *Store) pruneOldChatPlanFiles(chatsDir string) {
+	entries, err := os.ReadDir(chatsDir)
+	if err != nil || len(entries) <= maxChatPlanFiles {
+		return
+	}
+	cutoff := s.now().UTC().Add(-chatPlanTTL)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			base := strings.TrimSuffix(entry.Name(), ".json")
+			_ = os.Remove(filepath.Join(chatsDir, entry.Name()))
+			_ = os.Remove(filepath.Join(chatsDir, base+".lock"))
+		}
+	}
 }
 
 func readMemoryFile(memPath, canonicalRoot string) (MemoryData, error) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/skills"
 )
 
@@ -34,7 +35,7 @@ func RegisterSkillsTools(deps *Deps) []ToolDef {
 
 				var root string
 				if deps.Workspace != nil {
-					root = deps.Workspace.ActiveRoot()
+					root = deps.Workspace.ActiveRootFor(chatctx.FromContext(ctx))
 				}
 				cat, err := deps.Skills.List(root)
 				if err != nil {
@@ -85,7 +86,7 @@ func RegisterSkillsTools(deps *Deps) []ToolDef {
 
 				var root string
 				if deps.Workspace != nil {
-					root = deps.Workspace.ActiveRoot()
+					root = deps.Workspace.ActiveRootFor(chatctx.FromContext(ctx))
 				}
 				readRes, err := deps.Skills.Read(root, args.Name, resource, args.Offset, args.Limit)
 				if err != nil {

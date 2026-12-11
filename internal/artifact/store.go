@@ -229,6 +229,31 @@ func (s *Store) List() []ArtifactMeta {
 	return out
 }
 
+// ListForSession returns a deterministic ID-sorted snapshot of spilled artifacts
+// belonging to sessionID. When sessionID is empty, all artifacts are returned.
+func (s *Store) ListForSession(sessionID string) []ArtifactMeta {
+	if s == nil {
+		return nil
+	}
+	target := strings.TrimSpace(sessionID)
+	if target == "" {
+		return s.List()
+	}
+	s.mu.RLock()
+	var out []ArtifactMeta
+	for _, meta := range s.entries {
+		if meta.SessionID == target {
+			out = append(out, meta)
+		}
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 // ProcessCommandOutput enforces the Spill-Before-Minimize safety invariant:
 // lossy minimized output NEVER replaces raw output unless the raw output was
 // first spilled to disk and assigned an artifact://N URI. If spilling fails,

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"gosuda.org/webjjonku/internal/chatctx"
 )
 
 // ListDirRequest specifies parameters for Engine.ListDirectory.
@@ -52,7 +54,7 @@ func (e *Engine) ListDirectory(ctx context.Context, req ListDirRequest) (ListDir
 	if strings.TrimSpace(target) == "" {
 		target = "."
 	}
-	resolved, err := e.workspace.ResolvePath(target)
+	resolved, err := e.workspace.ResolvePathFor(chatctx.FromContext(ctx), target)
 	if err != nil {
 		return ListDirResult{}, err
 	}
@@ -208,7 +210,7 @@ func (e *Engine) Tree(ctx context.Context, req TreeRequest) (TreeResult, error) 
 	if strings.TrimSpace(target) == "" {
 		target = "."
 	}
-	resolved, err := e.workspace.ResolvePath(target)
+	resolved, err := e.workspace.ResolvePathFor(chatctx.FromContext(ctx), target)
 	if err != nil {
 		return TreeResult{}, err
 	}

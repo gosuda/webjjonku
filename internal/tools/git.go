@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/gitops"
 )
@@ -56,14 +57,15 @@ func findEnclosingGitRepo(absPath, rootBoundary string) (string, bool) {
 	return "", false
 }
 
-func resolveGitWorkdirAndFilter(deps *Deps, workspaceAlias, rawPath, subParam string) (workdir, pathFilter string, err error) {
+func resolveGitWorkdirAndFilter(ctx context.Context, deps *Deps, workspaceAlias, rawPath, subParam string) (workdir, pathFilter string, err error) {
+	chatID := chatctx.FromContext(ctx)
 	if strings.TrimSpace(rawPath) != "" {
 		if strings.TrimSpace(workspaceAlias) != "" {
-			if _, rErr := deps.Workspace.RootForWorkspaceHint(workspaceAlias, subParam); rErr != nil {
+			if _, rErr := deps.Workspace.RootForWorkspaceHintFor(chatID, workspaceAlias, subParam); rErr != nil {
 				return "", "", rErr
 			}
 		}
-		resolved, rErr := deps.Workspace.ResolvePathInWorkspace(workspaceAlias, rawPath)
+		resolved, rErr := deps.Workspace.ResolvePathInWorkspaceFor(chatID, workspaceAlias, rawPath)
 		if rErr != nil {
 			return "", "", rErr
 		}
@@ -80,13 +82,13 @@ func resolveGitWorkdirAndFilter(deps *Deps, workspaceAlias, rawPath, subParam st
 		return resolved.Root, resolved.RelPath, nil
 	}
 	if strings.TrimSpace(workspaceAlias) != "" {
-		root, rErr := deps.Workspace.RootForWorkspaceHint(workspaceAlias, subParam)
+		root, rErr := deps.Workspace.RootForWorkspaceHintFor(chatID, workspaceAlias, subParam)
 		if rErr != nil {
 			return "", "", rErr
 		}
 		return root, "", nil
 	}
-	return deps.Workspace.ActiveRoot(), "", nil
+	return deps.Workspace.ActiveRootFor(chatID), "", nil
 }
 
 // RegisterGitTools registers Category E tools (17-21):
@@ -119,7 +121,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
 				}
 
-				workdir, pathFilter, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path, "path")
+				workdir, pathFilter, err := resolveGitWorkdirAndFilter(ctx, deps, args.Workspace, args.Path, "path")
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
@@ -170,7 +172,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					oneline = *args.Oneline
 				}
 
-				workdir, targetPath, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path, "path")
+				workdir, targetPath, err := resolveGitWorkdirAndFilter(ctx, deps, args.Workspace, args.Path, "path")
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
@@ -230,9 +232,14 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					includePatch = *args.IncludePatch
 				}
 
-				workdir, targetPath, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Path, "path")
+				workdir, targetPath, err := resolveGitWorkdirAndFilter(ctx, deps, args.Workspace, args.Path, "path")
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
+				}
+				chatID := chatctx.FromContext(ctx)
+				diffSessionID := ""
+				if chatctx.IsExplicitID(chatID) {
+					diffSessionID = chatctx.StorageKey(chatID)
 				}
 				gitCtx := gitops.ContextWithEnv(ctx, deps.Workspace.EnvForPath(workdir))
 				diffRes, err := deps.Checkpoints.ShowDiff(gitCtx, workdir, gitops.ShowDiffRequest{
@@ -240,6 +247,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					Advance:      &advance,
 					IncludePatch: &includePatch,
 					Path:         targetPath,
+					SessionID:    diffSessionID,
 				})
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("show diff failed: %v", err)}
@@ -294,17 +302,18 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}
 				}
 
-				workdir := deps.Workspace.ActiveRoot()
+				chatID := chatctx.FromContext(ctx)
+				workdir := deps.Workspace.ActiveRootFor(chatID)
 				explicitWorkdir := false
 				if strings.TrimSpace(args.Workdir) != "" {
-					wd, _, wdErr := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Workdir, "workdir")
+					wd, _, wdErr := resolveGitWorkdirAndFilter(ctx, deps, args.Workspace, args.Workdir, "workdir")
 					if wdErr != nil {
 						return ToolOutcome{IsError: true, Text: wdErr.Error()}
 					}
 					workdir = wd
 					explicitWorkdir = true
 				} else if strings.TrimSpace(args.Workspace) != "" {
-					root, rErr := deps.Workspace.RootForWorkspaceHint(args.Workspace, "workdir")
+					root, rErr := deps.Workspace.RootForWorkspaceHintFor(chatID, args.Workspace, "workdir")
 					if rErr != nil {
 						return ToolOutcome{IsError: true, Text: rErr.Error()}
 					}
@@ -315,7 +324,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					if strings.HasPrefix(p, "-") {
 						return ToolOutcome{IsError: true, Text: fmt.Sprintf("invalid flag-like path: %s", p)}
 					}
-					resolved, err := deps.Workspace.ResolvePathInWorkspace(args.Workspace, p)
+					resolved, err := deps.Workspace.ResolvePathInWorkspaceFor(chatID, args.Workspace, p)
 					if err != nil {
 						return ToolOutcome{IsError: true, Text: err.Error()}
 					}
@@ -416,7 +425,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					remote = "origin"
 				}
 
-				workdir, _, err := resolveGitWorkdirAndFilter(deps, args.Workspace, args.Workdir, "workdir")
+				workdir, _, err := resolveGitWorkdirAndFilter(ctx, deps, args.Workspace, args.Workdir, "workdir")
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}

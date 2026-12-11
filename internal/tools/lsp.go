@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/lsp"
 )
@@ -55,17 +56,18 @@ func RegisterLSPTool(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "LSP pool not initialized"}
 				}
 
+				chatID := chatctx.FromContext(ctx)
 				var absPath string
 				var rootPath string
 				if args.Path != "" {
-					resolved, err := deps.Workspace.ResolvePath(args.Path)
+					resolved, err := deps.Workspace.ResolvePathFor(chatID, args.Path)
 					if err != nil {
 						return ToolOutcome{IsError: true, Text: err.Error()}
 					}
 					absPath = resolved.AbsPath
 					rootPath = lsp.ResolveProjectRoot(resolved.AbsPath, resolved.Root)
 				} else {
-					rootPath = deps.Workspace.ActiveRoot()
+					rootPath = deps.Workspace.ActiveRootFor(chatID)
 				}
 
 				cfg := getConfig(deps)
@@ -96,22 +98,23 @@ func RegisterLSPTool(deps *Deps) []ToolDef {
 				var modFiles []ModifiedFile
 				var diffs []hashline.FileDiff
 				if len(resp.Applied) > 0 {
-					fileIO := newConfinedFileIO(deps.Workspace, cfg.AllowShell)
+					fileIO := newConfinedFileIOFor(deps.Workspace, chatID, cfg.AllowShell)
+					g := guardFor(deps, ctx)
 					for _, rel := range resp.Applied {
 						candidate := rel
 						if !filepath.IsAbs(candidate) && rootPath != "" {
 							candidate = filepath.Join(rootPath, rel)
 						}
-						resolved, rErr := deps.Workspace.ResolvePath(candidate)
+						resolved, rErr := deps.Workspace.ResolvePathFor(chatID, candidate)
 						if rErr != nil {
-							if deps.Guard != nil {
-								deps.Guard.RecordFileWrite(rel)
+							if g != nil {
+								g.RecordFileWrite(rel)
 							}
 							continue
 						}
-						if deps.Guard != nil {
-							deps.Guard.InvalidatePath(resolved.AbsPath)
-							deps.Guard.RecordFileWrite(resolved.RelPath)
+						invalidateReadCache(deps, ctx, resolved.AbsPath)
+						if g != nil {
+							g.RecordFileWrite(resolved.RelPath)
 						}
 						var beforeLines []string
 						var beforeTag string
@@ -125,7 +128,7 @@ func RegisterLSPTool(deps *Deps) []ToolDef {
 							content := string(data)
 							newTag := hashline.FileHash(content)
 							if deps.Edits != nil {
-								newTag = deps.Edits.RecordSnapshot(resolved.AbsPath, content, nil)
+								newTag = deps.Edits.RecordSnapshotFor(chatID, resolved.AbsPath, content, nil)
 							}
 							modFiles = append(modFiles, ModifiedFile{
 								AbsPath: resolved.AbsPath,

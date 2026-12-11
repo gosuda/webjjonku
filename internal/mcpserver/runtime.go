@@ -17,6 +17,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/artifact"
 	"gosuda.org/webjjonku/internal/audit"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/execmgr"
 	"gosuda.org/webjjonku/internal/failure"
@@ -82,6 +83,7 @@ type Runtime struct {
 	skillsReg         *skills.Registry
 	artifactStore     *artifact.Store
 	guard             *loopguard.Guard
+	sessions          *SessionStore
 	vault             *secretshield.Vault
 	auditLogger       *audit.Logger
 	failureStore      *failure.Store
@@ -203,6 +205,7 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		ConfigDir:     configDir,
 	})
 	guard := loopguard.NewGuard()
+	sessions := NewSessionStore(configDir, guard, nowFn)
 	vault := secretshield.NewVault()
 
 	auditLogger, err := audit.NewLogger(configDir)
@@ -229,7 +232,15 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("create snapcompact engine: %w", err)
 	}
 
-	searchEngine := search.NewEngine(wsMgr, edits, artifactStore, guard)
+	searchEngine := search.NewEngine(
+		wsMgr,
+		edits,
+		artifactStore,
+		guard,
+		search.WithGuardResolver(func(ctx context.Context) *loopguard.Guard {
+			return sessions.GuardFor(chatctx.FromContext(ctx))
+		}),
+	)
 
 	r := &Runtime{
 		configDir:         configDir,
@@ -250,6 +261,7 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		skillsReg:         skillsReg,
 		artifactStore:     artifactStore,
 		guard:             guard,
+		sessions:          sessions,
 		vault:             vault,
 		auditLogger:       auditLogger,
 		failureStore:      failureStore,
@@ -398,6 +410,27 @@ func (r *Runtime) ActiveRoot() string {
 	return r.activeRoot
 }
 
+// ActiveRootFor returns the effective active workspace root for chatID.
+func (r *Runtime) ActiveRootFor(chatID string) string {
+	if r.workspace != nil {
+		if root := r.workspace.ActiveRootFor(chatID); root != "" {
+			return root
+		}
+	}
+	return r.ActiveRoot()
+}
+
+// GuardFor returns the isolated loopguard.Guard for ctx's chat_id.
+func (r *Runtime) GuardFor(ctx context.Context) *loopguard.Guard {
+	if r.sessions != nil {
+		return r.sessions.GuardFor(chatctx.FromContext(ctx))
+	}
+	return r.guard
+}
+
+// Sessions returns the Runtime's per-chat SessionStore.
+func (r *Runtime) Sessions() *SessionStore { return r.sessions }
+
 func (r *Runtime) Workspace() *workspace.Manager { return r.workspace }
 func (r *Runtime) Edits() *hashline.EditStore    { return r.edits }
 
@@ -497,7 +530,15 @@ func (r *Runtime) OnWorkspaceSwitch(ctx context.Context, newRoot string) {
 
 	r.mu.Lock()
 	r.activeRoot = newRoot
-	r.searchEngine = search.NewEngine(r.workspace, r.edits, r.artifactStore, r.guard)
+	r.searchEngine = search.NewEngine(
+		r.workspace,
+		r.edits,
+		r.artifactStore,
+		r.guard,
+		search.WithGuardResolver(func(ctx context.Context) *loopguard.Guard {
+			return r.GuardFor(ctx)
+		}),
+	)
 	configDir := r.configDir
 	r.mu.Unlock()
 
@@ -514,6 +555,20 @@ func (r *Runtime) OnWorkspaceSwitch(ctx context.Context, newRoot string) {
 	r.emitSSE("workspace", map[string]any{"root": newRoot})
 }
 
+// OnChatWorkspaceSwitch persists an explicit chat's active root and ensures its
+// git checkpoint baseline exists without mutating global default workspace state.
+func (r *Runtime) OnChatWorkspaceSwitch(ctx context.Context, chatID, newRoot string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.sessions != nil {
+		r.sessions.SaveActiveRoot(chatID, newRoot)
+	}
+	if r.checkpoints != nil && newRoot != "" {
+		_ = r.checkpoints.EnsureProjectOpen(ctx, newRoot)
+	}
+}
+
 func (r *Runtime) Server() *mcp.Server {
 	return r.server.Load()
 }
@@ -528,23 +583,26 @@ func (r *Runtime) RebuildServer() (*mcp.Server, error) {
 	r.mu.RUnlock()
 
 	deps := &tools.Deps{
-		Config:               r.Config,
-		Workspace:            r.workspace,
-		Edits:                r.edits,
-		Search:               r.Search,
-		LSP:                  r.lspPool,
-		Exec:                 r.execMgr,
-		Checkpoints:          r.checkpoints,
-		Memory:               r.memoryStore,
-		Skills:               r.skillsReg,
-		Artifacts:            r.Artifacts,
-		Guard:                r.guard,
-		Vault:                r.vault,
-		SnapCompact:          r.snapCompactEngine,
-		SnapDir:              r.SnapDir,
-		OnWorkspaceSwitch:    r.OnWorkspaceSwitch,
-		DeferLSPToMiddleware: true,
-		Now:                  r.now,
+		Config:                r.Config,
+		Workspace:             r.workspace,
+		Edits:                 r.edits,
+		Search:                r.Search,
+		LSP:                   r.lspPool,
+		Exec:                  r.execMgr,
+		Checkpoints:           r.checkpoints,
+		Memory:                r.memoryStore,
+		Skills:                r.skillsReg,
+		Artifacts:             r.Artifacts,
+		Guard:                 r.guard,
+		GuardFor:              r.GuardFor,
+		InvalidateReadCache:   r.sessions.InvalidatePathAll,
+		Vault:                 r.vault,
+		SnapCompact:           r.snapCompactEngine,
+		SnapDir:               r.SnapDir,
+		OnWorkspaceSwitch:     r.OnWorkspaceSwitch,
+		OnChatWorkspaceSwitch: r.OnChatWorkspaceSwitch,
+		DeferLSPToMiddleware:  true,
+		Now:                   r.now,
 	}
 
 	toolDefs := tools.All(deps)

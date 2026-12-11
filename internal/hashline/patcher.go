@@ -128,10 +128,10 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		return ApplyResult{}, err
 	}
 
-	// Start transactional clipboard batch from persisted named registers.
-	s.mu.RLock()
-	workClip := s.clipboard.StartBatch()
-	s.mu.RUnlock()
+	chatID := normalizeEditChatID(opts.ChatID)
+
+	// Start transactional clipboard batch from persisted named registers for this chat.
+	workClip := s.startClipboardBatch(chatID)
 
 	vfs := make(map[string]virtualFile)
 	staged := make([]stagedSection, 0, len(patch.Sections))
@@ -238,16 +238,16 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 
 		// Handle tag mismatch vs exact match.
 		if actualTag != sec.Tag {
-			staleSnap, hasStale := s.ByHash(canonical, sec.Tag)
+			staleSnap, hasStale := s.ByHashFor(chatID, canonical, sec.Tag)
 			if !hasStale {
-				mismatchErr := s.buildMismatchError(canonical, sec.Path, sec.Tag, actualTag, rawText, tf.lines, sec.Ops, "no retained snapshot matches expected tag", canSnapshot)
+				mismatchErr := s.buildMismatchError(chatID, canonical, sec.Path, sec.Tag, actualTag, rawText, tf.lines, sec.Ops, "no retained snapshot matches expected tag", canSnapshot)
 				return ApplyResult{}, mismatchErr
 			}
 
 			// If unseen errors already exist in earlier sections, skip mutating clipboard further.
 			rec, recErr := attemptStaleRecovery(canonical, sec, staleSnap, tf, workClip)
 			if recErr != nil {
-				mismatchErr := s.buildMismatchError(canonical, sec.Path, sec.Tag, actualTag, rawText, tf.lines, sec.Ops, recErr.Error(), canSnapshot)
+				mismatchErr := s.buildMismatchError(chatID, canonical, sec.Path, sec.Tag, actualTag, rawText, tf.lines, sec.Ops, recErr.Error(), canSnapshot)
 				return ApplyResult{}, mismatchErr
 			}
 
@@ -296,16 +296,19 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		// Check seen_lines provenance (with shifted-anchor rescue & 40-line / 512-col inline reveal).
 		if canSnapshot {
 			var restrictedSeen map[int]struct{}
-			if snap, hasSnap := s.ByHash(canonical, actualTag); hasSnap {
+			if snap, hasSnap := s.ByHashFor(chatID, canonical, actualTag); hasSnap {
 				restrictedSeen = snap.SeenLines
-			} else if retiredSeen, hasRetired := s.seenLinesForContent(canonical, PayloadHash(tf.normalized)); hasRetired {
+			} else if retiredSeen, hasRetired := s.seenLinesForContentFor(chatID, canonical, PayloadHash(tf.normalized)); hasRetired {
 				restrictedSeen = retiredSeen
+			} else if s.hasAnyVersion(canonical, actualTag) {
+				// Another chat observed this snapshot, but chatID has not observed any lines yet.
+				restrictedSeen = map[int]struct{}{0: {}}
 			}
 			if restrictedSeen != nil {
-				unseen, rescued := s.checkSeenLines(canonical, tf.lines, resolved, restrictedSeen)
+				unseen, rescued := s.checkSeenLines(chatID, canonical, tf.lines, resolved, restrictedSeen)
 				_ = rescued
 				if len(unseen) > 0 {
-					block, revealed, wide := s.formatUnseenReveal(canonical, sec.Path, actualTag, rawText, tf.lines, unseen)
+					block, revealed, wide := s.formatUnseenReveal(chatID, canonical, sec.Path, actualTag, rawText, tf.lines, unseen)
 					unseenBlocks = append(unseenBlocks, block)
 					if wide {
 						anyWide = true
@@ -376,15 +379,7 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 	}
 	if !anyChanged {
 		noopKey := fmt.Sprintf("%016x", PayloadHash(strings.TrimSpace(input)))
-		s.mu.Lock()
-		if s.lastNoopKey == noopKey {
-			s.consecutiveNoops++
-		} else {
-			s.lastNoopKey = noopKey
-			s.consecutiveNoops = 1
-		}
-		count := s.consecutiveNoops
-		s.mu.Unlock()
+		count := s.recordNoop(chatID, noopKey)
 
 		res := ApplyResult{
 			Output:      "No changes applied (file content already matches target).",
@@ -497,21 +492,17 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		if st.created {
 			// Newly created files start with unrestricted provenance (like write_file)
 			// so follow-up edits do not require an extra read_file round-trip.
-			s.RecordSnapshot(targetCanonical, st.afterRaw, nil)
+			s.RecordSnapshotFor(chatID, targetCanonical, st.afterRaw, nil)
 		} else {
 			seenFromPreview := SeenLinesFromBody(preview)
 			if seenFromPreview == nil {
 				seenFromPreview = []int{}
 			}
-			s.RecordEdit(targetCanonical, st.afterRaw, seenFromPreview)
+			s.RecordEditFor(chatID, targetCanonical, st.afterRaw, seenFromPreview)
 		}
 	}
 
-	s.mu.Lock()
-	s.clipboard.CommitFrom(workClip)
-	s.lastNoopKey = ""
-	s.consecutiveNoops = 0
-	s.mu.Unlock()
+	s.commitClipboardAndResetNoop(chatID, workClip)
 
 	res.Output = strings.Join(outParts, "\n\n")
 	return res, nil
@@ -763,9 +754,9 @@ func executeResolvedOpsWithEOL(lines, lineEOLs []string, defaultEOL string, ops 
 
 // checkSeenLines validates every anchor line against seenSet, attempting
 // shifted-anchor rescue before reporting unseen lines.
-func (s *EditStore) checkSeenLines(canonical string, currentLines []string, ops []resolvedOp, seenSet map[int]struct{}) ([]int, int) {
+func (s *EditStore) checkSeenLines(chatID, canonical string, currentLines []string, ops []resolvedOp, seenSet map[int]struct{}) ([]int, int) {
 	rescuedSet := make(map[int]struct{})
-	retained := s.retainedVersions(canonical)
+	retained := s.retainedVersionsFor(chatID, canonical)
 
 	// Attempt shifted-anchor rescue on replacement ops.
 	for _, r := range ops {
@@ -985,7 +976,7 @@ func countTokenBoundedOccurrences(needle string, lines []string) int {
 	return count
 }
 
-func (s *EditStore) formatUnseenReveal(canonical, displayPath, tag, rawText string, lines []string, unseen []int) (block string, revealed []int, wide bool) {
+func (s *EditStore) formatUnseenReveal(chatID, canonical, displayPath, tag, rawText string, lines []string, unseen []int) (block string, revealed []int, wide bool) {
 	// Check 512-column rune limit across ALL unseen lines first.
 	for _, ln := range unseen {
 		if ln >= 1 && ln <= len(lines) {
@@ -1021,23 +1012,23 @@ func (s *EditStore) formatUnseenReveal(canonical, displayPath, tag, rawText stri
 	}
 
 	// Not truncated: immediately record revealed lines in EditStore so an identical retry succeeds!
-	if _, exists := s.ByHash(canonical, tag); exists {
-		s.RecordSeenLines(canonical, tag, shown)
+	if _, exists := s.ByHashFor(chatID, canonical, tag); exists {
+		s.RecordSeenLinesFor(chatID, canonical, tag, shown)
 	} else {
-		s.RecordSnapshot(canonical, rawText, shown)
+		s.RecordSnapshotFor(chatID, canonical, rawText, shown)
 	}
-	if shiftDelta, ok := s.detectUniformUnseenShift(canonical, lines, shown); ok && shiftDelta != 0 {
+	if shiftDelta, ok := s.detectUniformUnseenShift(chatID, canonical, lines, shown); ok && shiftDelta != 0 {
 		fmt.Fprintf(&b, "Hint: lines shifted by %+d since a prior snapshot; retry directly using the line numbers above without calling read_file.\n", shiftDelta)
 	}
 	b.WriteString("These lines have been recorded as seen; retry the edit if they match your intent.")
 	return b.String(), slices.Clone(shown), false
 }
 
-func (s *EditStore) detectUniformUnseenShift(canonical string, currentLines []string, shown []int) (int, bool) {
+func (s *EditStore) detectUniformUnseenShift(chatID, canonical string, currentLines []string, shown []int) (int, bool) {
 	if len(shown) == 0 {
 		return 0, false
 	}
-	retained := s.retainedVersions(canonical)
+	retained := s.retainedVersionsFor(chatID, canonical)
 	for i := len(retained) - 1; i >= 0; i-- {
 		prev := retained[i]
 		if len(prev.Lines) == 0 || slices.Equal(prev.Lines, currentLines) {
@@ -1355,7 +1346,7 @@ func insertAfterPreviewHeader(preview string, hasMoveLine bool, extra string) st
 }
 
 func (s *EditStore) buildMismatchError(
-	canonical, displayPath, expectedTag, actualTag, rawText string,
+	chatID, canonical, displayPath, expectedTag, actualTag, rawText string,
 	currentLines []string,
 	ops []Operation,
 	reason string,
@@ -1415,10 +1406,10 @@ func (s *EditStore) buildMismatchError(
 
 	// Record displayed context lines into EditStore under actualTag.
 	if canSnapshot && actualTag != "" {
-		if _, exists := s.ByHash(canonical, actualTag); exists {
-			s.RecordSeenLines(canonical, actualTag, displayLines)
+		if _, exists := s.ByHashFor(chatID, canonical, actualTag); exists {
+			s.RecordSeenLinesFor(chatID, canonical, actualTag, displayLines)
 		} else {
-			s.RecordSnapshot(canonical, rawText, displayLines)
+			s.RecordSnapshotFor(chatID, canonical, rawText, displayLines)
 		}
 	}
 

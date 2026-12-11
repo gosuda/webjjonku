@@ -14,6 +14,7 @@ import (
 	"gosuda.org/webjjonku/internal/artifact"
 	"gosuda.org/webjjonku/internal/audit"
 	"gosuda.org/webjjonku/internal/budget"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/execmgr"
 	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/gitops"
@@ -38,11 +39,10 @@ func generateCallID() string {
 // middleware pipeline using live runtime configuration on every call.
 func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		// Step 1: Unique call_id, timer, and panic recovery.
+		// Step 1: Unique call_id, chat_id extraction/minting, timer, and panic recovery.
 		callID := generateCallID()
 		start := r.now()
 		cfg := r.Config()
-		activeRoot := r.ActiveRoot()
 
 		var rawArgs json.RawMessage
 		if req != nil && req.Params != nil && len(bytes.TrimSpace(req.Params.Arguments)) > 0 {
@@ -51,55 +51,80 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			rawArgs = json.RawMessage(`{}`)
 		}
 
+		chatID, explicitChatID, handlerArgs, chatIDErr := extractChatID(rawArgs)
+		if chatIDErr == nil {
+			if def.Name == "get_agent_brief" && !explicitChatID {
+				chatID = chatctx.NewID()
+				explicitChatID = true
+				ctx = chatctx.WithMinted(chatctx.WithID(ctx, chatID), true)
+			} else {
+				ctx = chatctx.WithID(ctx, chatID)
+			}
+			if explicitChatID && r.sessions != nil {
+				r.sessions.TouchAndHydrate(chatID, r.workspace)
+			}
+		} else {
+			ctx = chatctx.WithID(ctx, chatctx.DefaultID)
+		}
+
+		activeRoot := r.ActiveRootFor(chatID)
+
 		var outcome tools.ToolOutcome
 		var panicVal any
 		var panicStack []failure.Frame
 
-		func() {
-			defer func() {
-				if p := recover(); p != nil {
-					panicVal = p
-					panicStack = failure.CaptureStack(1)
-					r.logger.Error().
-						Str("tool", def.Name).
-						Interface("panic", p).
-						Str("call_id", callID).
-						Msg("panic recovered in tool execution")
+		if chatIDErr != nil {
+			outcome = tools.ToolOutcome{
+				IsError: true,
+				Text:    fmt.Sprintf("Error: %v", chatIDErr),
+			}
+		} else {
+			func() {
+				defer func() {
+					if p := recover(); p != nil {
+						panicVal = p
+						panicStack = failure.CaptureStack(1)
+						r.logger.Error().
+							Str("tool", def.Name).
+							Interface("panic", p).
+							Str("call_id", callID).
+							Msg("panic recovered in tool execution")
+					}
+				}()
+
+				// Step 2: Live Mode Gate.
+				if def.RequiresWrite && !cfg.AllowWrite {
+					outcome = tools.ToolOutcome{
+						IsError: true,
+						Text:    "Error: write operations are disabled in read-only mode (allowWrite=false).",
+					}
+					return
 				}
+				if def.RequiresShell && !cfg.AllowShell {
+					outcome = tools.ToolOutcome{
+						IsError: true,
+						Text:    "Error: shell execution is disabled (allowShell=false).",
+					}
+					return
+				}
+				if def.RequiresGitPush && !cfg.Git.AllowPush {
+					outcome = tools.ToolOutcome{
+						IsError: true,
+						Text:    "Error: git push is disabled (git.allowPush=false).",
+					}
+					return
+				}
+
+				// Step 3/4: Pre-mutation diff checkpoint.
+				if def.MutatesWorkspace && activeRoot != "" && r.checkpoints != nil {
+					gitCtx := gitops.ContextWithEnv(ctx, r.workspace.EnvForPath(activeRoot))
+					_ = r.checkpoints.RecordPreMutation(gitCtx, activeRoot)
+				}
+
+				// Step 5: Typed handler execution.
+				outcome = def.Handler(ctx, handlerArgs)
 			}()
-
-			// Step 2: Live Mode Gate.
-			if def.RequiresWrite && !cfg.AllowWrite {
-				outcome = tools.ToolOutcome{
-					IsError: true,
-					Text:    "Error: write operations are disabled in read-only mode (allowWrite=false).",
-				}
-				return
-			}
-			if def.RequiresShell && !cfg.AllowShell {
-				outcome = tools.ToolOutcome{
-					IsError: true,
-					Text:    "Error: shell execution is disabled (allowShell=false).",
-				}
-				return
-			}
-			if def.RequiresGitPush && !cfg.Git.AllowPush {
-				outcome = tools.ToolOutcome{
-					IsError: true,
-					Text:    "Error: git push is disabled (git.allowPush=false).",
-				}
-				return
-			}
-
-			// Step 3/4: Pre-mutation diff checkpoint.
-			if def.MutatesWorkspace && activeRoot != "" && r.checkpoints != nil {
-				gitCtx := gitops.ContextWithEnv(ctx, r.workspace.EnvForPath(activeRoot))
-				_ = r.checkpoints.RecordPreMutation(gitCtx, activeRoot)
-			}
-
-			// Step 5: Typed handler execution.
-			outcome = def.Handler(ctx, rawArgs)
-		}()
+		}
 
 		if panicVal != nil {
 			outcome = tools.ToolOutcome{
@@ -127,8 +152,8 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			})
 		}
 
-		// Refresh activeRoot in case set_project_root changed the active workspace.
-		activeRoot = r.ActiveRoot()
+		// Refresh activeRoot in case set_project_root changed this chat's active workspace.
+		activeRoot = r.ActiveRootFor(chatID)
 		text := outcome.Text
 
 		// Step 6: Inline LSP diagnostics on modified files (computed here, appended
@@ -138,7 +163,7 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			for _, mf := range outcome.ModifiedFiles {
 				wsRoot := activeRoot
 				if r.workspace != nil && mf.AbsPath != "" {
-					if resolved, rErr := r.workspace.ResolvePath(mf.AbsPath); rErr == nil && resolved.Root != "" {
+					if resolved, rErr := r.workspace.ResolvePathFor(chatID, mf.AbsPath); rErr == nil && resolved.Root != "" {
 						wsRoot = resolved.Root
 					}
 				}
@@ -165,14 +190,18 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			store := r.Artifacts()
 			if store != nil && !strings.Contains(text, "artifact://") &&
 				(len(text) > artifact.InlineMaxBytes || countLines(text) > artifact.InlineMaxLines) {
-				if ref, spillErr := store.Spill("tool-"+callID, []byte(text)); spillErr == nil {
+				spillSession := "tool-" + callID
+				if chatctx.IsExplicitID(chatID) {
+					spillSession = chatctx.StorageKey(chatID)
+				}
+				if ref, spillErr := store.Spill(spillSession, []byte(text)); spillErr == nil {
 					preview, _ := budget.WindowLines(text, artifact.InlineMaxLines, artifact.InlineMaxBytes)
 					text = fmt.Sprintf("%s\n\n[raw: %s]", preview, ref.URI)
 				}
 			}
 		}
 
-		// Step 8: 3-Layer UTF-8 Budget, protected inline LSP diagnostics, LoopGuard warning, and Plan Reminder footer.
+		// Step 8: 3-Layer UTF-8 Budget, protected inline LSP diagnostics, LoopGuard warning, Plan Reminder, and chat_id echo.
 		if !outcome.SkipBudget && !handlesOwnBudget(def.Name) {
 			text, _ = budget.TruncateLines(text, budget.DefaultMaxLineBytes)
 			text, _ = budget.TruncateTokens(text, defaultToolMaxTokens)
@@ -183,7 +212,7 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 		}
 
 		var parsedArgs map[string]any
-		_ = json.Unmarshal(rawArgs, &parsedArgs)
+		_ = json.Unmarshal(handlerArgs, &parsedArgs)
 		if parsedArgs == nil {
 			parsedArgs = map[string]any{}
 		}
@@ -191,19 +220,34 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 		didMutate := isMutatingCall(def, parsedArgs)
 		mutatedOK := didMutate && isSuccessfulMutation(def.Name, outcome)
 
-		if r.guard != nil {
-			if warn, _ := r.guard.RecordCall(def.Name, parsedArgs, text, didMutate, mutatedOK); warn != "" {
+		guard := r.GuardFor(ctx)
+		if guard != nil {
+			if warn, _ := guard.RecordCall(def.Name, parsedArgs, text, didMutate, mutatedOK); warn != "" {
 				text += "\n\n" + warn
 			}
 		}
 
-		if !outcome.IsError && r.guard != nil && didMutate {
+		if !outcome.IsError && guard != nil && didMutate {
 			hasIncomplete := false
 			if r.memoryStore != nil && activeRoot != "" {
-				hasIncomplete = r.memoryStore.HasIncompletePlan(activeRoot)
+				hasIncomplete = r.memoryStore.HasIncompletePlanForChat(activeRoot, chatID)
 			}
-			if reminder := r.guard.RecordMutation(def.Name, hasIncomplete); reminder != "" {
+			if reminder := guard.RecordMutation(def.Name, hasIncomplete); reminder != "" {
 				text += "\n\n" + reminder
+			}
+		}
+
+		if chatIDErr == nil {
+			if chatctx.IsExplicitID(chatID) {
+				text += "\n\n[chat: " + chatID + "]"
+			} else if def.Name != "get_agent_brief" && r.sessions != nil {
+				if activeChats := r.sessions.RecentActiveExplicitCount(); activeChats >= 2 {
+					text += fmt.Sprintf(
+						"\n\n[WARN: chat_id omitted while %d chats are active; pass chat_id=\"...\" from your latest [chat: ...] tag or %s]",
+						activeChats,
+						chatctx.SandboxIDFile,
+					)
+				}
 			}
 		}
 
@@ -266,6 +310,38 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			StructuredContent: outcome.Structured,
 		}, nil
 	}
+}
+
+func extractChatID(rawArgs json.RawMessage) (chatID string, explicit bool, stripped json.RawMessage, err error) {
+	if !bytes.Contains(rawArgs, []byte(chatctx.ParamName)) {
+		return chatctx.DefaultID, false, rawArgs, nil
+	}
+	var obj map[string]json.RawMessage
+	if uErr := json.Unmarshal(rawArgs, &obj); uErr != nil || obj == nil {
+		return chatctx.DefaultID, false, rawArgs, nil
+	}
+	rawVal, present := obj[chatctx.ParamName]
+	if !present {
+		return chatctx.DefaultID, false, rawArgs, nil
+	}
+	delete(obj, chatctx.ParamName)
+
+	trimmedVal := bytes.TrimSpace(rawVal)
+	var strVal string
+	if len(trimmedVal) > 0 && !bytes.Equal(trimmedVal, []byte("null")) {
+		if sErr := json.Unmarshal(trimmedVal, &strVal); sErr != nil {
+			return "", false, rawArgs, fmt.Errorf("invalid %s: expected string", chatctx.ParamName)
+		}
+	}
+	norm, nErr := chatctx.Normalize(strVal)
+	if nErr != nil {
+		return "", false, rawArgs, nErr
+	}
+	reEncoded, mErr := json.Marshal(obj)
+	if mErr != nil {
+		return "", false, rawArgs, fmt.Errorf("re-encode arguments: %w", mErr)
+	}
+	return norm, chatctx.IsExplicitID(norm), json.RawMessage(reEncoded), nil
 }
 
 func maskStructuredContent(vault *secretshield.Vault, v any) any {

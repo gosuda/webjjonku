@@ -16,6 +16,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/artifact"
 	"gosuda.org/webjjonku/internal/budget"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/platform"
 	"gosuda.org/webjjonku/internal/security"
 )
@@ -26,7 +27,8 @@ const (
 	// InterruptEscalationGrace is the grace period between SIGINT and SIGKILL on lone "\u0003".
 	InterruptEscalationGrace = 2 * time.Second
 	// DefaultIdleTimeout is the default inactivity window before the idle reaper terminates a session.
-	DefaultIdleTimeout = 5 * time.Minute
+	// Set to 30m so background jobs monitored by a 10-minute recursive watchdog are not prematurely reaped.
+	DefaultIdleTimeout = 30 * time.Minute
 	// DefaultReaperInterval is the default tick period of the background idle reaper.
 	DefaultReaperInterval = 30 * time.Second
 	// DefaultMaxSessions is the default maximum number of concurrent tracked sessions.
@@ -59,6 +61,7 @@ type ExecRequest struct {
 	MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
 	Shell           string   `json:"shell,omitempty"`
 	Raw             bool     `json:"raw,omitempty"`
+	OwnerChatID     string   `json:"-"`
 	Env             []string `json:"-"`
 }
 
@@ -69,6 +72,7 @@ type WriteStdinRequest struct {
 	YieldTimeMS     int    `json:"yield_time_ms,omitempty"`
 	MaxOutputTokens int    `json:"max_output_tokens,omitempty"`
 	ForceKill       bool   `json:"force_kill,omitempty"`
+	OwnerChatID     string `json:"-"`
 }
 
 // ExecResult is the structured outcome of ExecCommand or WriteStdin.
@@ -88,6 +92,7 @@ type ExecResult struct {
 // SessionInfo summarizes one tracked exec session.
 type SessionInfo struct {
 	SessionID    int       `json:"session_id"`
+	OwnerChatID  string    `json:"owner_chat_id,omitempty"`
 	Cmd          string    `json:"cmd"`
 	Workdir      string    `json:"workdir"`
 	Shell        string    `json:"shell"`
@@ -100,6 +105,7 @@ type SessionInfo struct {
 
 // FailedCommand records metadata about a recent non-zero exit command for session_handoff.
 type FailedCommand struct {
+	OwnerChatID string    `json:"owner_chat_id,omitempty"`
 	Cmd         string    `json:"cmd"`
 	Workdir     string    `json:"workdir,omitempty"`
 	ExitCode    int       `json:"exit_code"`
@@ -210,21 +216,22 @@ type Manager struct {
 }
 
 type session struct {
-	id         int
-	cmdStr     string
-	workdir    string
-	shellName  string
-	rawOnly    bool
-	startedAt  time.Time
-	pg         *platform.ProcessGroup
-	buf        *PendingBuffer
-	stdinW     *os.File
-	pipeR      *os.File
-	sessCancel context.CancelFunc
-	exitedCh   chan struct{}
-	eofCh      chan struct{}
-	escCancel  chan struct{}
-	escDone    chan struct{}
+	id          int
+	ownerChatID string
+	cmdStr      string
+	workdir     string
+	shellName   string
+	rawOnly     bool
+	startedAt   time.Time
+	pg          *platform.ProcessGroup
+	buf         *PendingBuffer
+	stdinW      *os.File
+	pipeR       *os.File
+	sessCancel  context.CancelFunc
+	exitedCh    chan struct{}
+	eofCh       chan struct{}
+	escCancel   chan struct{}
+	escDone     chan struct{}
 
 	mu              sync.Mutex // guards lastActivity, inUse, exited, exitCode, exitedAt, stdinClosed, escStarted, interrupted, finalized
 	lastActivity    time.Time
@@ -373,7 +380,7 @@ func (m *Manager) WriteStdin(ctx context.Context, req WriteStdinRequest) (ExecRe
 	}
 	startTime := time.Now()
 
-	sess, err := m.acquireSession(req.SessionID)
+	sess, err := m.acquireSession(req.SessionID, normalizeOwnerChatID(req.OwnerChatID))
 	if err != nil {
 		return ExecResult{}, err
 	}
@@ -537,6 +544,9 @@ func (m *Manager) finalizeExitedSession(sess *session, maxTokens int, startTime 
 
 	exitCodeCopy := code
 	artifactSessionID := fmt.Sprintf("%s-%d", m.artifactPrefix, sess.id)
+	if chatctx.IsExplicitID(sess.ownerChatID) {
+		artifactSessionID = chatctx.StorageKey(sess.ownerChatID)
+	}
 	processed := artifact.ProcessCommandOutput(m.store, artifactSessionID, sess.cmdStr, code, []byte(rawOut), sess.rawOnly)
 
 	outText, truncated := budget.TruncateTokens(processed.Text, maxTokens)
@@ -547,6 +557,7 @@ func (m *Manager) finalizeExitedSession(sess *session, maxTokens int, startTime 
 
 	if code != 0 {
 		m.recordFailure(FailedCommand{
+			OwnerChatID: sess.ownerChatID,
 			Cmd:         sess.cmdStr,
 			Workdir:     sess.workdir,
 			ExitCode:    code,
@@ -576,12 +587,48 @@ func (m *Manager) ActiveCount() int {
 	return len(m.sessions)
 }
 
+// ActiveCountFor returns the number of currently tracked exec sessions owned by ownerChatID.
+func (m *Manager) ActiveCountFor(ownerChatID string) int {
+	owner := normalizeOwnerChatID(ownerChatID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	for _, sess := range m.sessions {
+		if sess.ownerChatID == owner {
+			count++
+		}
+	}
+	return count
+}
+
 // ActiveSessions returns a sorted snapshot of all tracked exec sessions.
 func (m *Manager) ActiveSessions() []SessionInfo {
 	m.mu.Lock()
 	list := make([]*session, 0, len(m.sessions))
 	for _, sess := range m.sessions {
 		list = append(list, sess)
+	}
+	m.mu.Unlock()
+
+	infos := make([]SessionInfo, 0, len(list))
+	for _, sess := range list {
+		infos = append(infos, sess.info())
+	}
+	sort.Slice(infos, func(i, j int) bool {
+		return infos[i].SessionID < infos[j].SessionID
+	})
+	return infos
+}
+
+// ActiveSessionsFor returns a sorted snapshot of tracked exec sessions owned by ownerChatID.
+func (m *Manager) ActiveSessionsFor(ownerChatID string) []SessionInfo {
+	owner := normalizeOwnerChatID(ownerChatID)
+	m.mu.Lock()
+	var list []*session
+	for _, sess := range m.sessions {
+		if sess.ownerChatID == owner {
+			list = append(list, sess)
+		}
 	}
 	m.mu.Unlock()
 
@@ -613,6 +660,30 @@ func (m *Manager) RecentFailedCommands(limit int) []FailedCommand {
 	out := make([]FailedCommand, n)
 	copy(out, m.failed)
 	return out
+}
+
+// RecentFailedCommandsFor returns up to limit most recent non-zero exit commands
+// owned by ownerChatID in chronological order (oldest to newest).
+func (m *Manager) RecentFailedCommandsFor(ownerChatID string, limit int) []FailedCommand {
+	owner := normalizeOwnerChatID(ownerChatID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.failed) == 0 {
+		return nil
+	}
+	var filtered []FailedCommand
+	for _, fc := range m.failed {
+		if normalizeOwnerChatID(fc.OwnerChatID) == owner {
+			filtered = append(filtered, fc)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	if limit > 0 && limit < len(filtered) {
+		return filtered[len(filtered)-limit:]
+	}
+	return filtered
 }
 
 // Close stops the background idle reaper, terminates all live sessions, and releases
@@ -689,15 +760,15 @@ func (m *Manager) removeSession(id int) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) acquireSession(id int) (*session, error) {
+func (m *Manager) acquireSession(id int, ownerChatID string) (*session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, ErrManagerClosed
 	}
 	sess, ok := m.sessions[id]
-	if !ok {
-		ids := m.sortedSessionIDsLocked()
+	if !ok || sess.ownerChatID != ownerChatID {
+		ids := m.sortedSessionIDsForOwnerLocked(ownerChatID)
 		if len(ids) == 0 {
 			return nil, fmt.Errorf("%w: %d (no active sessions)", ErrSessionNotFound, id)
 		}
@@ -730,6 +801,25 @@ func (m *Manager) sortedSessionIDsLocked() []int {
 	}
 	sort.Ints(ids)
 	return ids
+}
+
+func (m *Manager) sortedSessionIDsForOwnerLocked(ownerChatID string) []int {
+	ids := make([]int, 0, len(m.sessions))
+	for id, sess := range m.sessions {
+		if sess.ownerChatID == ownerChatID {
+			ids = append(ids, id)
+		}
+	}
+	sort.Ints(ids)
+	return ids
+}
+
+func normalizeOwnerChatID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return chatctx.DefaultID
+	}
+	return trimmed
 }
 
 func (m *Manager) recordFailure(fc FailedCommand) {
@@ -784,6 +874,7 @@ func (m *Manager) spawnSession(id int, req ExecRequest, spec ShellSpec, args []s
 	now := time.Now()
 	sess := &session{
 		id:           id,
+		ownerChatID:  normalizeOwnerChatID(req.OwnerChatID),
 		cmdStr:       req.Cmd,
 		workdir:      workdir,
 		shellName:    spec.Name,
@@ -874,6 +965,7 @@ func (s *session) readOutputLoop() {
 		n, err := s.pipeR.Read(chunk)
 		if n > 0 {
 			_, _ = s.buf.Write(chunk[:n])
+			s.touchActivity()
 		}
 		if err != nil {
 			return
@@ -892,6 +984,12 @@ func (s *session) waitLoop(cmd *exec.Cmd) {
 	s.mu.Unlock()
 
 	close(s.exitedCh)
+}
+
+func (s *session) touchActivity() {
+	s.mu.Lock()
+	s.lastActivity = time.Now()
+	s.mu.Unlock()
 }
 
 func (s *session) beginUse() {
@@ -964,6 +1062,7 @@ func (s *session) info() SessionInfo {
 	defer s.mu.Unlock()
 	info := SessionInfo{
 		SessionID:    s.id,
+		OwnerChatID:  s.ownerChatID,
 		Cmd:          s.cmdStr,
 		Workdir:      s.workdir,
 		Shell:        s.shellName,

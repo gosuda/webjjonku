@@ -11,7 +11,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"gosuda.org/webjjonku/internal/chatctx"
 )
+
+// MaxChatStates bounds per-chat clipboard and no-op tracking entries in EditStore.
+const MaxChatStates = 1024
 
 var (
 	// ErrNoopStop is returned when an identical no-op patch is repeated NoopHardLimit times.
@@ -28,6 +33,9 @@ var (
 
 // ApplyOptions configures optional hooks for EditStore.ApplyWithOptions.
 type ApplyOptions struct {
+	// ChatID isolates clipboard registers, seen-line provenance, and consecutive
+	// no-op detection per chat session. Empty defaults to chatctx.DefaultID.
+	ChatID string
 	// Unmask, when non-nil, restores secret placeholders in PUT payload lines
 	// strictly at the edit boundary (never on paths or directive headers).
 	Unmask func(string) (string, error)
@@ -137,6 +145,21 @@ type LineRange struct {
 	End   int
 }
 
+type chatSeenState struct {
+	unrestricted bool
+	lines        map[int]struct{}
+}
+
+func (c *chatSeenState) cloneLines() map[int]struct{} {
+	if c == nil || c.unrestricted {
+		return nil
+	}
+	if c.lines == nil {
+		return map[int]struct{}{0: {}}
+	}
+	return maps.Clone(c.lines)
+}
+
 // Snapshot is an immutable point-in-time record of a tracked file version.
 // SeenLines == nil means unrestricted provenance (every line is considered seen).
 // SeenLines != nil means restricted provenance (only listed 1-based lines are seen;
@@ -149,9 +172,16 @@ type Snapshot struct {
 	PayloadSum uint64
 	SeenLines  map[int]struct{}
 	ByteSize   int64
+
+	hasDefaultSeen bool
+	seenByChat     map[string]*chatSeenState
 }
 
 func (s *Snapshot) clone() Snapshot {
+	return s.cloneFor(chatctx.DefaultID)
+}
+
+func (s *Snapshot) cloneFor(chatID string) Snapshot {
 	cp := Snapshot{
 		Path:       s.Path,
 		Tag:        s.Tag,
@@ -160,10 +190,39 @@ func (s *Snapshot) clone() Snapshot {
 		PayloadSum: s.PayloadSum,
 		ByteSize:   s.ByteSize,
 	}
-	if s.SeenLines != nil {
-		cp.SeenLines = maps.Clone(s.SeenLines)
+	if !chatctx.IsExplicitID(chatID) {
+		if s.SeenLines != nil {
+			cp.SeenLines = maps.Clone(s.SeenLines)
+		}
+		return cp
+	}
+	if st, ok := s.seenByChat[chatID]; ok {
+		cp.SeenLines = st.cloneLines()
+	} else {
+		cp.SeenLines = map[int]struct{}{0: {}}
 	}
 	return cp
+}
+
+func (s *Snapshot) hasSeenEntryFor(chatID string) bool {
+	if !chatctx.IsExplicitID(chatID) {
+		return s.hasDefaultSeen
+	}
+	_, ok := s.seenByChat[chatID]
+	return ok
+}
+
+func (s *Snapshot) seenMapFor(chatID string) map[int]struct{} {
+	if !chatctx.IsExplicitID(chatID) {
+		return s.SeenLines
+	}
+	if st, ok := s.seenByChat[chatID]; ok {
+		if st.unrestricted {
+			return nil
+		}
+		return st.lines
+	}
+	return map[int]struct{}{0: {}}
 }
 
 // ApplyResult summarizes the outcome of EditStore.Apply.
@@ -187,6 +246,7 @@ type pathHistory struct {
 }
 
 type retiredKey struct {
+	chatID     string
 	path       string
 	payloadSum uint64
 }
@@ -196,12 +256,20 @@ type retiredEntry struct {
 	ranges []LineRange
 }
 
-// EditStore is a thread-safe singleton tracking file snapshots, seen-line
+type editChatState struct {
+	chatID           string
+	clipboard        *Clipboard
+	lastNoopKey      string
+	consecutiveNoops int
+	elem             *list.Element
+}
+
+// EditStore is a thread-safe singleton tracking file snapshots, per-chat seen-line
 // provenance, retired provenance ranges, transactional clipboard registers,
 // and consecutive no-op detection.
 type EditStore struct {
 	applyMu sync.Mutex   // serializes Apply transactions (lock order: applyMu -> mu)
-	mu      sync.RWMutex // guards histories, lru, retainedBytes, retired*, clipboard, noop state
+	mu      sync.RWMutex // guards histories, lru, retainedBytes, retired*, clipboard, noop state, chatStates
 
 	maxPaths           int
 	maxVersionsPerPath int
@@ -219,6 +287,9 @@ type EditStore struct {
 
 	lastNoopKey      string
 	consecutiveNoops int
+
+	chatStates map[string]*editChatState
+	chatOrder  *list.List // front = MRU, back = LRU; Value = *editChatState
 }
 
 // NewEditStore constructs an EditStore with the standard default limits
@@ -247,7 +318,98 @@ func NewEditStoreWithLimits(maxPaths, maxVersionsPerPath int, maxTotalBytes int6
 		retiredQueue:       list.New(),
 		retiredIndex:       make(map[retiredKey]*list.Element),
 		clipboard:          NewClipboard(),
+		chatStates:         make(map[string]*editChatState),
+		chatOrder:          list.New(),
 	}
+}
+
+func normalizeEditChatID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return chatctx.DefaultID
+	}
+	return trimmed
+}
+
+func (s *EditStore) touchChatStateLocked(chatID string) *editChatState {
+	if s.chatStates == nil {
+		s.chatStates = make(map[string]*editChatState)
+	}
+	if s.chatOrder == nil {
+		s.chatOrder = list.New()
+	}
+	if st, ok := s.chatStates[chatID]; ok {
+		s.chatOrder.MoveToFront(st.elem)
+		return st
+	}
+	st := &editChatState{
+		chatID:    chatID,
+		clipboard: NewClipboard(),
+	}
+	st.elem = s.chatOrder.PushFront(st)
+	s.chatStates[chatID] = st
+	for len(s.chatStates) > MaxChatStates {
+		back := s.chatOrder.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*editChatState)
+		s.chatOrder.Remove(back)
+		delete(s.chatStates, old.chatID)
+	}
+	return st
+}
+
+func (s *EditStore) startClipboardBatch(chatID string) *Clipboard {
+	chatID = normalizeEditChatID(chatID)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !chatctx.IsExplicitID(chatID) {
+		return s.clipboard.StartBatch()
+	}
+	if st, ok := s.chatStates[chatID]; ok && st.clipboard != nil {
+		return st.clipboard.StartBatch()
+	}
+	return NewClipboard()
+}
+
+func (s *EditStore) commitClipboardAndResetNoop(chatID string, workClip *Clipboard) {
+	chatID = normalizeEditChatID(chatID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !chatctx.IsExplicitID(chatID) {
+		s.clipboard.CommitFrom(workClip)
+		s.lastNoopKey = ""
+		s.consecutiveNoops = 0
+		return
+	}
+	st := s.touchChatStateLocked(chatID)
+	st.clipboard.CommitFrom(workClip)
+	st.lastNoopKey = ""
+	st.consecutiveNoops = 0
+}
+
+func (s *EditStore) recordNoop(chatID, noopKey string) int {
+	chatID = normalizeEditChatID(chatID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !chatctx.IsExplicitID(chatID) {
+		if s.lastNoopKey == noopKey {
+			s.consecutiveNoops++
+		} else {
+			s.lastNoopKey = noopKey
+			s.consecutiveNoops = 1
+		}
+		return s.consecutiveNoops
+	}
+	st := s.touchChatStateLocked(chatID)
+	if st.lastNoopKey == noopKey {
+		st.consecutiveNoops++
+	} else {
+		st.lastNoopKey = noopKey
+		st.consecutiveNoops = 1
+	}
+	return st.consecutiveNoops
 }
 
 // RecordSnapshot records a file snapshot and returns its 4-hex tag.
@@ -256,6 +418,11 @@ func NewEditStoreWithLimits(maxPaths, maxVersionsPerPath int, maxTotalBytes int6
 // Passing seen == nil marks the snapshot unrestricted; passing a non-nil slice
 // restricts provenance to those lines (inserting sentinel 0 if empty).
 func (s *EditStore) RecordSnapshot(canonical, text string, seen []int) string {
+	return s.RecordSnapshotFor(chatctx.DefaultID, canonical, text, seen)
+}
+
+// RecordSnapshotFor records a file snapshot and updates seen-line provenance strictly for chatID.
+func (s *EditStore) RecordSnapshotFor(chatID, canonical, text string, seen []int) string {
 	if len(text) > MaxTaggedFileBytes {
 		return ""
 	}
@@ -270,7 +437,7 @@ func (s *EditStore) RecordSnapshot(canonical, text string, seen []int) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.recordLocked(canonical, tag, tf.normalized, tf.lines, payloadSum, seen, false)
+	s.recordLocked(normalizeEditChatID(chatID), canonical, tag, tf.normalized, tf.lines, payloadSum, seen, false)
 	return tag
 }
 
@@ -278,6 +445,11 @@ func (s *EditStore) RecordSnapshot(canonical, text string, seen []int) string {
 // previously-seen lines from the prior version via Myers diff (bounded by
 // CarryMaxEdits) and unioning them with seen.
 func (s *EditStore) RecordEdit(canonical, text string, seen []int) string {
+	return s.RecordEditFor(chatctx.DefaultID, canonical, text, seen)
+}
+
+// RecordEditFor records a post-edit file snapshot and carries seen-line provenance strictly for chatID.
+func (s *EditStore) RecordEditFor(chatID, canonical, text string, seen []int) string {
 	if len(text) > MaxTaggedFileBytes {
 		return ""
 	}
@@ -292,26 +464,18 @@ func (s *EditStore) RecordEdit(canonical, text string, seen []int) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.recordLocked(canonical, tag, tf.normalized, tf.lines, payloadSum, seen, true)
+	s.recordLocked(normalizeEditChatID(chatID), canonical, tag, tf.normalized, tf.lines, payloadSum, seen, true)
 	return tag
 }
 
-func (s *EditStore) recordLocked(canonical, tag, normalized string, lines []string, payloadSum uint64, seen []int, carryFromPrev bool) {
+func (s *EditStore) recordLocked(chatID, canonical, tag, normalized string, lines []string, payloadSum uint64, seen []int, carryFromPrev bool) {
 	hist := s.touchPathLocked(canonical)
+	explicit := chatctx.IsExplicitID(chatID)
 
 	// Update existing matching version if present.
 	for i, ver := range hist.versions {
 		if ver.Tag == tag && ver.PayloadSum == payloadSum {
-			if seen == nil {
-				ver.SeenLines = nil
-			} else if ver.SeenLines != nil {
-				for _, ln := range seen {
-					ver.SeenLines[ln] = struct{}{}
-				}
-				if len(ver.SeenLines) == 0 {
-					ver.SeenLines[0] = struct{}{}
-				}
-			}
+			s.mergeSeenIntoVersionLocked(ver, chatID, explicit, seen)
 			// Move to most recent version slot.
 			if i != len(hist.versions)-1 {
 				hist.versions = append(hist.versions[:i], hist.versions[i+1:]...)
@@ -329,11 +493,11 @@ func (s *EditStore) recordLocked(canonical, tag, normalized string, lines []stri
 	var seenSet map[int]struct{}
 	if seen != nil {
 		seenSet = make(map[int]struct{}, len(seen))
-		if carryFromPrev && prev != nil {
-			carried := CarriedSeenLines(prev.Lines, lines, prev.SeenLines)
+		if carryFromPrev && prev != nil && prev.hasSeenEntryFor(chatID) {
+			carried := CarriedSeenLines(prev.Lines, lines, prev.seenMapFor(chatID))
 			maps.Copy(seenSet, carried)
 		}
-		if retiredRanges, ok := s.popRetiredLocked(retiredKey{path: canonical, payloadSum: payloadSum}); ok {
+		if retiredRanges, ok := s.popRetiredLocked(retiredKey{chatID: chatID, path: canonical, payloadSum: payloadSum}); ok {
 			expandRetiredRangesInto(retiredRanges, seenSet)
 		}
 		for _, ln := range seen {
@@ -344,7 +508,7 @@ func (s *EditStore) recordLocked(canonical, tag, normalized string, lines []stri
 		}
 	} else {
 		// Unrestricted snapshot supersedes any retired restricted entry for the same content.
-		s.popRetiredLocked(retiredKey{path: canonical, payloadSum: payloadSum})
+		s.popRetiredLocked(retiredKey{chatID: chatID, path: canonical, payloadSum: payloadSum})
 	}
 
 	snap := &Snapshot{
@@ -353,18 +517,107 @@ func (s *EditStore) recordLocked(canonical, tag, normalized string, lines []stri
 		Text:       normalized,
 		Lines:      lines,
 		PayloadSum: payloadSum,
-		SeenLines:  seenSet,
 		ByteSize:   int64(len(normalized)),
 	}
+	if explicit {
+		snap.seenByChat = map[string]*chatSeenState{
+			chatID: {
+				unrestricted: seen == nil,
+				lines:        seenSet,
+			},
+		}
+		// Keep default chat provenance restricted until default actually observes this version.
+		snap.SeenLines = map[int]struct{}{0: {}}
+	} else {
+		snap.hasDefaultSeen = true
+		snap.SeenLines = seenSet
+	}
+
 	hist.versions = append(hist.versions, snap)
 	s.retainedBytes += snap.ByteSize
 
 	s.evictLocked(hist)
 }
 
+func (s *EditStore) mergeSeenIntoVersionLocked(ver *Snapshot, chatID string, explicit bool, seen []int) {
+	if !explicit {
+		if !ver.hasDefaultSeen {
+			ver.hasDefaultSeen = true
+			if seen == nil {
+				ver.SeenLines = nil
+				return
+			}
+			ver.SeenLines = make(map[int]struct{}, len(seen))
+			for _, ln := range seen {
+				ver.SeenLines[ln] = struct{}{}
+			}
+			if len(ver.SeenLines) == 0 {
+				ver.SeenLines[0] = struct{}{}
+			}
+			return
+		}
+		if seen == nil {
+			ver.SeenLines = nil
+		} else if ver.SeenLines != nil {
+			for _, ln := range seen {
+				ver.SeenLines[ln] = struct{}{}
+			}
+			if len(ver.SeenLines) == 0 {
+				ver.SeenLines[0] = struct{}{}
+			}
+		}
+		return
+	}
+
+	if ver.seenByChat == nil {
+		ver.seenByChat = make(map[string]*chatSeenState)
+	}
+	st, exists := ver.seenByChat[chatID]
+	if !exists {
+		if seen == nil {
+			ver.seenByChat[chatID] = &chatSeenState{unrestricted: true}
+			return
+		}
+		linesMap := make(map[int]struct{}, len(seen))
+		for _, ln := range seen {
+			linesMap[ln] = struct{}{}
+		}
+		if len(linesMap) == 0 {
+			linesMap[0] = struct{}{}
+		}
+		ver.seenByChat[chatID] = &chatSeenState{lines: linesMap}
+		return
+	}
+	if seen == nil {
+		st.unrestricted = true
+		st.lines = nil
+		return
+	}
+	if st.unrestricted {
+		return
+	}
+	if st.lines == nil {
+		st.lines = make(map[int]struct{}, len(seen))
+	}
+	for _, ln := range seen {
+		st.lines[ln] = struct{}{}
+	}
+	if len(st.lines) == 0 {
+		st.lines[0] = struct{}{}
+	}
+}
+
 // RecordSeenLines adds 1-based line numbers to the seen_lines set of the
 // matching (canonical, tag) snapshot if it exists and is restricted.
 func (s *EditStore) RecordSeenLines(canonical, tag string, lines []int) {
+	s.RecordSeenLinesFor(chatctx.DefaultID, canonical, tag, lines)
+}
+
+// RecordSeenLinesFor adds 1-based line numbers to chatID's seen_lines set on the
+// matching (canonical, tag) snapshot.
+func (s *EditStore) RecordSeenLinesFor(chatID, canonical, tag string, lines []int) {
+	chatID = normalizeEditChatID(chatID)
+	explicit := chatctx.IsExplicitID(chatID)
 	upperTag := strings.ToUpper(tag)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -377,19 +630,7 @@ func (s *EditStore) RecordSeenLines(canonical, tag string, lines []int) {
 	for i := len(hist.versions) - 1; i >= 0; i-- {
 		ver := hist.versions[i]
 		if ver.Tag == upperTag {
-			if lines == nil {
-				ver.SeenLines = nil
-				return
-			}
-			if ver.SeenLines == nil {
-				return
-			}
-			for _, ln := range lines {
-				ver.SeenLines[ln] = struct{}{}
-			}
-			if len(ver.SeenLines) == 0 {
-				ver.SeenLines[0] = struct{}{}
-			}
+			s.mergeSeenIntoVersionLocked(ver, chatID, explicit, lines)
 			return
 		}
 	}
@@ -397,6 +638,12 @@ func (s *EditStore) RecordSeenLines(canonical, tag string, lines []int) {
 
 // ByHash looks up a retained snapshot matching (canonical, tag).
 func (s *EditStore) ByHash(canonical, tag string) (Snapshot, bool) {
+	return s.ByHashFor(chatctx.DefaultID, canonical, tag)
+}
+
+// ByHashFor looks up a retained snapshot matching (canonical, tag) observed by chatID.
+func (s *EditStore) ByHashFor(chatID, canonical, tag string) (Snapshot, bool) {
+	chatID = normalizeEditChatID(chatID)
 	upperTag := strings.ToUpper(tag)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -406,20 +653,42 @@ func (s *EditStore) ByHash(canonical, tag string) (Snapshot, bool) {
 		return Snapshot{}, false
 	}
 	for i := len(hist.versions) - 1; i >= 0; i-- {
-		if hist.versions[i].Tag == upperTag {
-			return hist.versions[i].clone(), true
+		ver := hist.versions[i]
+		if ver.Tag == upperTag {
+			if !ver.hasSeenEntryFor(chatID) {
+				return Snapshot{}, false
+			}
+			return ver.cloneFor(chatID), true
 		}
 	}
 	return Snapshot{}, false
 }
 
-// seenLinesForContent looks up retired restricted seen_lines provenance for
-// (canonical, payloadSum) after LRU eviction from active histories.
-func (s *EditStore) seenLinesForContent(canonical string, payloadSum uint64) (map[int]struct{}, bool) {
+// hasAnyVersion reports whether any chat has retained a snapshot for (canonical, tag).
+func (s *EditStore) hasAnyVersion(canonical, tag string) bool {
+	upperTag := strings.ToUpper(tag)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	hist, ok := s.histories[canonical]
+	if !ok {
+		return false
+	}
+	for i := len(hist.versions) - 1; i >= 0; i-- {
+		if hist.versions[i].Tag == upperTag {
+			return true
+		}
+	}
+	return false
+}
+
+// seenLinesForContentFor looks up retired restricted seen_lines provenance for
+// (chatID, canonical, payloadSum) after LRU eviction from active histories.
+func (s *EditStore) seenLinesForContentFor(chatID, canonical string, payloadSum uint64) (map[int]struct{}, bool) {
+	chatID = normalizeEditChatID(chatID)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	elem, ok := s.retiredIndex[retiredKey{path: canonical, payloadSum: payloadSum}]
+	elem, ok := s.retiredIndex[retiredKey{chatID: chatID, path: canonical, payloadSum: payloadSum}]
 	if !ok {
 		return nil, false
 	}
@@ -444,7 +713,8 @@ func (s *EditStore) Latest(canonical string) (Snapshot, bool) {
 	return hist.versions[len(hist.versions)-1].clone(), true
 }
 
-func (s *EditStore) retainedVersions(canonical string) []Snapshot {
+func (s *EditStore) retainedVersionsFor(chatID, canonical string) []Snapshot {
+	chatID = normalizeEditChatID(chatID)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -452,9 +722,12 @@ func (s *EditStore) retainedVersions(canonical string) []Snapshot {
 	if !ok || len(hist.versions) == 0 {
 		return nil
 	}
-	out := make([]Snapshot, len(hist.versions))
-	for i, ver := range hist.versions {
-		out[i] = ver.clone()
+	out := make([]Snapshot, 0, len(hist.versions))
+	for _, ver := range hist.versions {
+		if !ver.hasSeenEntryFor(chatID) {
+			continue
+		}
+		out = append(out, ver.cloneFor(chatID))
 	}
 	return out
 }
@@ -524,10 +797,21 @@ func (s *EditStore) evictLocked(touched *pathHistory) {
 }
 
 func (s *EditStore) retireSnapshotLocked(snap *Snapshot) {
-	if snap == nil || snap.SeenLines == nil {
+	if snap == nil {
 		return
 	}
-	ranges := compressSeenLines(snap.SeenLines)
+	if snap.hasDefaultSeen && snap.SeenLines != nil {
+		s.retireSeenMapLocked(chatctx.DefaultID, snap.Path, snap.PayloadSum, snap.SeenLines)
+	}
+	for chatID, st := range snap.seenByChat {
+		if st != nil && !st.unrestricted && st.lines != nil {
+			s.retireSeenMapLocked(chatID, snap.Path, snap.PayloadSum, st.lines)
+		}
+	}
+}
+
+func (s *EditStore) retireSeenMapLocked(chatID, path string, payloadSum uint64, seen map[int]struct{}) {
+	ranges := compressSeenLines(seen)
 	if len(ranges) == 0 {
 		return
 	}
@@ -535,7 +819,7 @@ func (s *EditStore) retireSnapshotLocked(snap *Snapshot) {
 		ranges = ranges[:MaxRetiredRanges]
 	}
 
-	key := retiredKey{path: snap.Path, payloadSum: snap.PayloadSum}
+	key := retiredKey{chatID: chatID, path: path, payloadSum: payloadSum}
 	if existingElem, ok := s.retiredIndex[key]; ok {
 		existing := existingElem.Value.(*retiredEntry)
 		mergedSet := make(map[int]struct{})

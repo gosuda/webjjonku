@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"gosuda.org/webjjonku/internal/budget"
+	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/execmgr"
 	"gosuda.org/webjjonku/internal/gitops"
 	"gosuda.org/webjjonku/internal/prompt"
@@ -41,15 +42,16 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
 				}
 
-				deps.Workspace.AckWorkspaceChanged()
-				activeRoot := deps.Workspace.ActiveRoot()
+				chatID := chatctx.FromContext(ctx)
+				deps.Workspace.AckWorkspaceChangedFor(chatID)
+				activeRoot := deps.Workspace.ActiveRootFor(chatID)
 				cfg := getConfig(deps)
 
-				envInfo := buildEnvironmentInfo(deps)
+				envInfo := buildEnvironmentInfo(deps, ctx)
 
 				var savedState prompt.SavedState
 				if deps.Memory != nil && activeRoot != "" {
-					if data, err := deps.Memory.Load(activeRoot); err == nil {
+					if data, err := deps.Memory.LoadForChat(activeRoot, chatID); err == nil {
 						if len(data.Plan) > 0 {
 							savedState.Plan = make([]prompt.PlanStep, 0, len(data.Plan))
 							for _, s := range data.Plan {
@@ -126,7 +128,7 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 					limit = 100
 				}
 
-				activeRoot := deps.Workspace.ActiveRoot()
+				activeRoot := deps.Workspace.ActiveRootFor(chatctx.FromContext(ctx))
 				roots := deps.Workspace.Roots()
 				mounts := deps.Workspace.Mounts()
 				aliasByRoot := make(map[string]string, len(mounts))
@@ -214,7 +216,8 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "worktree creation requires write access (allowWrite is false)"}
 				}
 
-				info, err := deps.Workspace.SetActiveRoot(ctx, args.Path, args.CreateWorktree)
+				chatID := chatctx.FromContext(ctx)
+				info, err := deps.Workspace.SetActiveRootFor(ctx, chatID, args.Path, args.CreateWorktree)
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: fmt.Sprintf("failed to set active root: %v", err)}
 				}
@@ -222,7 +225,11 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 				if deps.Checkpoints != nil {
 					_ = deps.Checkpoints.EnsureProjectOpen(ctx, info.Path)
 				}
-				if deps.OnWorkspaceSwitch != nil {
+				if chatctx.IsExplicitID(chatID) {
+					if deps.OnChatWorkspaceSwitch != nil {
+						deps.OnChatWorkspaceSwitch(ctx, chatID, info.Path)
+					}
+				} else if deps.OnWorkspaceSwitch != nil {
 					deps.OnWorkspaceSwitch(ctx, info.Path)
 				}
 
@@ -249,9 +256,12 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 				}
 
 				cfg := getConfig(deps)
-				info := buildEnvironmentInfo(deps)
+				info := buildEnvironmentInfo(deps, ctx)
 
 				var sb strings.Builder
+				if info.ChatID != "" && info.ChatID != chatctx.DefaultID {
+					sb.WriteString(fmt.Sprintf("Chat ID: %s\n", info.ChatID))
+				}
 				sb.WriteString(fmt.Sprintf("OS/Arch: %s/%s\n", info.OS, info.Arch))
 				sb.WriteString(fmt.Sprintf("Active CWD: %s\n", info.ActiveCWD))
 				sb.WriteString("Allowed Roots:\n")
@@ -295,7 +305,7 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "workspace manager not initialized"}
 				}
 
-				activeRoot := deps.Workspace.ActiveRoot()
+				activeRoot := deps.Workspace.ActiveRootFor(chatctx.FromContext(ctx))
 				if activeRoot == "" {
 					return ToolOutcome{IsError: true, Text: "no active workspace root is set"}
 				}
@@ -322,9 +332,12 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 	}
 }
 
-func buildEnvironmentInfo(deps *Deps) prompt.EnvironmentInfo {
+func buildEnvironmentInfo(deps *Deps, ctx context.Context) prompt.EnvironmentInfo {
+	chatID := chatctx.FromContext(ctx)
 	cfg := getConfig(deps)
 	info := prompt.EnvironmentInfo{
+		ChatID:        chatID,
+		ChatIDMinted:  chatctx.IsMinted(ctx),
 		OS:            runtime.GOOS,
 		Arch:          runtime.GOARCH,
 		AllowWrite:    cfg.AllowWrite,
@@ -333,7 +346,7 @@ func buildEnvironmentInfo(deps *Deps) prompt.EnvironmentInfo {
 		ShieldSecrets: cfg.ShieldSecrets,
 	}
 	if deps != nil && deps.Workspace != nil {
-		info.ActiveCWD = deps.Workspace.ActiveRoot()
+		info.ActiveCWD = deps.Workspace.ActiveRootFor(chatID)
 		info.Roots = deps.Workspace.Roots()
 	}
 	if spec, err := execmgr.DefaultShell(); err == nil {
@@ -342,7 +355,7 @@ func buildEnvironmentInfo(deps *Deps) prompt.EnvironmentInfo {
 		info.ShellSyntaxHint = spec.SyntaxHint
 	}
 	if deps != nil && deps.Exec != nil {
-		info.ActiveExecSessions = deps.Exec.ActiveCount()
+		info.ActiveExecSessions = deps.Exec.ActiveCountFor(chatID)
 	}
 	if deps != nil && deps.LSP != nil {
 		servers := deps.LSP.ActiveServers()
