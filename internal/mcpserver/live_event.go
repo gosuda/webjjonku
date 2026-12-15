@@ -13,6 +13,7 @@ import (
 	"gosuda.org/webjjonku/internal/search"
 	"gosuda.org/webjjonku/internal/secretshield"
 	"gosuda.org/webjjonku/internal/tools"
+	"gosuda.org/webjjonku/internal/workspace"
 )
 
 const (
@@ -129,7 +130,7 @@ func buildToolLiveEvent(
 	}
 
 	if wsArg, ok := parsedArgs["workspace"].(string); ok && strings.TrimSpace(wsArg) != "" && r.workspace != nil {
-		if resolved, err := r.workspace.ResolvePath(strings.TrimSpace(wsArg)); err == nil && resolved.Root != "" {
+		if resolved, err := r.workspace.ResolvePathFor(chatID, strings.TrimSpace(wsArg)); err == nil && resolved.Root != "" {
 			ev.Workspace = resolved.Root
 		}
 	}
@@ -144,7 +145,7 @@ func buildToolLiveEvent(
 		}
 		base, sel := splitReadSelector(raw)
 		if r.workspace != nil {
-			if resolved, err := r.workspace.ResolvePath(base); err == nil && resolved.AbsPath != "" {
+			if resolved, err := r.workspace.ResolvePathFor(chatID, base); err == nil && resolved.AbsPath != "" {
 				return resolved.AbsPath, sel
 			}
 		}
@@ -367,29 +368,27 @@ func buildToolLiveEvent(
 		}
 
 	case "list_projects":
-		if !outcome.IsError {
-			populateListProjectsLive(&ev, r, parsedArgs, outcome.Text, mask, addMeta)
+		if meta, ok := outcome.LiveMeta.(tools.ProjectListLiveMeta); ok && !outcome.IsError {
+			populateListProjectsLive(&ev, meta, mask, addMeta)
 		}
 
 	case "set_project_root":
-		if p, ok := parsedArgs["path"].(string); ok {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		}
-		wt, _ := parsedArgs["create_worktree"].(bool)
-		if wt {
-			addMeta("worktree", "true")
-		}
-		if !outcome.IsError {
+		if info, ok := outcome.LiveMeta.(workspace.RootInfo); ok && !outcome.IsError {
+			ev.Workspace = info.Path
+			ev.TargetPath = info.Path
 			detail := ""
-			if wt {
+			if info.Worktree {
+				addMeta("worktree", "true")
 				detail = "(worktree)"
 			}
 			ev.Entries = append(ev.Entries, LiveEntry{
 				Badge:  "root",
 				Tone:   "green",
-				Path:   ev.TargetPath,
+				Path:   info.Path,
 				Detail: detail,
 			})
+		} else if p, ok := parsedArgs["path"].(string); ok {
+			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
 		}
 
 	case "get_environment":
@@ -1693,62 +1692,26 @@ func populateUpdatePlanLive(ev *ToolLiveEvent, parsedArgs map[string]any, mask f
 	}
 }
 
-func populateListProjectsLive(ev *ToolLiveEvent, r *Runtime, parsedArgs map[string]any, text string, mask func(string) string, addMeta func(string, string)) {
-	if q, ok := parsedArgs["query"].(string); ok && strings.TrimSpace(q) != "" {
-		ev.Pattern = mask(truncateRunes(strings.TrimSpace(q), 80))
+func populateListProjectsLive(ev *ToolLiveEvent, meta tools.ProjectListLiveMeta, mask func(string) string, addMeta func(string, string)) {
+	ev.Pattern = truncateRunes(mask(meta.Query), 80)
+	ev.Count = len(meta.Rows)
+	if meta.Truncated {
+		addMeta("truncated", "true")
 	}
-	lines := splitNonEmptyLines(mask(text))
-	parsedProjects := 0
-	sawEmptyNotice := false
-	for _, ln := range lines {
-		if strings.HasPrefix(ln, "Projects (") {
-			continue
-		}
-		if strings.HasPrefix(ln, "... truncated") {
-			addMeta("truncated", "true")
-			continue
-		}
-		if strings.TrimSpace(ln) == "(no matching projects found)" {
-			sawEmptyNotice = true
-			ev.Entries = append(ev.Entries, LiveEntry{Tone: "dim", Label: "(no matching projects found)"})
-			continue
-		}
-		active := strings.HasPrefix(ln, "* ")
-		rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(ln, "* "), "  "))
-		badge := "repo"
-		tone := "cyan"
-		if active {
-			badge = "active"
-			tone = "green"
-		}
-		ev.Entries = append(ev.Entries, LiveEntry{
-			Badge: badge,
-			Tone:  tone,
-			Label: truncateRunes(rest, 160),
-		})
-		parsedProjects++
-	}
-	if parsedProjects > 0 || sawEmptyNotice {
-		ev.Count = parsedProjects
+	if ev.Count == 0 {
+		ev.Entries = []LiveEntry{{Tone: "dim", Label: meta.EmptyLabel}}
 		return
 	}
-	if r != nil && r.workspace != nil {
-		mounts := r.workspace.Mounts()
-		activeRoot := r.ActiveRoot()
-		ev.Count = len(mounts)
-		for _, m := range mounts {
-			badge := ""
-			tone := ""
-			if m.Root == activeRoot {
-				badge = "[active]"
-				tone = "green"
-			}
-			ev.Entries = append(ev.Entries, LiveEntry{
-				Badge:  badge,
-				Tone:   tone,
-				Path:   m.Root,
-				Detail: m.Alias,
-			})
+	ev.Entries = make([]LiveEntry, ev.Count)
+	for i, row := range meta.Rows {
+		badge, tone := "repo", "cyan"
+		if row.Active {
+			badge, tone = "active", "green"
+		}
+		ev.Entries[i] = LiveEntry{
+			Badge: badge,
+			Tone:  tone,
+			Label: truncateRunes(strings.TrimSpace(mask(row.Label)), 160),
 		}
 	}
 }

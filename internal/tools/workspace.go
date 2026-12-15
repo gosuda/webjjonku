@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 
 	"gosuda.org/webjjonku/internal/budget"
@@ -139,44 +139,28 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 						emailByRoot[mt.Root] = mt.GitEmail
 					}
 				}
-				entries := discoverProjects(ctx, roots, activeRoot, strings.TrimSpace(args.Query))
-				total := len(entries)
-				truncated := false
-				if len(entries) > limit {
-					entries = entries[:limit]
-					truncated = true
+				query := strings.TrimSpace(args.Query)
+				entries, total := discoverProjects(ctx, roots, query, limit)
+				meta := ProjectListLiveMeta{
+					Query:     query,
+					Rows:      make([]ProjectLiveRow, len(entries)),
+					Truncated: len(entries) < total,
 				}
 
 				var sb strings.Builder
-				sb.WriteString(fmt.Sprintf("Projects (%d shown of %d):\n", len(entries), total))
+				fmt.Fprintf(&sb, "Projects (%d shown of %d):\n", len(entries), total)
 				if len(entries) == 0 {
-					sb.WriteString("(no matching projects found)\n")
-				}
-				for _, p := range entries {
-					marker := " "
-					if p.Active {
-						marker = "*"
-					}
-					if alias := aliasByRoot[p.Path]; alias != "" {
-						sb.WriteString(fmt.Sprintf("%s [%s] %s", marker, alias, p.Path))
-					} else {
-						sb.WriteString(fmt.Sprintf("%s %s", marker, p.Path))
-					}
-					if p.Branch != "" {
-						sb.WriteString(fmt.Sprintf(" [branch: %s]", p.Branch))
-					}
-					if email := emailByRoot[p.Path]; email != "" {
-						sb.WriteString(fmt.Sprintf(" [git: %s]", email))
-					}
-					if p.Description != "" {
-						sb.WriteString(fmt.Sprintf(": %s", p.Description))
-					}
+					meta.EmptyLabel = "(no matching projects found)"
+					sb.WriteString(meta.EmptyLabel)
 					sb.WriteByte('\n')
 				}
-				if truncated {
-					sb.WriteString(fmt.Sprintf("... truncated (%d more omitted; narrow query or raise limit)\n", total-len(entries)))
+				for i, p := range entries {
+					meta.Rows[i] = p.writeRow(&sb, activeRoot, aliasByRoot[p.Path], emailByRoot[p.Path])
 				}
-				return ToolOutcome{Text: sb.String()}
+				if meta.Truncated {
+					fmt.Fprintf(&sb, "... truncated (%d more omitted; narrow query or raise limit)\n", total-len(entries))
+				}
+				return ToolOutcome{Text: sb.String(), LiveMeta: meta}
 			},
 		},
 		{
@@ -233,7 +217,10 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 					deps.OnWorkspaceSwitch(ctx, info.Path)
 				}
 
-				return ToolOutcome{Text: fmt.Sprintf("Active project root set to `%s` (worktree: %v). Call `get_agent_brief` to refresh project instructions.", info.Path, info.Worktree)}
+				return ToolOutcome{
+					Text:     fmt.Sprintf("Active project root set to `%s` (worktree: %v). Call `get_agent_brief` to refresh project instructions.", info.Path, info.Worktree),
+					LiveMeta: info,
+				}
 			},
 		},
 		{
@@ -368,18 +355,56 @@ func buildEnvironmentInfo(deps *Deps, ctx context.Context) prompt.EnvironmentInf
 				}
 				names = append(names, fmt.Sprintf("%s (%s)", s.Name, status))
 			}
-			sort.Strings(names)
+			slices.Sort(names)
 			info.ActiveLSPServers = names
 		}
 	}
 	return info
 }
 
+type ProjectListLiveMeta struct {
+	Query      string
+	Rows       []ProjectLiveRow
+	Truncated  bool
+	EmptyLabel string
+}
+
+type ProjectLiveRow struct {
+	Label  string
+	Active bool
+}
+
 type projectEntry struct {
 	Path        string
 	Branch      string
 	Description string
-	Active      bool
+}
+
+func (p projectEntry) writeRow(sb *strings.Builder, activeRoot, alias, email string) ProjectLiveRow {
+	active := p.Path == activeRoot
+	if active {
+		sb.WriteString("* ")
+	} else {
+		sb.WriteString("  ")
+	}
+	start := sb.Len()
+	if alias != "" {
+		fmt.Fprintf(sb, "[%s] ", alias)
+	}
+	sb.WriteString(p.Path)
+	if p.Branch != "" {
+		fmt.Fprintf(sb, " [branch: %s]", p.Branch)
+	}
+	if email != "" {
+		fmt.Fprintf(sb, " [git: %s]", email)
+	}
+	if p.Description != "" {
+		sb.WriteString(": ")
+		sb.WriteString(p.Description)
+	}
+	label := sb.String()[start:]
+	sb.WriteByte('\n')
+	return ProjectLiveRow{Label: label, Active: active}
 }
 
 var projectMarkers = []string{
@@ -391,7 +416,7 @@ var projectMarkers = []string{
 	"README.md",
 }
 
-func discoverProjects(ctx context.Context, roots []string, activeRoot, query string) []projectEntry {
+func projectCandidates(ctx context.Context, roots []string) []string {
 	seen := make(map[string]bool)
 	candidates := make([]string, 0, len(roots))
 
@@ -404,12 +429,18 @@ func discoverProjects(ctx context.Context, roots []string, activeRoot, query str
 	}
 
 	for _, r := range roots {
+		if ctx.Err() != nil {
+			return nil
+		}
 		addCandidate(r)
 		entries, err := os.ReadDir(r)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
+			if ctx.Err() != nil {
+				return nil
+			}
 			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 				continue
 			}
@@ -420,20 +451,27 @@ func discoverProjects(ctx context.Context, roots []string, activeRoot, query str
 		}
 	}
 
-	sort.Strings(candidates)
+	slices.Sort(candidates)
+	return candidates
+}
+
+func discoverProjects(ctx context.Context, roots []string, query string, limit int) ([]projectEntry, int) {
+	candidates := projectCandidates(ctx, roots)
 	lowerQuery := strings.ToLower(query)
-	out := make([]projectEntry, 0, len(candidates))
-	cleanActive := filepath.Clean(activeRoot)
+	out := make([]projectEntry, 0, min(limit, len(candidates)))
+	total := 0
 
 	for _, dir := range candidates {
 		if ctx.Err() != nil {
 			break
 		}
+		if lowerQuery == "" && len(out) == limit {
+			return out, len(candidates)
+		}
 		entry := projectEntry{
 			Path:        dir,
 			Branch:      detectGitBranch(ctx, dir),
 			Description: detectProjectDescription(dir),
-			Active:      activeRoot != "" && filepath.Clean(dir) == cleanActive,
 		}
 		if lowerQuery != "" {
 			haystack := strings.ToLower(entry.Path + " " + entry.Branch + " " + entry.Description)
@@ -441,9 +479,12 @@ func discoverProjects(ctx context.Context, roots []string, activeRoot, query str
 				continue
 			}
 		}
-		out = append(out, entry)
+		total++
+		if len(out) < limit {
+			out = append(out, entry)
+		}
 	}
-	return out
+	return out, total
 }
 
 func looksLikeProject(dir string) bool {

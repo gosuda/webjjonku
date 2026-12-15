@@ -2,6 +2,7 @@ package tools
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -9,6 +10,71 @@ import (
 
 	"gosuda.org/webjjonku/internal/workspace"
 )
+
+func TestListProjectsEnrichesOnlyVisiblePrefix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Git tracing requires a POSIX shell")
+	}
+	h := newTestHarness(t, true)
+	for _, name := range []string{"zulu", "alpha", "middle"} {
+		dir := filepath.Join(h.repo, name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# "+name+" description\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := h.ws.AttachMount(workspace.Mount{Root: filepath.Join(h.repo, "zulu")}); err != nil {
+		t.Fatal(err)
+	}
+
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	trace := filepath.Join(bin, "directories")
+	const wrapper = `#!/bin/sh
+pwd -P >> "$PROJECTS_TRACE"
+exec "$PROJECTS_GIT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PROJECTS_GIT", git)
+	t.Setenv("PROJECTS_TRACE", trace)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	out := h.call("list_projects", map[string]any{"query": " \t\n ", "limit": 2})
+	if out.IsError || !strings.Contains(out.Text, "2 shown of 4") || !strings.Contains(out.Text, "2 more omitted") ||
+		!strings.Contains(out.Text, "[branch: main]: alpha description") || strings.Contains(out.Text, "middle description") {
+		t.Fatalf("unexpected visible projects: %s", out.Text)
+	}
+	calls, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := h.repo + "\n" + filepath.Join(h.repo, "alpha") + "\n"; string(calls) != want {
+		t.Fatalf("git ran in %q, want only the visible projects %q", calls, want)
+	}
+}
+
+func TestListProjectsFiltersBranchesBeyondLimit(t *testing.T) {
+	h := newTestHarness(t, true)
+	for _, name := range []string{"first", "second"} {
+		cmd := exec.Command("git", "init", "-b", "late-branch-match", filepath.Join(h.repo, name))
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v: %s", err, output)
+		}
+	}
+	out := h.call("list_projects", map[string]any{"query": " LATE-BRANCH-MATCH ", "limit": 1})
+	if out.IsError || !strings.Contains(out.Text, "1 shown of 2") ||
+		!strings.Contains(out.Text, filepath.Join(h.repo, "first")+" [branch: late-branch-match]") ||
+		strings.Contains(out.Text, filepath.Join(h.repo, "second")) {
+		t.Fatalf("unexpected branch matches: %s", out.Text)
+	}
+}
 
 func TestGitCommitAllowedEmailsAndMultiMountWorkspace(t *testing.T) {
 	h := newTestHarness(t, true)
