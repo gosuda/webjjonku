@@ -37,6 +37,90 @@ func mustEvalDir(t *testing.T, path string) string {
 	return resolved
 }
 
+func assertMgrInitial(t *testing.T, mgr *Manager, rootA string) {
+	t.Helper()
+	if got := mgr.ActiveRoot(); got != rootA {
+		t.Fatalf("ActiveRoot() = %q, want %q", got, rootA)
+	}
+	if got := mgr.Roots(); len(got) != 1 || got[0] != rootA {
+		t.Fatalf("Roots() = %v, want deduplicated [%q]", got, rootA)
+	}
+	if mgr.WorkspaceChanged() {
+		t.Fatalf("WorkspaceChanged() should be false initially")
+	}
+}
+
+func assertNoOpSwitch(t *testing.T, mgr *Manager, rootA string) {
+	t.Helper()
+	// Idempotent SetActiveRoot must NOT flip WorkspaceChanged.
+	info, err := mgr.SetActiveRoot(context.Background(), rootA, false)
+	if err != nil {
+		t.Fatalf("SetActiveRoot same: %v", err)
+	}
+	if info.Path != rootA || info.Worktree {
+		t.Fatalf("SetActiveRoot same = %+v, want {%q, false}", info, rootA)
+	}
+	if mgr.WorkspaceChanged() {
+		t.Fatalf("WorkspaceChanged() flipped on no-op switch")
+	}
+}
+
+func assertSubSwitch(t *testing.T, mgr *Manager, subA string) {
+	t.Helper()
+	// Switch to subdirectory inside allowed root succeeds and flips WorkspaceChanged.
+	info, err := mgr.SetActiveRoot(context.Background(), subA, false)
+	if err != nil {
+		t.Fatalf("SetActiveRoot subA: %v", err)
+	}
+	if info.Path != subA || info.Worktree {
+		t.Fatalf("SetActiveRoot subA = %+v", info)
+	}
+	if !mgr.WorkspaceChanged() {
+		t.Fatalf("WorkspaceChanged() = false after switch, want true")
+	}
+	mgr.AckWorkspaceChanged()
+	if mgr.WorkspaceChanged() {
+		t.Fatalf("WorkspaceChanged() = true after Ack, want false")
+	}
+}
+
+func assertOutsideRejected(t *testing.T, mgr *Manager, outside, subA string) {
+	t.Helper()
+	// Outside root must be rejected without mutating state.
+	if _, err := mgr.SetActiveRoot(context.Background(), outside, false); !errors.Is(err, ErrOutsideWorkspace) {
+		t.Fatalf("SetActiveRoot outside err = %v, want ErrOutsideWorkspace", err)
+	}
+	if mgr.ActiveRoot() != subA || mgr.WorkspaceChanged() {
+		t.Fatalf("failed SetActiveRoot mutated state: active=%q changed=%v", mgr.ActiveRoot(), mgr.WorkspaceChanged())
+	}
+}
+
+func assertRemoveFallback(t *testing.T, mgr *Manager, rootA, rootB string) {
+	t.Helper()
+	// Add rootB, switch to it, then remove rootB -> activeRoot falls back to rootA.
+	added, err := mgr.AddRoot(rootB)
+	if err != nil || added != rootB {
+		t.Fatalf("AddRoot(rootB) = (%q, %v), want (%q, nil)", added, err, rootB)
+	}
+	if _, err := mgr.SetActiveRoot(context.Background(), rootB, false); err != nil {
+		t.Fatalf("SetActiveRoot(rootB): %v", err)
+	}
+	mgr.AckWorkspaceChanged()
+
+	if err := mgr.RemoveRoot(rootB); err != nil {
+		t.Fatalf("RemoveRoot(rootB): %v", err)
+	}
+	if got := mgr.ActiveRoot(); got != rootA {
+		t.Fatalf("ActiveRoot after removing active rootB = %q, want %q", got, rootA)
+	}
+	if !mgr.WorkspaceChanged() {
+		t.Fatalf("WorkspaceChanged() should be true when active root changes due to RemoveRoot")
+	}
+	if err := mgr.RemoveRoot(rootB); !errors.Is(err, ErrRootNotFound) {
+		t.Fatalf("second RemoveRoot(rootB) err = %v, want ErrRootNotFound", err)
+	}
+}
+
 func TestNewManagerLifecycleAndMultiRoot(t *testing.T) {
 	t.Parallel()
 
@@ -104,74 +188,11 @@ func TestNewManagerLifecycleAndMultiRoot(t *testing.T) {
 		}
 		defer func() { _ = mgr.Close() }()
 
-		if got := mgr.ActiveRoot(); got != rootA {
-			t.Fatalf("ActiveRoot() = %q, want %q", got, rootA)
-		}
-		if got := mgr.Roots(); len(got) != 1 || got[0] != rootA {
-			t.Fatalf("Roots() = %v, want deduplicated [%q]", got, rootA)
-		}
-		if mgr.WorkspaceChanged() {
-			t.Fatalf("WorkspaceChanged() should be false initially")
-		}
-
-		// Idempotent SetActiveRoot must NOT flip WorkspaceChanged.
-		info, err := mgr.SetActiveRoot(context.Background(), rootA, false)
-		if err != nil {
-			t.Fatalf("SetActiveRoot same: %v", err)
-		}
-		if info.Path != rootA || info.Worktree {
-			t.Fatalf("SetActiveRoot same = %+v, want {%q, false}", info, rootA)
-		}
-		if mgr.WorkspaceChanged() {
-			t.Fatalf("WorkspaceChanged() flipped on no-op switch")
-		}
-
-		// Switch to subdirectory inside allowed root succeeds and flips WorkspaceChanged.
-		info, err = mgr.SetActiveRoot(context.Background(), subA, false)
-		if err != nil {
-			t.Fatalf("SetActiveRoot subA: %v", err)
-		}
-		if info.Path != subA || info.Worktree {
-			t.Fatalf("SetActiveRoot subA = %+v", info)
-		}
-		if !mgr.WorkspaceChanged() {
-			t.Fatalf("WorkspaceChanged() = false after switch, want true")
-		}
-		mgr.AckWorkspaceChanged()
-		if mgr.WorkspaceChanged() {
-			t.Fatalf("WorkspaceChanged() = true after Ack, want false")
-		}
-
-		// Outside root must be rejected without mutating state.
-		if _, err := mgr.SetActiveRoot(context.Background(), outside, false); !errors.Is(err, ErrOutsideWorkspace) {
-			t.Fatalf("SetActiveRoot outside err = %v, want ErrOutsideWorkspace", err)
-		}
-		if mgr.ActiveRoot() != subA || mgr.WorkspaceChanged() {
-			t.Fatalf("failed SetActiveRoot mutated state: active=%q changed=%v", mgr.ActiveRoot(), mgr.WorkspaceChanged())
-		}
-
-		// Add rootB, switch to it, then remove rootB -> activeRoot falls back to rootA.
-		added, err := mgr.AddRoot(rootB)
-		if err != nil || added != rootB {
-			t.Fatalf("AddRoot(rootB) = (%q, %v), want (%q, nil)", added, err, rootB)
-		}
-		if _, err := mgr.SetActiveRoot(context.Background(), rootB, false); err != nil {
-			t.Fatalf("SetActiveRoot(rootB): %v", err)
-		}
-		mgr.AckWorkspaceChanged()
-
-		if err := mgr.RemoveRoot(rootB); err != nil {
-			t.Fatalf("RemoveRoot(rootB): %v", err)
-		}
-		if got := mgr.ActiveRoot(); got != rootA {
-			t.Fatalf("ActiveRoot after removing active rootB = %q, want %q", got, rootA)
-		}
-		if !mgr.WorkspaceChanged() {
-			t.Fatalf("WorkspaceChanged() should be true when active root changes due to RemoveRoot")
-		}
-		if err := mgr.RemoveRoot(rootB); !errors.Is(err, ErrRootNotFound) {
-			t.Fatalf("second RemoveRoot(rootB) err = %v, want ErrRootNotFound", err)
-		}
+		assertMgrInitial(t, mgr, rootA)
+		assertNoOpSwitch(t, mgr, rootA)
+		assertSubSwitch(t, mgr, subA)
+		assertOutsideRejected(t, mgr, outside, subA)
+		assertRemoveFallback(t, mgr, rootA, rootB)
 	})
 }
 
@@ -306,14 +327,16 @@ func TestOpenRootPoolAndClose(t *testing.T) {
 	}
 }
 
-func TestResolvePathContainmentAndSymlinks(t *testing.T) {
-	t.Parallel()
+type resolveFixture struct {
+	mgr         *Manager
+	root        string
+	root2       string
+	outside     string
+	outsideFile string
+}
 
-	// Property: ResolvePath resolves relative and absolute paths within allowed roots,
-	// blocks direct, symlink, dangling-symlink, and >MaxSymlinkHops escapes, and enforces sensitive denylist.
-	// Seam: ResolvePath, MaxSymlinkHops.
-	// Fault detected: symlink escape, dangling-symlink bypass, off-by-one symlink hop limit, or NUL byte bypass.
-
+func setupResolve(t *testing.T) resolveFixture {
+	t.Helper()
 	base := mustEvalDir(t, t.TempDir())
 	root := mustMkdir(t, filepath.Join(base, "ws"))
 	root2 := mustMkdir(t, filepath.Join(base, "ws2"))
@@ -327,85 +350,113 @@ func TestResolvePathContainmentAndSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	defer func() { _ = mgr.Close() }()
+	return resolveFixture{mgr: mgr, root: root, root2: root2, outside: outside, outsideFile: outsideFile}
+}
 
+func assertResolveInvalid(t *testing.T, fx resolveFixture) {
+	t.Helper()
 	// Empty and NUL byte rejection.
-	if _, err := mgr.ResolvePath(""); !errors.Is(err, ErrEmptyPath) {
+	if _, err := fx.mgr.ResolvePath(""); !errors.Is(err, ErrEmptyPath) {
 		t.Fatalf("empty path err = %v, want ErrEmptyPath", err)
 	}
-	if _, err := mgr.ResolvePath("a.txt\x00.png"); !errors.Is(err, ErrInvalidPath) {
+	if _, err := fx.mgr.ResolvePath("a.txt\x00.png"); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("NUL path err = %v, want ErrInvalidPath", err)
 	}
+}
 
+func assertResolveExisting(t *testing.T, fx resolveFixture) {
+	t.Helper()
 	// Valid existing relative, missing leaf, and absolute in second root.
-	res, err := mgr.ResolvePath("a.txt")
-	if err != nil || !res.Exists || res.Root != root || res.RelPath != "a.txt" || res.AbsPath != filepath.Join(root, "a.txt") {
+	res, err := fx.mgr.ResolvePath("a.txt")
+	if err != nil || !res.Exists || res.Root != fx.root || res.RelPath != "a.txt" || res.AbsPath != filepath.Join(fx.root, "a.txt") {
 		t.Fatalf("ResolvePath(a.txt) = (%+v, %v)", res, err)
 	}
-	resMissing, err := mgr.ResolvePath("newdir/sub/file.go")
-	if err != nil || resMissing.Exists || resMissing.Root != root || resMissing.RelPath != "newdir/sub/file.go" {
-		t.Fatalf("ResolvePath missing = (%+v, %v)", resMissing, err)
-	}
-	resRoot2, err := mgr.ResolvePath(filepath.Join(root2, "b.txt"))
-	if err != nil || !resRoot2.Exists || resRoot2.Root != root2 || resRoot2.RelPath != "b.txt" {
+	resRoot2, err := fx.mgr.ResolvePath(filepath.Join(fx.root2, "b.txt"))
+	if err != nil || !resRoot2.Exists || resRoot2.Root != fx.root2 || resRoot2.RelPath != "b.txt" {
 		t.Fatalf("ResolvePath root2 = (%+v, %v)", resRoot2, err)
 	}
+}
 
+func assertResolveMissing(t *testing.T, fx resolveFixture) {
+	t.Helper()
+	resMissing, err := fx.mgr.ResolvePath("newdir/sub/file.go")
+	if err != nil || resMissing.Exists || resMissing.Root != fx.root || resMissing.RelPath != "newdir/sub/file.go" {
+		t.Fatalf("ResolvePath missing = (%+v, %v)", resMissing, err)
+	}
+}
+
+func assertResolveBlocked(t *testing.T, fx resolveFixture) {
+	t.Helper()
 	// Direct parent escape blocked.
-	if _, err := mgr.ResolvePath("../outside/secret.txt"); !errors.Is(err, ErrOutsideWorkspace) {
+	if _, err := fx.mgr.ResolvePath("../outside/secret.txt"); !errors.Is(err, ErrOutsideWorkspace) {
 		t.Fatalf("parent escape err = %v, want ErrOutsideWorkspace", err)
 	}
-	if _, err := mgr.ResolvePath(outsideFile); !errors.Is(err, ErrOutsideWorkspace) {
+	if _, err := fx.mgr.ResolvePath(fx.outsideFile); !errors.Is(err, ErrOutsideWorkspace) {
 		t.Fatalf("abs outside err = %v, want ErrOutsideWorkspace", err)
 	}
 
 	// Sensitive path inside an allowed root is STILL blocked.
-	if _, err := mgr.ResolvePath(".internal-cfg/tokens.json"); !errors.Is(err, ErrSensitivePath) {
+	if _, err := fx.mgr.ResolvePath(".internal-cfg/tokens.json"); !errors.Is(err, ErrSensitivePath) {
 		t.Fatalf("sensitive path inside root err = %v, want ErrSensitivePath", err)
 	}
+}
 
+func assertSymlinkEscape(t *testing.T, fx resolveFixture) {
+	t.Helper()
 	// Symlink tests (skip only if OS denies symlink creation, e.g. unprivileged Windows).
-	if err := os.Symlink(outsideFile, filepath.Join(root, "escape-link")); err != nil {
+	if err := os.Symlink(fx.outsideFile, filepath.Join(fx.root, "escape-link")); err != nil {
 		if runtime.GOOS == "windows" {
 			t.Skipf("symlinks unavailable on windows without privilege: %v", err)
 		}
 		t.Fatalf("create escape symlink: %v", err)
 	}
-	if _, err := mgr.ResolvePath("escape-link"); !errors.Is(err, ErrOutsideWorkspace) {
+	if _, err := fx.mgr.ResolvePath("escape-link"); !errors.Is(err, ErrOutsideWorkspace) {
 		t.Fatalf("symlink escape err = %v, want ErrOutsideWorkspace", err)
 	}
+}
 
+func assertDanglingEscape(t *testing.T, fx resolveFixture) {
+	t.Helper()
 	// Dangling symlink pointing outside workspace MUST be blocked.
-	if err := os.Symlink(filepath.Join(outside, "nonexistent", "payload.txt"), filepath.Join(root, "dangling-escape")); err != nil {
+	if err := os.Symlink(filepath.Join(fx.outside, "nonexistent", "payload.txt"), filepath.Join(fx.root, "dangling-escape")); err != nil {
 		t.Fatalf("create dangling escape symlink: %v", err)
 	}
-	if _, err := mgr.ResolvePath("dangling-escape"); !errors.Is(err, ErrOutsideWorkspace) {
+	if _, err := fx.mgr.ResolvePath("dangling-escape"); !errors.Is(err, ErrOutsideWorkspace) {
 		t.Fatalf("dangling symlink escape err = %v, want ErrOutsideWorkspace", err)
 	}
-	if _, err := mgr.ResolvePath("dangling-escape/child.txt"); !errors.Is(err, ErrOutsideWorkspace) {
+	if _, err := fx.mgr.ResolvePath("dangling-escape/child.txt"); !errors.Is(err, ErrOutsideWorkspace) {
 		t.Fatalf("dangling symlink child escape err = %v, want ErrOutsideWorkspace", err)
 	}
+}
 
+func assertDanglingInside(t *testing.T, fx resolveFixture) {
+	t.Helper()
 	// Dangling symlink pointing inside workspace is allowed with Exists == false.
-	if err := os.Symlink(filepath.Join(root, "future", "ok.txt"), filepath.Join(root, "dangling-inside")); err != nil {
+	if err := os.Symlink(filepath.Join(fx.root, "future", "ok.txt"), filepath.Join(fx.root, "dangling-inside")); err != nil {
 		t.Fatalf("create dangling inside symlink: %v", err)
 	}
-	resDangling, err := mgr.ResolvePath("dangling-inside")
+	resDangling, err := fx.mgr.ResolvePath("dangling-inside")
 	if err != nil || resDangling.Exists || resDangling.RelPath != "future/ok.txt" {
 		t.Fatalf("dangling inside = (%+v, %v), want Exists=false RelPath=future/ok.txt", resDangling, err)
 	}
+}
 
+func assertDirlinkEscape(t *testing.T, fx resolveFixture) {
+	t.Helper()
 	// Directory symlink + ".." escape: ws/sub/dirlink -> outside, then "sub/dirlink/../outside/secret.txt".
-	subDir := mustMkdir(t, filepath.Join(root, "sub"))
-	if err := os.Symlink(outside, filepath.Join(subDir, "dirlink")); err != nil {
+	subDir := mustMkdir(t, filepath.Join(fx.root, "sub"))
+	if err := os.Symlink(fx.outside, filepath.Join(subDir, "dirlink")); err != nil {
 		t.Fatalf("create dirlink: %v", err)
 	}
-	if _, err := mgr.ResolvePath("sub/dirlink/secret.txt"); !errors.Is(err, ErrOutsideWorkspace) {
+	if _, err := fx.mgr.ResolvePath("sub/dirlink/secret.txt"); !errors.Is(err, ErrOutsideWorkspace) {
 		t.Fatalf("dirlink escape err = %v, want ErrOutsideWorkspace", err)
 	}
+}
 
+func assertHopBoundary(t *testing.T, fx resolveFixture) string {
+	t.Helper()
 	// Symlink hop boundary: exactly MaxSymlinkHops (16) succeeds; 17 fails with ErrSymlinkLoop.
-	hopsDir := mustMkdir(t, filepath.Join(root, "hops"))
+	hopsDir := mustMkdir(t, filepath.Join(fx.root, "hops"))
 	target := mustWriteFile(t, filepath.Join(hopsDir, "target.txt"), "end")
 	prev := target
 	for i := 1; i <= MaxSymlinkHops+1; i++ {
@@ -415,14 +466,18 @@ func TestResolvePathContainmentAndSymlinks(t *testing.T) {
 		}
 		prev = link
 	}
-	res16, err := mgr.ResolvePath(fmt.Sprintf("hops/hop-%d", MaxSymlinkHops))
+	res16, err := fx.mgr.ResolvePath(fmt.Sprintf("hops/hop-%d", MaxSymlinkHops))
 	if err != nil || !res16.Exists || res16.RelPath != "hops/target.txt" {
 		t.Fatalf("exact %d hops failed: (%+v, %v)", MaxSymlinkHops, res16, err)
 	}
-	if _, err := mgr.ResolvePath(fmt.Sprintf("hops/hop-%d", MaxSymlinkHops+1)); !errors.Is(err, ErrSymlinkLoop) {
+	if _, err := fx.mgr.ResolvePath(fmt.Sprintf("hops/hop-%d", MaxSymlinkHops+1)); !errors.Is(err, ErrSymlinkLoop) {
 		t.Fatalf("%d hops err = %v, want ErrSymlinkLoop", MaxSymlinkHops+1, err)
 	}
+	return hopsDir
+}
 
+func assertSymlinkLoop(t *testing.T, fx resolveFixture, hopsDir string) {
+	t.Helper()
 	// Direct symlink cycle fails with ErrSymlinkLoop.
 	loopA := filepath.Join(hopsDir, "loop-a")
 	loopB := filepath.Join(hopsDir, "loop-b")
@@ -432,9 +487,32 @@ func TestResolvePathContainmentAndSymlinks(t *testing.T) {
 	if err := os.Symlink(loopA, loopB); err != nil {
 		t.Fatalf("create loopB: %v", err)
 	}
-	if _, err := mgr.ResolvePath("hops/loop-a"); !errors.Is(err, ErrSymlinkLoop) {
+	if _, err := fx.mgr.ResolvePath("hops/loop-a"); !errors.Is(err, ErrSymlinkLoop) {
 		t.Fatalf("symlink loop err = %v, want ErrSymlinkLoop", err)
 	}
+}
+
+func TestResolvePathContainmentAndSymlinks(t *testing.T) {
+	t.Parallel()
+
+	// Property: ResolvePath resolves relative and absolute paths within allowed roots,
+	// blocks direct, symlink, dangling-symlink, and >MaxSymlinkHops escapes, and enforces sensitive denylist.
+	// Seam: ResolvePath, MaxSymlinkHops.
+	// Fault detected: symlink escape, dangling-symlink bypass, off-by-one symlink hop limit, or NUL byte bypass.
+
+	fx := setupResolve(t)
+	defer func() { _ = fx.mgr.Close() }()
+
+	assertResolveInvalid(t, fx)
+	assertResolveExisting(t, fx)
+	assertResolveMissing(t, fx)
+	assertResolveBlocked(t, fx)
+	assertSymlinkEscape(t, fx)
+	assertDanglingEscape(t, fx)
+	assertDanglingInside(t, fx)
+	assertDirlinkEscape(t, fx)
+	hopsDir := assertHopBoundary(t, fx)
+	assertSymlinkLoop(t, fx, hopsDir)
 }
 
 func TestSensitivePathDenylistCrossOS(t *testing.T) {

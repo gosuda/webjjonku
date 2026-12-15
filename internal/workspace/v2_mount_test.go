@@ -193,9 +193,16 @@ func TestExplicitMountReplacementReleasesOnlyUnusedRoots(t *testing.T) {
 	}
 }
 
-func TestMountsAliasRoutingEnvIsolationAndDotGitGuard(t *testing.T) {
-	t.Parallel()
+type mountFixture struct {
+	mgr  *Manager
+	dirA string
+	dirB string
+	mA   Mount
+	mB   Mount
+}
 
+func mountTestSetup(t *testing.T) mountFixture {
+	t.Helper()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatalf("eval temp dir: %v", err)
@@ -213,13 +220,11 @@ func TestMountsAliasRoutingEnvIsolationAndDotGitGuard(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dirB, "index.ts"), []byte("export const ok = true;\n"), 0o644); err != nil {
 		t.Fatalf("write web file: %v", err)
 	}
-
 	mgr, err := NewManager(nil, "")
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	defer func() { _ = mgr.Close() }()
-
+	t.Cleanup(func() { _ = mgr.Close() })
 	mA, err := mgr.AttachMount(Mount{
 		Alias:    "api",
 		Root:     dirA,
@@ -240,36 +245,41 @@ func TestMountsAliasRoutingEnvIsolationAndDotGitGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AttachMount web: %v", err)
 	}
+	return mountFixture{mgr: mgr, dirA: dirA, dirB: dirB, mA: mA, mB: mB}
+}
 
+func checkMountRouting(t *testing.T, f mountFixture) {
+	t.Helper()
 	// Alias-prefix resolution routes to the matching mount without changing ActiveRoot.
-	resB, err := mgr.ResolvePath("web/index.ts")
+	resB, err := f.mgr.ResolvePath("web/index.ts")
 	if err != nil {
 		t.Fatalf("ResolvePath(web/index.ts): %v", err)
 	}
-	if resB.Root != dirB || resB.RelPath != "index.ts" {
-		t.Fatalf("got root=%q rel=%q, want root=%q rel=index.ts", resB.Root, resB.RelPath, dirB)
+	if resB.Root != f.dirB || resB.RelPath != "index.ts" {
+		t.Fatalf("got root=%q rel=%q, want root=%q rel=index.ts", resB.Root, resB.RelPath, f.dirB)
 	}
-
-	resA, err := mgr.ResolvePathInWorkspaceFor(chatctx.DefaultID, "api", "server.go")
+	resA, err := f.mgr.ResolvePathInWorkspaceFor(chatctx.DefaultID, "api", "server.go")
 	if err != nil {
 		t.Fatalf("ResolvePathInWorkspaceFor(api, server.go): %v", err)
 	}
-	if resA.Root != dirA || resA.RelPath != "server.go" {
-		t.Fatalf("got root=%q rel=%q, want root=%q rel=server.go", resA.Root, resA.RelPath, dirA)
+	if resA.Root != f.dirA || resA.RelPath != "server.go" {
+		t.Fatalf("got root=%q rel=%q, want root=%q rel=server.go", resA.Root, resA.RelPath, f.dirA)
 	}
+}
 
+func checkMountEnv(t *testing.T, f mountFixture) {
+	t.Helper()
 	// EnvForPath returns isolated env copies per mount directory.
-	envA := strings.Join(mgr.EnvForPath(filepath.Join(dirA, "server.go")), "\n")
-	envB := strings.Join(mgr.EnvForPath(filepath.Join(dirB, "index.ts")), "\n")
+	envA := strings.Join(f.mgr.EnvForPath(filepath.Join(f.dirA, "server.go")), "\n")
+	envB := strings.Join(f.mgr.EnvForPath(filepath.Join(f.dirB, "index.ts")), "\n")
 	if !strings.Contains(envA, "CUSTOM_MOUNT=api") || strings.Contains(envA, "CUSTOM_MOUNT=web") {
 		t.Fatalf("unexpected envA: %s", envA)
 	}
 	if !strings.Contains(envB, "CUSTOM_MOUNT=web") || strings.Contains(envB, "CUSTOM_MOUNT=api") {
 		t.Fatalf("unexpected envB: %s", envB)
 	}
-
 	// Mounts() snapshot never exposes raw Env secrets.
-	mounts := mgr.Mounts()
+	mounts := f.mgr.Mounts()
 	if len(mounts) != 2 {
 		t.Fatalf("len(Mounts) = %d, want 2", len(mounts))
 	}
@@ -278,26 +288,41 @@ func TestMountsAliasRoutingEnvIsolationAndDotGitGuard(t *testing.T) {
 			t.Fatalf("Mounts() leaked raw Env for mount %q", mt.Alias)
 		}
 	}
+}
 
+func detachMounts(t *testing.T, f mountFixture) {
+	t.Helper()
 	// Detaching mount A leaves mount B active and clears mount A env.
-	if err := mgr.DetachMount(mA.ID); err != nil {
+	if err := f.mgr.DetachMount(f.mA.ID); err != nil {
 		t.Fatalf("DetachMount(api): %v", err)
 	}
-	if got := mgr.EnvForPath(dirA); len(got) != 0 {
+	if got := f.mgr.EnvForPath(f.dirA); len(got) != 0 {
 		t.Fatalf("expected nil env after DetachMount, got %v", got)
 	}
-	if got := mgr.ActiveRoot(); got != dirB {
-		t.Fatalf("ActiveRoot after detaching api = %q, want %q", got, dirB)
+	if got := f.mgr.ActiveRoot(); got != f.dirB {
+		t.Fatalf("ActiveRoot after detaching api = %q, want %q", got, f.dirB)
 	}
-	if err := mgr.DetachMount(mB.ID); err != nil {
+	if err := f.mgr.DetachMount(f.mB.ID); err != nil {
 		t.Fatalf("DetachMount(web): %v", err)
 	}
+}
 
+func checkDotGitGuard(t *testing.T, f mountFixture) {
+	t.Helper()
 	// P0: CheckWriteAllowed must reject writing ".git" itself when allowShell is false.
-	if err := mgr.CheckWriteAllowed(".git", false); !errors.Is(err, ErrWriteDenied) {
+	if err := f.mgr.CheckWriteAllowed(".git", false); !errors.Is(err, ErrWriteDenied) {
 		t.Fatalf("CheckWriteAllowed(.git, false) = %v, want ErrWriteDenied", err)
 	}
-	if err := mgr.CheckWriteAllowed(".git/hooks/pre-commit", false); !errors.Is(err, ErrWriteDenied) {
+	if err := f.mgr.CheckWriteAllowed(".git/hooks/pre-commit", false); !errors.Is(err, ErrWriteDenied) {
 		t.Fatalf("CheckWriteAllowed(.git/hooks/pre-commit, false) = %v, want ErrWriteDenied", err)
 	}
+}
+
+func TestMountsAliasRoutingEnvIsolationAndDotGitGuard(t *testing.T) {
+	t.Parallel()
+	f := mountTestSetup(t)
+	checkMountRouting(t, f)
+	checkMountEnv(t, f)
+	detachMounts(t, f)
+	checkDotGitGuard(t, f)
 }

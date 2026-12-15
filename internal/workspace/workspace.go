@@ -212,7 +212,7 @@ func (m *Manager) RemoveRoot(dir string) error {
 	}
 
 	idx := -1
-	if canon, _, err := resolvePathWithHops(dir, MaxSymlinkHops); err == nil {
+	if canon, _, err := resolvePath(dir); err == nil {
 		idx = m.findRootIndexLocked(canon)
 	}
 	if idx < 0 {
@@ -411,7 +411,7 @@ func (m *Manager) resolveRelativeToFor(chatID, baseRoot, rel string) (ResolvedPa
 }
 
 func (m *Manager) finalizeResolvedPath(origInput, rawCandidate string, rootsCopy []string, mountsCopy []Mount, active string) (ResolvedPath, error) {
-	canonical, exists, err := resolvePathWithHops(rawCandidate, MaxSymlinkHops)
+	canonical, exists, err := resolvePath(rawCandidate)
 	if err != nil {
 		return ResolvedPath{}, err
 	}
@@ -504,6 +504,14 @@ func CheckWriteAllowed(relPath string, allowShell bool) error {
 		}
 	}
 
+	if err := checkGitWriteSegments(relPath, segs); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func checkGitWriteSegments(relPath string, segs []string) error {
 	for i, seg := range segs {
 		lower := strings.ToLower(seg)
 		if before, _, ok := strings.Cut(lower, ":"); ok {
@@ -525,7 +533,6 @@ func CheckWriteAllowed(relPath string, allowShell bool) error {
 			return fmt.Errorf("%q: %w", relPath, ErrWriteDenied)
 		}
 	}
-
 	return nil
 }
 
@@ -576,7 +583,7 @@ func (m *Manager) validateExistingDir(raw string) (string, error) {
 	if err := checkBasicPath(raw); err != nil {
 		return "", err
 	}
-	canon, exists, err := resolvePathWithHops(raw, MaxSymlinkHops)
+	canon, exists, err := resolvePath(raw)
 	if err != nil {
 		return "", err
 	}
@@ -694,10 +701,10 @@ func samePath(a, b, goos string) bool {
 	return ca == cb
 }
 
-// resolvePathWithHops walks rawPath component-by-component, expanding symlinks
+// resolvePath walks rawPath component-by-component, expanding symlinks
 // (including dangling symlinks and symlinked ancestors of missing leaves) up to
-// maxHops total expansions.
-func resolvePathWithHops(rawPath string, maxHops int) (string, bool, error) {
+// MaxSymlinkHops total expansions.
+func resolvePath(rawPath string) (string, bool, error) {
 	fullRaw := rawPath
 	if !filepath.IsAbs(fullRaw) {
 		cwd, err := os.Getwd()
@@ -708,76 +715,100 @@ func resolvePathWithHops(rawPath string, maxHops int) (string, bool, error) {
 	}
 
 	rootPrefix, remaining := splitAbsRootAndParts(fullRaw)
-	current := rootPrefix
-	hops := 0
-	missingDepth := 0
-
-	for len(remaining) > 0 {
-		part := remaining[0]
-		remaining = remaining[1:]
-
-		if part == "" || part == "." {
-			continue
-		}
-		if part == ".." {
-			if missingDepth > 0 {
-				missingDepth--
-			}
-			current = popDir(current, rootPrefix)
-			continue
-		}
-
-		next := joinSegment(current, part)
-		if missingDepth > 0 {
-			current = next
-			missingDepth++
-			continue
-		}
-
-		fi, err := os.Lstat(next)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				current = next
-				missingDepth = 1
-				continue
-			}
-			return "", false, fmt.Errorf("lstat %q: %w", next, err)
-		}
-
-		if fi.Mode()&os.ModeSymlink != 0 {
-			hops++
-			if hops > maxHops {
-				return "", false, fmt.Errorf("%w: exceeded %d hops", ErrSymlinkLoop, maxHops)
-			}
-			target, err := os.Readlink(next)
-			if err != nil {
-				return "", false, fmt.Errorf("readlink %q: %w", next, err)
-			}
-			if filepath.IsAbs(target) {
-				newRoot, targetParts := splitAbsRootAndParts(target)
-				rootPrefix = newRoot
-				current = newRoot
-				remaining = prependParts(targetParts, remaining)
-			} else {
-				targetParts := splitPathParts(target)
-				remaining = prependParts(targetParts, remaining)
-			}
-			continue
-		}
-
-		current = next
+	r := &pathResolver{rootPrefix: rootPrefix, current: rootPrefix, remaining: remaining}
+	if err := r.walk(); err != nil {
+		return "", false, err
 	}
+	return r.finish()
+}
 
-	if missingDepth == 0 {
-		if _, err := os.Lstat(current); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return filepath.Clean(current), false, nil
-			}
-			return "", false, fmt.Errorf("lstat %q: %w", current, err)
+type pathResolver struct {
+	rootPrefix   string
+	current      string
+	remaining    []string
+	hops         int
+	missingDepth int
+}
+
+func (r *pathResolver) walk() error {
+	for len(r.remaining) > 0 {
+		if err := r.step(); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	return filepath.Clean(current), missingDepth == 0, nil
+func (r *pathResolver) step() error {
+	part := r.remaining[0]
+	r.remaining = r.remaining[1:]
+
+	if part == "" || part == "." {
+		return nil
+	}
+	if part == ".." {
+		if r.missingDepth > 0 {
+			r.missingDepth--
+		}
+		r.current = popDir(r.current, r.rootPrefix)
+		return nil
+	}
+
+	next := joinSegment(r.current, part)
+	if r.missingDepth > 0 {
+		r.current = next
+		r.missingDepth++
+		return nil
+	}
+
+	fi, err := os.Lstat(next)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			r.current = next
+			r.missingDepth = 1
+			return nil
+		}
+		return fmt.Errorf("lstat %q: %w", next, err)
+	}
+
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return r.expandSymlink(next)
+	}
+
+	r.current = next
+	return nil
+}
+
+func (r *pathResolver) expandSymlink(next string) error {
+	r.hops++
+	if r.hops > MaxSymlinkHops {
+		return fmt.Errorf("%w: exceeded %d hops", ErrSymlinkLoop, MaxSymlinkHops)
+	}
+	target, err := os.Readlink(next)
+	if err != nil {
+		return fmt.Errorf("readlink %q: %w", next, err)
+	}
+	if filepath.IsAbs(target) {
+		newRoot, targetParts := splitAbsRootAndParts(target)
+		r.rootPrefix = newRoot
+		r.current = newRoot
+		r.remaining = prependParts(targetParts, r.remaining)
+	} else {
+		r.remaining = prependParts(splitPathParts(target), r.remaining)
+	}
+	return nil
+}
+
+func (r *pathResolver) finish() (string, bool, error) {
+	if r.missingDepth == 0 {
+		if _, err := os.Lstat(r.current); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return filepath.Clean(r.current), false, nil
+			}
+			return "", false, fmt.Errorf("lstat %q: %w", r.current, err)
+		}
+	}
+	return filepath.Clean(r.current), r.missingDepth == 0, nil
 }
 
 func joinRaw(base, rel string) string {

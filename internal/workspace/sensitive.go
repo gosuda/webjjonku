@@ -31,7 +31,7 @@ func currentSensitiveEnv(configDir string) sensitiveEnv {
 	}
 	if homeDir != "" {
 		if absHome, absErr := filepath.Abs(homeDir); absErr == nil {
-			if resolved, _, resErr := resolvePathWithHops(absHome, MaxSymlinkHops); resErr == nil && resolved != homeDir {
+			if resolved, _, resErr := resolvePath(absHome); resErr == nil && resolved != homeDir {
 				// Also deny sensitive subpaths under the canonicalized home directory.
 				subEnv := env
 				subEnv.homeDir = resolved
@@ -43,7 +43,7 @@ func currentSensitiveEnv(configDir string) sensitiveEnv {
 	if configDir != "" {
 		if absCfg, absErr := filepath.Abs(configDir); absErr == nil {
 			env.configDir = absCfg
-			if resolved, _, resErr := resolvePathWithHops(absCfg, MaxSymlinkHops); resErr == nil && resolved != absCfg {
+			if resolved, _, resErr := resolvePath(absCfg); resErr == nil && resolved != absCfg {
 				env.extraDenied = append(env.extraDenied, resolved)
 			}
 		}
