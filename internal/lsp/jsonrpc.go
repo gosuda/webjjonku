@@ -50,11 +50,10 @@ type rpcConn struct {
 	w              io.WriteCloser
 	r              *bufio.Reader
 	rc             io.Closer
-	closeROnce     sync.Once
-	writeMu        sync.Mutex // guards writes to w
-	pendingMu      sync.Mutex // guards pending and closed
+	writing        chan struct{}
+	readDone       chan struct{}
+	pendingMu      sync.Mutex
 	pending        map[int64]chan rpcResult
-	closed         bool
 	nextID         atomic.Int64
 	done           chan struct{}
 	handlerWG      sync.WaitGroup
@@ -73,6 +72,8 @@ func newRPCConn(
 		w:              w,
 		r:              bufio.NewReaderSize(r, 64*1024),
 		rc:             rc,
+		writing:        make(chan struct{}, 1),
+		readDone:       make(chan struct{}),
 		pending:        make(map[int64]chan rpcResult),
 		done:           make(chan struct{}),
 		onNotification: onNotification,
@@ -82,15 +83,7 @@ func newRPCConn(
 	return c
 }
 
-func (c *rpcConn) closeReader() error {
-	var err error
-	c.closeROnce.Do(func() {
-		if c.rc != nil {
-			err = c.rc.Close()
-		}
-	})
-	return err
-}
+var errRPCClosed = errors.New("lsp connection closed")
 
 func (c *rpcConn) Call(ctx context.Context, method string, params any, out any) error {
 	id := c.nextID.Add(1)
@@ -116,7 +109,7 @@ func (c *rpcConn) Call(ctx context.Context, method string, params any, out any) 
 		Method:  method,
 		Params:  paramsRaw,
 	}
-	if err := c.send(msg); err != nil {
+	if err := c.send(ctx, msg); err != nil {
 		c.deletePending(id)
 		return fmt.Errorf("send %s: %w", method, err)
 	}
@@ -125,6 +118,10 @@ func (c *rpcConn) Call(ctx context.Context, method string, params any, out any) 
 }
 
 func (c *rpcConn) Notify(method string, params any) error {
+	return c.notify(context.Background(), method, params)
+}
+
+func (c *rpcConn) notify(ctx context.Context, method string, params any) error {
 	var paramsRaw json.RawMessage
 	if params != nil {
 		encoded, err := json.Marshal(params)
@@ -138,18 +135,28 @@ func (c *rpcConn) Notify(method string, params any) error {
 		Method:  method,
 		Params:  paramsRaw,
 	}
-	return c.send(msg)
+	return c.send(ctx, msg)
 }
 
 func (c *rpcConn) Close() error {
 	c.pendingMu.Lock()
-	alreadyClosed := c.closed
-	c.closed = true
-	c.pendingMu.Unlock()
-	if alreadyClosed {
+	pending := c.pending
+	if pending == nil {
+		c.pendingMu.Unlock()
 		return nil
 	}
-	return c.w.Close()
+	c.pending = nil
+	close(c.done)
+	c.pendingMu.Unlock()
+
+	for _, ch := range pending {
+		ch <- rpcResult{err: errRPCClosed}
+	}
+	err := c.w.Close()
+	if c.rc != nil {
+		err = errors.Join(err, c.rc.Close())
+	}
+	return err
 }
 
 func (c *rpcConn) deletePending(id int64) {
@@ -161,9 +168,9 @@ func (c *rpcConn) deletePending(id int64) {
 func (c *rpcConn) addPending(id int64) (chan rpcResult, error) {
 	ch := make(chan rpcResult, 1)
 	c.pendingMu.Lock()
-	if c.closed {
+	if c.pending == nil {
 		c.pendingMu.Unlock()
-		return nil, errors.New("lsp connection closed")
+		return nil, errRPCClosed
 	}
 	c.pending[id] = ch
 	c.pendingMu.Unlock()
@@ -177,14 +184,6 @@ func (c *rpcConn) awaitResult(ctx context.Context, id int64, ch chan rpcResult, 
 	case <-ctx.Done():
 		c.deletePending(id)
 		return ctx.Err()
-	case <-c.done:
-		select {
-		case res := <-ch:
-			return decodeResult(res, out, method)
-		default:
-		}
-		c.deletePending(id)
-		return errors.New("lsp connection terminated")
 	}
 }
 
@@ -201,21 +200,49 @@ func decodeResult(res rpcResult, out any, method string) error {
 	return nil
 }
 
-func (c *rpcConn) send(msg rpcMessage) error {
+func (c *rpcConn) send(ctx context.Context, msg rpcMessage) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
+		defer cancel()
+	}
 	payload, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("marshal json-rpc frame: %w", err)
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return writeFrame(c.w, payload)
+	select {
+	case c.writing <- struct{}{}:
+		defer func() { <-c.writing }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return errRPCClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-c.done:
+		return errRPCClosed
+	default:
+	}
+
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	err = writeFrame(c.w, payload)
+	if !stop() {
+		err = ctx.Err()
+	}
+	if err != nil {
+		_ = c.Close()
+	}
+	return err
 }
 
 func (c *rpcConn) readLoop() {
 	defer func() {
-		_ = c.closeReader()
-		c.failAllPending(errors.New("lsp connection closed"))
-		close(c.done)
+		_ = c.Close()
+		c.handlerWG.Wait()
+		close(c.readDone)
 	}()
 
 	for {
@@ -287,23 +314,8 @@ func (c *rpcConn) handleServerRequest(msg rpcMessage) {
 				}
 			}
 		}
-		_ = c.send(reply)
+		_ = c.send(context.Background(), reply)
 	})
-}
-
-func (c *rpcConn) failAllPending(err error) {
-	c.pendingMu.Lock()
-	c.closed = true
-	pending := c.pending
-	c.pending = make(map[int64]chan rpcResult)
-	c.pendingMu.Unlock()
-
-	for _, ch := range pending {
-		select {
-		case ch <- rpcResult{err: err}:
-		default:
-		}
-	}
 }
 
 func parseNumericID(raw json.RawMessage) (int64, error) {
