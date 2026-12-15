@@ -118,7 +118,7 @@ func TestCheckLoopRingWrap(t *testing.T) {
 	g := NewGuard()
 
 	// Fill past 32-entry capacity with distinct calls to exercise wrap-around.
-	for i := 0; i < LoopRingSize+15; i++ {
+	for i := range LoopRingSize + 15 {
 		warn, count := g.CheckLoop("read_file", map[string]any{"path": fmt.Sprintf("f%d.go", i)}, "ok")
 		if warn != "" || count != 1 {
 			t.Fatalf("distinct call %d: got (%q, %d), want (\"\", 1)", i, warn, count)
@@ -128,10 +128,7 @@ func TestCheckLoopRingWrap(t *testing.T) {
 	// Now push LoopRingSize+5 identical calls; consecutive count saturates at LoopRingSize.
 	for i := 1; i <= LoopRingSize+5; i++ {
 		warn, count := g.CheckLoop("grep", map[string]any{"pattern": "needle"}, "no matches")
-		wantCount := i
-		if wantCount > LoopRingSize {
-			wantCount = LoopRingSize
-		}
+		wantCount := min(i, LoopRingSize)
 		if count != wantCount {
 			t.Fatalf("repeat %d: got count %d, want %d", i, count, wantCount)
 		}
@@ -333,11 +330,11 @@ func TestGuardConcurrentRace(t *testing.T) {
 
 	g := NewGuard()
 	var wg sync.WaitGroup
-	for worker := 0; worker < 8; worker++ {
+	for worker := range 8 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < 40; i++ {
+			for i := range 40 {
 				w, _ := g.CheckLoop("exec_command", map[string]any{"worker": id, "step": i % 3}, "same")
 				if strings.Contains(w, "\u2014") {
 					t.Errorf("em-dash in loop warning: %q", w)

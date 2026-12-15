@@ -190,10 +190,7 @@ func TestOutputSinkMultiChunkUTF8ColumnCapAndRollingTail(t *testing.T) {
 	longHangul := strings.Repeat("가", 400) + "\nsecond-line-ok\n"
 	raw := []byte(longHangul)
 	for i := 0; i < len(raw); i += 5 {
-		end := i + 5
-		if end > len(raw) {
-			end = len(raw)
-		}
+		end := min(i+5, len(raw))
 		n, err := sink.Write(raw[i:end])
 		if err != nil || n != end-i {
 			t.Fatalf("Write chunk [%d:%d]: got (%d, %v)", i, end, n, err)
@@ -228,10 +225,10 @@ func TestOutputSinkMultiChunkUTF8ColumnCapAndRollingTail(t *testing.T) {
 	headChunk := bytes.Repeat([]byte("H"), 1024*1024)
 	tailChunk := bytes.Repeat([]byte("Z"), 1024*1024)
 
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		_, _ = bigSink.Write(headChunk)
 	}
-	for i := 0; i < 17; i++ {
+	for range 17 {
 		_, _ = bigSink.Write(chunk)
 	}
 	_, _ = bigSink.Write(tailChunk) // total 21 MiB -> 5 MiB dropped
@@ -349,11 +346,11 @@ func TestStoreConcurrentRace(t *testing.T) {
 	idsCh := make(chan ArtifactRef, workers*perWorker)
 
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < perWorker; i++ {
+			for i := range perWorker {
 				payload := []byte(fmt.Sprintf("worker=%d iter=%d\n", id, i))
 				ref, err := store.Spill("concurrent", payload)
 				if err != nil {
@@ -403,7 +400,7 @@ func TestStoreConcurrentCrossSessionUniqueIDs(t *testing.T) {
 	start := make(chan struct{})
 	results := make([]result, sessions)
 	var wg sync.WaitGroup
-	for i := 0; i < sessions; i++ {
+	for i := range sessions {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -603,10 +600,7 @@ func writeChunked(t *testing.T, sink *OutputSink, data []byte, chunkSize int) {
 		return
 	}
 	for i := 0; i < len(data); i += chunkSize {
-		end := i + chunkSize
-		if end > len(data) {
-			end = len(data)
-		}
+		end := min(i+chunkSize, len(data))
 		n, err := sink.Write(data[i:end])
 		if err != nil || n != end-i {
 			t.Fatalf("Write chunk [%d:%d]: got (%d, %v)", i, end, n, err)
@@ -812,9 +806,7 @@ func TestOutputSinkMultibyteCrossingMaxLineBoundary(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		for _, chunkSize := range []int{0, 1} {
-			chunkSize := chunkSize
 			mode := "single"
 			if chunkSize == 1 {
 				mode = "1byte"

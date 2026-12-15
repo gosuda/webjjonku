@@ -1117,8 +1117,8 @@ func CheckWriteAllowed(relPath string, allowShell bool) error {
 
 	for i, seg := range segs {
 		lower := strings.ToLower(seg)
-		if colon := strings.IndexByte(lower, ':'); colon >= 0 {
-			if normalizeGitSegment(lower[:colon]) == ".git" {
+		if before, _, ok := strings.Cut(lower, ":"); ok {
+			if normalizeGitSegment(before) == ".git" {
 				return fmt.Errorf("%q: %w (NTFS stream on .git)", relPath, ErrWriteDenied)
 			}
 		}

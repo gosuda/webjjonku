@@ -387,17 +387,11 @@ func (r *liveRenderer) renderLiveBodyLocked(body *hub.LiveBody) {
 		styledHeader.WriteString(r.paint(badgeTone, badgePart))
 	}
 
-	rulePad := diffCardMinRuleWidth - utf8.RuneCountInString(plainHeader.String()) - 1
-	if rulePad < 3 {
-		rulePad = 3
-	}
+	rulePad := max(diffCardMinRuleWidth-utf8.RuneCountInString(plainHeader.String())-1, 3)
 	fmt.Fprintf(r.out, "%s %s\n", styledHeader.String(), r.paint(ansiDim, strings.Repeat("─", rulePad)))
 
 	lines := body.Lines
-	total := body.TotalLines
-	if total < len(lines) {
-		total = len(lines)
-	}
+	total := max(body.TotalLines, len(lines))
 	showCount := len(lines)
 	if !r.verbose && showCount > defaultLiveBodyMaxLines {
 		showCount = defaultLiveBodyMaxLines
@@ -545,16 +539,10 @@ func (r *liveRenderer) renderFileDiffLocked(fd hashline.FileDiff, diagnostics []
 		styledHeader.WriteString(deltaStyled)
 	}
 
-	rulePad := diffCardMinRuleWidth - utf8.RuneCountInString(plainHeader.String()) - 1
-	if rulePad < 3 {
-		rulePad = 3
-	}
+	rulePad := max(diffCardMinRuleWidth-utf8.RuneCountInString(plainHeader.String())-1, 3)
 	fmt.Fprintf(r.out, "%s %s\n", styledHeader.String(), r.paint(ansiDim, strings.Repeat("─", rulePad)))
 
-	gutterWidth := maxDiffLineDigits(fd.Hunks)
-	if gutterWidth < 4 {
-		gutterWidth = 4
-	}
+	gutterWidth := max(maxDiffLineDigits(fd.Hunks), 4)
 
 	bar := r.paint(ansiDim, "│")
 	for hi, h := range fd.Hunks {
@@ -593,7 +581,7 @@ func (r *liveRenderer) renderFileDiffLocked(fd hashline.FileDiff, diagnostics []
 
 	if len(diagnostics) > 0 {
 		show := min(len(diagnostics), maxLiveDiagLines)
-		for i := 0; i < show; i++ {
+		for i := range show {
 			diagText := sanitizeTerminalText(diagnostics[i])
 			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiYellow, "! "+diagText))
 		}
@@ -602,10 +590,7 @@ func (r *liveRenderer) renderFileDiffLocked(fd hashline.FileDiff, diagnostics []
 			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, more))
 		}
 		footer := fmt.Sprintf("╰─ lsp: %d diagnostic(s) ", len(diagnostics))
-		footPad := diffCardMinRuleWidth - utf8.RuneCountInString(footer)
-		if footPad < 3 {
-			footPad = 3
-		}
+		footPad := max(diffCardMinRuleWidth-utf8.RuneCountInString(footer), 3)
 		fmt.Fprintf(r.out, "%s%s\n", r.paint(ansiYellow, footer), r.paint(ansiDim, strings.Repeat("─", footPad)))
 		return
 	}

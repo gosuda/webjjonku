@@ -945,8 +945,8 @@ func TestMediaToolsEndToEnd(t *testing.T) {
 
 	// 2. view_image with real PNG resized to max_dim=128
 	img := image.NewRGBA(image.Rect(0, 0, 256, 128))
-	for y := 0; y < 128; y++ {
-		for x := 0; x < 256; x++ {
+	for y := range 128 {
+		for x := range 256 {
 			img.Set(x, y, color.RGBA{R: 40, G: 120, B: 200, A: 255})
 		}
 	}
@@ -972,7 +972,7 @@ func TestMediaToolsEndToEnd(t *testing.T) {
 	// 3. pack_to_frames across all 4 source kinds (file, artifact, diff, handoff)
 	// Generate enough text (> 3000 tokens) so snapcompact renders frames instead of skipping.
 	var bigContent strings.Builder
-	for i := 0; i < 450; i++ {
+	for range 450 {
 		bigContent.WriteString("func exampleFunctionNumber")
 		bigContent.WriteString(strings.Repeat("AlphaBeta", 4))
 		bigContent.WriteString("() { /* implementation detail */ }\n")

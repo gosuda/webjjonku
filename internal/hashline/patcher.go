@@ -1162,8 +1162,8 @@ func (s *EditStore) detectUniformUnseenShift(chatID, canonical string, currentLi
 		return 0, false
 	}
 	retained := s.retainedVersionsFor(chatID, canonical)
-	for i := len(retained) - 1; i >= 0; i-- {
-		prev := retained[i]
+	for _, prev := range slices.Backward(retained) {
+
 		if len(prev.Lines) == 0 || slices.Equal(prev.Lines, currentLines) {
 			continue
 		}

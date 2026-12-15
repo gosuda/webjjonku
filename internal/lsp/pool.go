@@ -1236,7 +1236,7 @@ func writeFileAtomicInRoot(root *os.Root, rel, before, after string, perm os.Fil
 	var tmpRel string
 	var f *os.File
 	var err error
-	for attempt := 0; attempt < 32; attempt++ {
+	for attempt := range 32 {
 		name := fmt.Sprintf(".webjjonku-lsp-%s-%d-%d.tmp", base, time.Now().UnixNano(), attempt)
 		if dir != "." && dir != "" {
 			tmpRel = filepath.Join(dir, name)

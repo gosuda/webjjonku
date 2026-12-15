@@ -28,10 +28,10 @@ const (
 	maxAuditSummaryRunes = 160
 )
 
-var callIDCounter uint64
+var callIDCounter atomic.Uint64
 
 func generateCallID() string {
-	id := atomic.AddUint64(&callIDCounter, 1)
+	id := callIDCounter.Add(1)
 	return fmt.Sprintf("call-%d", id)
 }
 

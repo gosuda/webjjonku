@@ -229,7 +229,7 @@ func parseInts(s string, want int) ([]int, error) {
 		return nil, fmt.Errorf("expected %d integers, got %d", want, len(fields))
 	}
 	out := make([]int, want)
-	for i := 0; i < want; i++ {
+	for i := range want {
 		v, err := strconv.Atoi(fields[i])
 		if err != nil {
 			return nil, err

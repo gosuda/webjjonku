@@ -199,7 +199,7 @@ func writeFileAtomicInRoot(root *os.Root, relPath string, data []byte, defaultPe
 		tmpFile *os.File
 		tmpRel  string
 	)
-	for attempt := 0; attempt < 8; attempt++ {
+	for range 8 {
 		suffix, randErr := randomHex(8)
 		if randErr != nil {
 			return fmt.Errorf("generate temp filename: %w", randErr)

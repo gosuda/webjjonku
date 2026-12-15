@@ -930,7 +930,7 @@ func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
 		// Leaf files appear as bare filenames under the active directory header.
 		var stack []string
 		var files []string
-		for _, line := range strings.Split(output, "\n") {
+		for line := range strings.SplitSeq(output, "\n") {
 			if line == "" {
 				continue
 			}
@@ -1106,7 +1106,7 @@ func TestGrepRipgrepTempIgnoreCleanup(t *testing.T) {
 func extractFilesFromGroupedOutput(output string) []string {
 	var stack []string
 	var files []string
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		if line == "" {
 			continue
 		}

@@ -865,8 +865,7 @@ func isInternalEditError(ctx context.Context, err error) bool {
 	if !isInternalFSError(ctx, err) {
 		return false
 	}
-	var parseErr *hashline.ParseError
-	if errors.As(err, &parseErr) {
+	if _, ok := errors.AsType[*hashline.ParseError](err); ok {
 		return false
 	}
 	if errors.Is(err, hashline.ErrUnseenLines) ||

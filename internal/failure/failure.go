@@ -575,12 +575,9 @@ func normalizeFrames(in []Frame) []Frame {
 	if len(in) == 0 {
 		return nil
 	}
-	n := len(in)
-	if n > MaxStackFrames {
-		n = MaxStackFrames
-	}
+	n := min(len(in), MaxStackFrames)
 	out := make([]Frame, 0, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		f := in[i]
 		out = append(out, Frame{
 			Function: boundUTF8(normalizeFunctionName(f.Function), MaxFrameFieldBytes),

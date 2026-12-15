@@ -400,7 +400,7 @@ func (s *Store) allocNextID() int {
 
 func (s *Store) claimNextArtifactSlot(sessionDir string) (int, string, error) {
 	const maxAttempts = 10000
-	for i := 0; i < maxAttempts; i++ {
+	for range maxAttempts {
 		id := s.allocNextID()
 		targetPath := filepath.Join(sessionDir, fmt.Sprintf("%d.log", id))
 		f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -546,10 +546,7 @@ func truncateRawHeadTail(text string, maxBytes, maxLines int) string {
 	// Cap line count by keeping head + tail lines.
 	if len(lines) > maxLines {
 		headCount := maxLines / 2
-		tailCount := maxLines - headCount - 1
-		if tailCount < 1 {
-			tailCount = 1
-		}
+		tailCount := max(maxLines-headCount-1, 1)
 		omitted := len(lines) - headCount - tailCount
 		if omitted > 0 {
 			marker := fmt.Sprintf("[...%d lines elided...]", omitted)

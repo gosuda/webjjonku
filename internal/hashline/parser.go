@@ -479,7 +479,7 @@ func isFourHexDigits(s string) bool {
 	if len(s) != 4 {
 		return false
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if !isHexDigit(s[i]) {
 			return false
 		}
@@ -641,8 +641,8 @@ func parseMoveDest(rest string, lineNo int) (string, error) {
 
 func parseCutHeader(rest string, lineNo int) (Operation, []string, error) {
 	var warns []string
-	if strings.HasSuffix(rest, ":") {
-		rest = strings.TrimSpace(strings.TrimSuffix(rest, ":"))
+	if before, ok := strings.CutSuffix(rest, ":"); ok {
+		rest = strings.TrimSpace(before)
 		warns = append(warns, fmt.Sprintf("line %d: trailing ':' on CUT ignored (CUT is bodyless)", lineNo))
 	}
 	fields := strings.Fields(rest)
@@ -664,8 +664,8 @@ func parseCutHeader(rest string, lineNo int) (Operation, []string, error) {
 		}
 	}
 
-	if strings.HasSuffix(target, "*") {
-		n, err := parsePositiveLine(strings.TrimSuffix(target, "*"), lineNo)
+	if before, ok := strings.CutSuffix(target, "*"); ok {
+		n, err := parsePositiveLine(before, lineNo)
 		if err != nil {
 			return Operation{}, nil, err
 		}
@@ -746,8 +746,8 @@ func parsePutHeader(rest string, lineNo int) (Operation, error) {
 	}
 	if strings.HasPrefix(target, ">") {
 		after := target[1:]
-		if strings.HasSuffix(after, "*") {
-			n, err := parsePositiveLine(strings.TrimSuffix(after, "*"), lineNo)
+		if before, ok := strings.CutSuffix(after, "*"); ok {
+			n, err := parsePositiveLine(before, lineNo)
 			if err != nil {
 				return Operation{}, err
 			}
@@ -768,8 +768,8 @@ func parsePutHeader(rest string, lineNo int) (Operation, error) {
 			Message: fmt.Sprintf("PUT %s requires trailing ':' for inline body or @name register for paste", target),
 		}
 	}
-	if strings.HasSuffix(target, "*") {
-		n, err := parsePositiveLine(strings.TrimSuffix(target, "*"), lineNo)
+	if before, ok := strings.CutSuffix(target, "*"); ok {
+		n, err := parsePositiveLine(before, lineNo)
 		if err != nil {
 			return Operation{}, err
 		}
@@ -795,8 +795,8 @@ func parsePutBodyTarget(target string, lineNo int) (Operation, error) {
 	}
 	if strings.HasPrefix(target, ">") {
 		after := target[1:]
-		if strings.HasSuffix(after, "*") {
-			n, err := parsePositiveLine(strings.TrimSuffix(after, "*"), lineNo)
+		if before, ok := strings.CutSuffix(after, "*"); ok {
+			n, err := parsePositiveLine(before, lineNo)
 			if err != nil {
 				return Operation{}, err
 			}
@@ -808,8 +808,8 @@ func parsePutBodyTarget(target string, lineNo int) (Operation, error) {
 		}
 		return Operation{Kind: OpPutAfter, Start: n, End: n, LineNo: lineNo}, nil
 	}
-	if strings.HasSuffix(target, "*") {
-		n, err := parsePositiveLine(strings.TrimSuffix(target, "*"), lineNo)
+	if before, ok := strings.CutSuffix(target, "*"); ok {
+		n, err := parsePositiveLine(before, lineNo)
 		if err != nil {
 			return Operation{}, err
 		}
@@ -883,9 +883,9 @@ func parsePositiveLine(s string, lineNo int) (int, error) {
 // parseLineRange parses N, N.=M, or lenient N-M, N..M, N…M.
 func parseLineRange(s string, lineNo int) (int, int, error) {
 	for _, sep := range []string{".=", "..", "\u2026", "-"} {
-		if idx := strings.Index(s, sep); idx >= 0 {
-			left := s[:idx]
-			right := s[idx+len(sep):]
+		if before, after, ok := strings.Cut(s, sep); ok {
+			left := before
+			right := after
 			start, err := parsePositiveLine(left, lineNo)
 			if err != nil {
 				return 0, 0, err

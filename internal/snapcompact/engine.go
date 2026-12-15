@@ -342,17 +342,8 @@ func paginateRunes(normalized string, cols, maxRows int) []framePlan {
 		if cell == 0 && len(cur) == 0 {
 			return
 		}
-		usedRows := (cell + cols - 1) / cols
-		if usedRows < 1 {
-			usedRows = 1
-		}
-		if usedRows > maxRows {
-			usedRows = maxRows
-		}
-		height := usedRows * CellHeight
-		if height < MinCanvasHeight {
-			height = MinCanvasHeight
-		}
+		usedRows := min(max((cell+cols-1)/cols, 1), maxRows)
+		height := max(usedRows*CellHeight, MinCanvasHeight)
 		plans = append(plans, framePlan{
 			glyphs:    cur,
 			usedCells: cell,
@@ -492,13 +483,13 @@ func drawAlphaMask(buf []uint8, width, height, cellX, cellY int, mask *image.Alp
 	bounds := mask.Bounds()
 	mw := bounds.Dx()
 	mh := bounds.Dy()
-	for gy := 0; gy < mh; gy++ {
+	for gy := range mh {
 		py := cellY + gy
 		if py < 0 || py >= height {
 			continue
 		}
 		rowOff := py * width
-		for gx := 0; gx < mw; gx++ {
+		for gx := range mw {
 			px := cellX + gx
 			if px < 0 || px >= width {
 				continue
@@ -530,7 +521,7 @@ func compactPaletted(buf []uint8, width, height int) (*image.Paletted, int, int)
 	allColors := [maxPaletteSlots]color.Color{paletteWhite, paletteBlack, paletteDimGray}
 	var remap [maxPaletteSlots]uint8
 	palette := make(color.Palette, 0, maxPaletteSlots)
-	for slot := uint8(0); slot < maxPaletteSlots; slot++ {
+	for slot := range uint8(maxPaletteSlots) {
 		if present[slot] {
 			remap[slot] = uint8(len(palette))
 			palette = append(palette, allColors[slot])
@@ -543,7 +534,7 @@ func compactPaletted(buf []uint8, width, height int) (*image.Paletted, int, int)
 	img := image.NewPaletted(image.Rect(0, 0, width, height), palette)
 	// Fast path when palette indices are already contiguous from 0.
 	identity := true
-	for slot := uint8(0); slot < maxPaletteSlots; slot++ {
+	for slot := range uint8(maxPaletteSlots) {
 		if present[slot] && remap[slot] != slot {
 			identity = false
 			break

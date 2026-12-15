@@ -172,10 +172,7 @@ func TruncateTokens(text string, maxTokens int) (string, bool) {
 	tailBudget := remaining - headBudget
 
 	headEnd := floorUTF8(text, headBudget)
-	tailStart := ceilUTF8(text, len(text)-tailBudget)
-	if tailStart < headEnd {
-		tailStart = headEnd
-	}
+	tailStart := max(ceilUTF8(text, len(text)-tailBudget), headEnd)
 	return text[:headEnd] + marker + text[tailStart:], true
 }
 

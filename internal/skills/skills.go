@@ -580,7 +580,7 @@ func validateResourcePath(resource string) (string, error) {
 	if strings.HasPrefix(resource, "/") || filepath.IsAbs(resource) {
 		return "", fmt.Errorf("%w: absolute path not allowed in %q", ErrInvalidResource, resource)
 	}
-	for _, seg := range strings.Split(resource, "/") {
+	for seg := range strings.SplitSeq(resource, "/") {
 		if seg == ".." || seg == "." || seg == "" {
 			return "", fmt.Errorf("%w: disallowed path segment in %q", ErrInvalidResource, resource)
 		}

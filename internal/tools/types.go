@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -155,14 +156,10 @@ func injectChatIDSchema(src map[string]any) map[string]any {
 		return nil
 	}
 	cloned := make(map[string]any, len(src))
-	for k, v := range src {
-		cloned[k] = v
-	}
+	maps.Copy(cloned, src)
 	propsCopy := make(map[string]any)
 	if existing, ok := src["properties"].(map[string]any); ok {
-		for k, v := range existing {
-			propsCopy[k] = v
-		}
+		maps.Copy(propsCopy, existing)
 	}
 	if _, exists := propsCopy[chatctx.ParamName]; !exists {
 		propsCopy[chatctx.ParamName] = map[string]any{

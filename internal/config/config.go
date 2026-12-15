@@ -187,7 +187,7 @@ func NormalizeBasePath(raw string) (string, error) {
 		s = "/" + s
 	}
 	s = strings.TrimRight(s, "/")
-	for _, seg := range strings.Split(s[1:], "/") {
+	for seg := range strings.SplitSeq(s[1:], "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return "", fmt.Errorf("invalid basePath %q: empty or dot path segment", raw)
 		}

@@ -221,7 +221,7 @@ func TestDiagnosticsLedgerInvariants(t *testing.T) {
 	ledger.Clear()
 	bulk := make([]Diagnostic, 0, 30)
 	// Insert warnings first, then errors in reverse line order to verify sorting before capping.
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		bulk = append(bulk, Diagnostic{
 			FilePath: abs, RelPath: rel, Line: i + 1, Column: 1,
 			Severity: SeverityWarning, Source: "mock", Message: fmt.Sprintf("warn %02d", i),
@@ -778,7 +778,7 @@ func TestPoolConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers*3)
 
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -837,7 +837,7 @@ func TestClientStdoutPipeDrainOnFastExit(t *testing.T) {
 	}
 
 	const iterations = 8
-	for i := 0; i < iterations; i++ {
+	for i := range iterations {
 		pool := NewPool(
 			WithServerSpecs(mockServerSpec("mock-fast-exit", []string{".mock"}, nil, "MOCK_LSP_EXIT_AFTER_HOVER=1")),
 			WithRequestTimeout(3*time.Second),
@@ -895,7 +895,7 @@ func TestConcurrentSyncDocumentWireOrder(t *testing.T) {
 
 	const rounds = 12
 	const workers = 16
-	for round := 0; round < rounds; round++ {
+	for round := range rounds {
 		targetPath := filepath.Join(root, fmt.Sprintf("race_%02d.mock", round))
 		initial := fmt.Sprintf("const v = %d\n", round)
 		if err := os.WriteFile(targetPath, []byte(initial), 0o600); err != nil {
@@ -905,7 +905,7 @@ func TestConcurrentSyncDocumentWireOrder(t *testing.T) {
 		startCh := make(chan struct{})
 		var wg sync.WaitGroup
 		errCh := make(chan error, workers)
-		for w := 0; w < workers; w++ {
+		for w := range workers {
 			wg.Add(1)
 			go func(workerID int) {
 				defer wg.Done()

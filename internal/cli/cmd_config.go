@@ -215,7 +215,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			var list []string
-			for _, part := range strings.Split(args[0], ",") {
+			for part := range strings.SplitSeq(args[0], ",") {
 				p := strings.TrimSpace(part)
 				if p != "" {
 					list = append(list, p)

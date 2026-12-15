@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -63,9 +64,7 @@ func RegisterWorkspaceTools(deps *Deps) []ToolDef {
 						}
 						if len(data.Notes) > 0 {
 							savedState.Notes = make(map[string]string, len(data.Notes))
-							for k, v := range data.Notes {
-								savedState.Notes[k] = v
-							}
+							maps.Copy(savedState.Notes, data.Notes)
 						}
 					}
 				}

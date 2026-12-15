@@ -1,5 +1,7 @@
 package hashline
 
+import "slices"
+
 // DiffOpKind classifies an operation emitted by Myers line diff.
 type DiffOpKind uint8
 
@@ -166,8 +168,8 @@ func MyersDiffBounded(oldLines, newLines []string, maxEdits int) ([]DiffOp, bool
 			Text:    oldLines[i],
 		})
 	}
-	for i := len(midRev) - 1; i >= 0; i-- {
-		ops = append(ops, midRev[i])
+	for _, m := range slices.Backward(midRev) {
+		ops = append(ops, m)
 	}
 	for i := range suffix {
 		oldIdx := n - suffix + i

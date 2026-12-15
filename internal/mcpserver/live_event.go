@@ -540,8 +540,8 @@ func buildToolLiveEvent(
 	case "clock_curr_time":
 		if !outcome.IsError {
 			for _, ln := range splitNonEmptyLines(outcome.Text) {
-				if strings.HasPrefix(ln, "Local:") {
-					addMeta("value", strings.TrimSpace(strings.TrimPrefix(ln, "Local:")))
+				if after, ok := strings.CutPrefix(ln, "Local:"); ok {
+					addMeta("value", strings.TrimSpace(after))
 				}
 				ev.Entries = append(ev.Entries, LiveEntry{
 					Badge: "time",
@@ -1287,8 +1287,8 @@ func populateGitStatusLive(
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "## ") {
-			b := strings.TrimPrefix(line, "## ")
+		if after, ok := strings.CutPrefix(line, "## "); ok {
+			b := after
 			if idx := strings.Index(b, "..."); idx >= 0 {
 				b = b[:idx]
 			}

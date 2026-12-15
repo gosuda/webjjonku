@@ -94,13 +94,7 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 		return GrepResult{}, fmt.Errorf("grep pattern exceeds maximum length of %d bytes", MaxGrepPatternBytes)
 	}
 
-	ctxLines := req.Context
-	if ctxLines < 0 {
-		ctxLines = 0
-	}
-	if ctxLines > MaxGrepContext {
-		ctxLines = MaxGrepContext
-	}
+	ctxLines := min(max(req.Context, 0), MaxGrepContext)
 
 	maxResults := req.MaxResults
 	if maxResults <= 0 {
@@ -115,10 +109,7 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 		maxBytes = e.defaultGrepBytes
 	}
 
-	skip := req.Skip
-	if skip < 0 {
-		skip = 0
-	}
+	skip := max(req.Skip, 0)
 
 	includeGlobs, excludeGlobs := parseIncludeExcludeGlobs(req.IncludeGlob)
 	targets := splitMultiPaths(req.Path)
@@ -278,8 +269,7 @@ func (e *Engine) grepWorkspaceTargets(
 				continue
 			}
 			// If rg rejected an invalid regex pattern, surface the error directly.
-			var regexErr *grepRegexError
-			if errors.As(err, &regexErr) {
+			if _, ok := errors.AsType[*grepRegexError](err); ok {
 				cleanupRoot()
 				return nil, false, err
 			}
@@ -495,7 +485,7 @@ func collectConfinedGitignores(
 			if parent != "." && parent != "" {
 				curAbs := rootAbs
 				curRel := ""
-				for _, seg := range strings.Split(parent, "/") {
+				for seg := range strings.SplitSeq(parent, "/") {
 					if seg == "" || seg == "." {
 						continue
 					}
@@ -857,8 +847,7 @@ func runRipgrepBatch(
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			if exitErr.ExitCode() == 1 {
 				// Exit code 1 means zero matches in ripgrep.
 				return nil, nil
@@ -1181,10 +1170,7 @@ func grepBytesRE2(displayPath, rootAbs, absPath string, isArtifact bool, data []
 			isMatch:      true,
 			matchByteCol: m.col,
 		}
-		lo := m.idx - ctxLines
-		if lo < 0 {
-			lo = 0
-		}
+		lo := max(m.idx-ctxLines, 0)
 		hi := m.idx + ctxLines
 		if hi >= len(lines) {
 			hi = len(lines) - 1
@@ -1720,23 +1706,14 @@ func truncateMatchCentered(line string, matchByteIdx int, maxBytes int) (string,
 	}
 
 	// Reserve worst-case space for leading "...", trailing "...", and " [col C]".
-	avail := maxBytes - len(colSuffix) - 2*len(ellipsis)
-	if avail < 8 {
-		avail = 8
-	}
+	avail := max(maxBytes-len(colSuffix)-2*len(ellipsis), 8)
 
 	half := avail / 2
-	start := matchByteIdx - half
-	if start < 0 {
-		start = 0
-	}
+	start := max(matchByteIdx-half, 0)
 	end := start + avail
 	if end > len(line) {
 		end = len(line)
-		start = end - avail
-		if start < 0 {
-			start = 0
-		}
+		start = max(end-avail, 0)
 	}
 
 	// Snap window boundaries onto valid UTF-8 rune boundaries without exceeding avail.
@@ -1840,8 +1817,8 @@ func parseIncludeExcludeGlobs(raw string) (include, exclude []string) {
 		if tok == "" {
 			continue
 		}
-		if strings.HasPrefix(tok, "!") {
-			if g := strings.TrimPrefix(tok, "!"); g != "" {
+		if after, ok := strings.CutPrefix(tok, "!"); ok {
+			if g := after; g != "" {
 				exclude = append(exclude, g)
 			}
 		} else {

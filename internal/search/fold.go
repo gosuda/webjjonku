@@ -246,7 +246,7 @@ func collectPythonFoldSpans(lines []string) []foldSpan {
 	}
 
 	// Collect def / async def blocks by indentation.
-	for i := 0; i < total; i++ {
+	for i := range total {
 		trimmed := strings.TrimLeft(lines[i], " \t")
 		if !strings.HasPrefix(trimmed, "def ") && !strings.HasPrefix(trimmed, "async def ") {
 			continue

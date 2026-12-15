@@ -187,11 +187,8 @@ func minimizeGolangciLint(stripped string) (string, bool) {
 			const maxJSONIssues = 40
 			var out []string
 			out = append(out, fmt.Sprintf("golangci-lint: %d issues", len(rep.Issues)))
-			limit := len(rep.Issues)
-			if limit > maxJSONIssues {
-				limit = maxJSONIssues
-			}
-			for i := 0; i < limit; i++ {
+			limit := min(len(rep.Issues), maxJSONIssues)
+			for i := range limit {
 				iss := rep.Issues[i]
 				out = append(out, fmt.Sprintf("%s:%d:%d: %s (%s)",
 					iss.Pos.Filename, iss.Pos.Line, iss.Pos.Column, iss.Text, iss.FromLinter))
@@ -268,8 +265,8 @@ func minimizeGitStatus(args []string, stripped string, rawBytes int) (string, bo
 		var staged, unstaged, untracked, conflicts int
 		var paths []string
 		for _, line := range lines {
-			if strings.HasPrefix(line, "## ") {
-				branch = strings.TrimPrefix(line, "## ")
+			if after, ok := strings.CutPrefix(line, "## "); ok {
+				branch = after
 				continue
 			}
 			if len(line) < 3 {
@@ -418,10 +415,7 @@ func formatGitStatusSummary(stateLine, branchLine, divLine, stashLine string, st
 	out = append(out, counts)
 
 	const maxPaths = 30
-	limit := len(paths)
-	if limit > maxPaths {
-		limit = maxPaths
-	}
+	limit := min(len(paths), maxPaths)
 	out = append(out, paths[:limit]...)
 	if len(paths) > maxPaths {
 		out = append(out, fmt.Sprintf("[...%d paths elided...]", len(paths)-maxPaths))
@@ -570,11 +564,8 @@ func minimizeGitDiff(args []string, stripped string, rawBytes int) (string, bool
 	}
 
 	// Top 20 file stat summary.
-	statCap := len(files)
-	if statCap > 20 {
-		statCap = 20
-	}
-	for i := 0; i < statCap; i++ {
+	statCap := min(len(files), 20)
+	for i := range statCap {
 		f := files[i]
 		out = append(out, fmt.Sprintf("%s | %d +%d -%d", f.path, f.adds+f.dels, f.adds, f.dels))
 	}
@@ -597,11 +588,8 @@ func minimizeGitDiff(args []string, stripped string, rawBytes int) (string, bool
 		}
 		shownFiles++
 		out = append(out, fmt.Sprintf("diff %s (+%d -%d)", f.path, f.adds, f.dels))
-		hunkCap := len(f.hunks)
-		if hunkCap > 8 {
-			hunkCap = 8
-		}
-		for hi := 0; hi < hunkCap; hi++ {
+		hunkCap := min(len(f.hunks), 8)
+		for hi := range hunkCap {
 			h := f.hunks[hi]
 			out = append(out, h.header)
 			out = append(out, h.changes...)
@@ -678,12 +666,9 @@ func sortCodeCounts(counts map[string]int) []string {
 		}
 		return list[i].code < list[j].code
 	})
-	limit := len(list)
-	if limit > 8 {
-		limit = 8
-	}
+	limit := min(len(list), 8)
 	parts := make([]string, 0, limit)
-	for i := 0; i < limit; i++ {
+	for i := range limit {
 		parts = append(parts, fmt.Sprintf("%s (%d)", list[i].code, list[i].count))
 	}
 	return parts

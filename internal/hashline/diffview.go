@@ -102,7 +102,7 @@ func BuildFileDiff(
 			StartLine: 1,
 			Lines:     make([]DiffLine, 0, show),
 		}
-		for i := 0; i < show; i++ {
+		for i := range show {
 			hunk.Lines = append(hunk.Lines, DiffLine{
 				Kind:    DiffInsert,
 				NewLine: i + 1,

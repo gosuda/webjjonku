@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -199,7 +200,7 @@ func extractGitSubcommand(args []string) (sub string, subArgs []string) {
 }
 
 func hasGlobalMachineReadableFlag(target string, args []string) bool {
-	for i := 0; i < len(args); i++ {
+	for i := range args {
 		a := args[i]
 		switch {
 		case a == "--outputjson" || a == "--output-json":
@@ -348,10 +349,8 @@ func execBaseName(tok string) string {
 
 func hasFlag(args []string, flags ...string) bool {
 	for _, a := range args {
-		for _, f := range flags {
-			if a == f {
-				return true
-			}
+		if slices.Contains(flags, a) {
+			return true
 		}
 	}
 	return false

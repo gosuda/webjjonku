@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -63,9 +64,9 @@ func TestToolLiveEventsCaptureFilesContentAndMaskSecrets(t *testing.T) {
 		t.Helper()
 		mu.Lock()
 		defer mu.Unlock()
-		for i := len(events) - 1; i >= 0; i-- {
-			if events[i].Tool == toolName {
-				return events[i]
+		for _, event := range slices.Backward(events) {
+			if event.Tool == toolName {
+				return event
 			}
 		}
 		t.Fatalf("no tool_live event captured for %q", toolName)
@@ -424,9 +425,9 @@ func TestToolLiveEventsAllDetailedToolsAndErrorCards(t *testing.T) {
 		t.Helper()
 		mu.Lock()
 		defer mu.Unlock()
-		for i := len(events) - 1; i >= 0; i-- {
-			if events[i].Tool == toolName {
-				return events[i]
+		for _, event := range slices.Backward(events) {
+			if event.Tool == toolName {
+				return event
 			}
 		}
 		t.Fatalf("no tool_live event captured for %q", toolName)

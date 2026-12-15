@@ -391,7 +391,7 @@ func TestLineSlicingAndBundledFileCap(t *testing.T) {
 	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < MaxSkillPackageFiles+5; i++ {
+	for i := range MaxSkillPackageFiles + 5 {
 		p := filepath.Join(assetsDir, fmt.Sprintf("f%03d.txt", i))
 		if err := os.WriteFile(p, []byte("ok\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -477,7 +477,7 @@ func TestRegistryConcurrentAccess(t *testing.T) {
 	reg := NewRegistry(opts)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()

@@ -141,11 +141,8 @@ func minimizePytest(exitCode int, stripped string) (string, bool) {
 	var out []string
 	if len(errBlocks) > 0 {
 		out = append(out, "=== ERRORS ===")
-		limit := len(errBlocks)
-		if limit > maxPytestBlocks {
-			limit = maxPytestBlocks
-		}
-		for i := 0; i < limit; i++ {
+		limit := min(len(errBlocks), maxPytestBlocks)
+		for i := range limit {
 			out = append(out, errBlocks[i]...)
 		}
 		if len(errBlocks) > maxPytestBlocks {
@@ -154,11 +151,8 @@ func minimizePytest(exitCode int, stripped string) (string, bool) {
 	}
 	if len(failBlocks) > 0 {
 		out = append(out, "=== FAILURES ===")
-		limit := len(failBlocks)
-		if limit > maxPytestBlocks {
-			limit = maxPytestBlocks
-		}
-		for i := 0; i < limit; i++ {
+		limit := min(len(failBlocks), maxPytestBlocks)
+		for i := range limit {
 			out = append(out, failBlocks[i]...)
 		}
 		if len(failBlocks) > maxPytestBlocks {

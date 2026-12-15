@@ -627,8 +627,8 @@ func (s *EditStore) RecordSeenLinesFor(chatID, canonical, tag string, lines []in
 		return
 	}
 	s.lru.MoveToFront(hist.lruElem)
-	for i := len(hist.versions) - 1; i >= 0; i-- {
-		ver := hist.versions[i]
+	for _, ver := range slices.Backward(hist.versions) {
+
 		if ver.Tag == upperTag {
 			s.mergeSeenIntoVersionLocked(ver, chatID, explicit, lines)
 			return
@@ -652,8 +652,8 @@ func (s *EditStore) ByHashFor(chatID, canonical, tag string) (Snapshot, bool) {
 	if !ok {
 		return Snapshot{}, false
 	}
-	for i := len(hist.versions) - 1; i >= 0; i-- {
-		ver := hist.versions[i]
+	for _, ver := range slices.Backward(hist.versions) {
+
 		if ver.Tag == upperTag {
 			if !ver.hasSeenEntryFor(chatID) {
 				return Snapshot{}, false
@@ -673,8 +673,8 @@ func (s *EditStore) hasAnyVersion(canonical, tag string) bool {
 	if !ok {
 		return false
 	}
-	for i := len(hist.versions) - 1; i >= 0; i-- {
-		if hist.versions[i].Tag == upperTag {
+	for _, v := range slices.Backward(hist.versions) {
+		if v.Tag == upperTag {
 			return true
 		}
 	}

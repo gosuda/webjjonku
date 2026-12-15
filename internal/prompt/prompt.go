@@ -182,10 +182,7 @@ func readCandidateProjectDoc(root *os.Root, name string) (ProjectDoc, bool, erro
 		}, true, nil
 	}
 
-	origBytes := int(info.Size())
-	if origBytes < len(data) {
-		origBytes = len(data)
-	}
+	origBytes := max(int(info.Size()), len(data))
 	return ProjectDoc{
 		Found:         true,
 		Filename:      name,

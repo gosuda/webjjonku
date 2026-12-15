@@ -103,10 +103,7 @@ func (s ParsedSelector) ResolveRanges(totalLines int) []ResolvedRange {
 	for _, r := range s.Ranges {
 		var start, end int
 		if r.Tail > 0 {
-			start = totalLines - r.Tail + 1
-			if start < 1 {
-				start = 1
-			}
+			start = max(totalLines-r.Tail+1, 1)
 			end = totalLines
 		} else {
 			start = r.Start
@@ -229,9 +226,9 @@ func parseArtifactSelector(input string) (ParsedSelector, error) {
 
 	var idPart, selPart string
 	hasSel := false
-	if colonIdx := strings.IndexByte(rest, ':'); colonIdx >= 0 {
-		idPart = rest[:colonIdx]
-		selPart = rest[colonIdx+1:]
+	if before, after, ok := strings.Cut(rest, ":"); ok {
+		idPart = before
+		selPart = after
 		hasSel = true
 	} else {
 		idPart = rest
@@ -324,9 +321,9 @@ func parseSingleRange(tok string) (LineRange, error) {
 	}
 
 	// Count range: A+N (A >= 1, N >= 1)
-	if plusIdx := strings.IndexByte(tok, '+'); plusIdx >= 0 {
-		start, err1 := parsePositiveInt(tok[:plusIdx])
-		count, err2 := parsePositiveInt(tok[plusIdx+1:])
+	if before, after, ok := strings.Cut(tok, "+"); ok {
+		start, err1 := parsePositiveInt(before)
+		count, err2 := parsePositiveInt(after)
 		if err1 != nil || err2 != nil {
 			return LineRange{}, fmt.Errorf("invalid count range %q; expected A+N with A >= 1 and N >= 1", tok)
 		}
@@ -338,9 +335,9 @@ func parseSingleRange(tok string) (LineRange, error) {
 	}
 
 	// Dot-dot range: A..B (A >= 1, B >= A)
-	if dotIdx := strings.Index(tok, ".."); dotIdx >= 0 {
-		start, err1 := parsePositiveInt(tok[:dotIdx])
-		end, err2 := parsePositiveInt(tok[dotIdx+2:])
+	if before, after, ok := strings.Cut(tok, ".."); ok {
+		start, err1 := parsePositiveInt(before)
+		end, err2 := parsePositiveInt(after)
 		if err1 != nil || err2 != nil {
 			return LineRange{}, fmt.Errorf("invalid range %q; expected A..B with positive line numbers", tok)
 		}
@@ -351,12 +348,12 @@ func parseSingleRange(tok string) (LineRange, error) {
 	}
 
 	// Dash range: A- or A-B
-	if dashIdx := strings.IndexByte(tok, '-'); dashIdx >= 0 {
-		start, err := parsePositiveInt(tok[:dashIdx])
+	if before, after, ok := strings.Cut(tok, "-"); ok {
+		start, err := parsePositiveInt(before)
 		if err != nil {
 			return LineRange{}, fmt.Errorf("invalid range %q; expected A-B or A- with positive line numbers", tok)
 		}
-		endPart := tok[dashIdx+1:]
+		endPart := after
 		if endPart == "" {
 			return LineRange{Start: start, End: 0}, nil
 		}

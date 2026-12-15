@@ -26,14 +26,8 @@ func FormatDiagnostic(d Diagnostic, relPath string) string {
 	if path == "" {
 		path = d.FilePath
 	}
-	line := d.Line
-	if line < 1 {
-		line = 1
-	}
-	col := d.Column
-	if col < 1 {
-		col = 1
-	}
+	line := max(d.Line, 1)
+	col := max(d.Column, 1)
 	msg := normalizeDiagMessage(d.Message)
 
 	var b strings.Builder
@@ -178,18 +172,11 @@ func ParseGoDiagnostics(absPath, relPath, content string) []Diagnostic {
 		return nil
 	}
 
-	var errList scanner.ErrorList
-	if errors.As(err, &errList) {
+	if errList, ok := errors.AsType[scanner.ErrorList](err); ok {
 		out := make([]Diagnostic, 0, len(errList))
 		for _, item := range errList {
-			line := item.Pos.Line
-			if line < 1 {
-				line = 1
-			}
-			col := item.Pos.Column
-			if col < 1 {
-				col = 1
-			}
+			line := max(item.Pos.Line, 1)
+			col := max(item.Pos.Column, 1)
 			out = append(out, Diagnostic{
 				FilePath: absPath,
 				RelPath:  relPath,
