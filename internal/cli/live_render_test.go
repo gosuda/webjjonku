@@ -43,7 +43,7 @@ func TestFormatRelativePathInnerAndSibling(t *testing.T) {
 }
 
 func TestLiveRendererZerologAndOhMyPiDiff(t *testing.T) {
-	t.Parallel()
+	t.Setenv("NO_COLOR", "")
 
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -154,10 +154,15 @@ func TestLiveRendererZerologAndOhMyPiDiff(t *testing.T) {
 	}
 
 	// 4. Verbose mode shows VerboseOnly events and ANSI color mode emits color codes.
+	checkVerboseHTTPColor(t, repoA)
+}
+
+func checkVerboseHTTPColor(t *testing.T, repoA string) {
+	t.Helper()
 	yesColor := true
 	var verboseBuf bytes.Buffer
 	rv := newLiveRenderer(&verboseBuf, repoA, true, &yesColor)
-	rv.Render(hub.Event{
+	verboseEvent := hub.Event{
 		Time:        time.Now(),
 		Level:       "info",
 		Kind:        "http",
@@ -167,7 +172,8 @@ func TestLiveRendererZerologAndOhMyPiDiff(t *testing.T) {
 		StatusCode:  200,
 		DurationMs:  5,
 		RPCMethod:   "tools/call",
-	})
+	}
+	rv.Render(verboseEvent)
 	rawVerbose := verboseBuf.String()
 	plainVerbose := ansiEscapeRE.ReplaceAllString(rawVerbose, "")
 	if !strings.Contains(rawVerbose, "\x1b[") {
@@ -175,6 +181,13 @@ func TestLiveRendererZerologAndOhMyPiDiff(t *testing.T) {
 	}
 	if !strings.Contains(plainVerbose, "/m/[REDACTED]/mcp") || !strings.Contains(plainVerbose, "rpc=tools/call") {
 		t.Fatalf("verbose renderer did not emit VerboseOnly HTTP event:\n%s", plainVerbose)
+	}
+
+	t.Setenv("NO_COLOR", "1")
+	verboseBuf.Reset()
+	newLiveRenderer(&verboseBuf, repoA, true, &yesColor).Render(verboseEvent)
+	if plain := verboseBuf.String(); strings.Contains(plain, "\x1b[") || !strings.Contains(plain, "rpc=tools/call") {
+		t.Fatalf("NO_COLOR must keep verbose HTTP logs readable without ANSI:\n%q", plain)
 	}
 }
 
