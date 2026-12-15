@@ -34,6 +34,14 @@ func TestBuildFileDiffMyersHunksContextAndTruncation(t *testing.T) {
 	}
 
 	change := FileChange{CanonicalPath: "/work/demo/greet.go", DisplayPath: "greet.go", OldTag: "11AA", NewTag: "22BB", BeforeLines: before, AfterLines: after}
+	assertMyersDiff(t, change)
+	assertCappedDiff(t, change)
+	assertCreatedDiff(t)
+	assertRemovedDiff(t, before)
+}
+
+func assertMyersDiff(t *testing.T, change FileChange) {
+	t.Helper()
 	fd := BuildFileDiff(change, 40)
 	if fd.Added != 4 || fd.Deleted != 1 {
 		t.Fatalf("delta = (+%d -%d), want (+4 -1)", fd.Added, fd.Deleted)
@@ -44,13 +52,19 @@ func TestBuildFileDiffMyersHunksContextAndTruncation(t *testing.T) {
 	if !strings.Contains(fd.Hunks[0].Context, "func Greet") {
 		t.Errorf("expected Go AST enclosing context 'func Greet', got %q", fd.Hunks[0].Context)
 	}
+}
 
+func assertCappedDiff(t *testing.T, change FileChange) {
+	t.Helper()
 	// Verify maxLines truncation counts omitted lines accurately.
 	capped := BuildFileDiff(change, 3)
 	if len(capped.Hunks) != 1 || len(capped.Hunks[0].Lines) != 3 || capped.Truncated <= 0 {
 		t.Fatalf("unexpected capped diff: hunks=%+v truncated=%d", capped.Hunks, capped.Truncated)
 	}
+}
 
+func assertCreatedDiff(t *testing.T) {
+	t.Helper()
 	// Verify created preview caps at DefaultCreatedPreviewLines.
 	many := make([]string, 35)
 	for i := range many {
@@ -60,7 +74,10 @@ func TestBuildFileDiffMyersHunksContextAndTruncation(t *testing.T) {
 	if !created.Created || created.Added != 35 || len(created.Hunks) != 1 || len(created.Hunks[0].Lines) != DefaultCreatedPreviewLines || created.Truncated != 15 {
 		t.Fatalf("unexpected created diff: %+v", created)
 	}
+}
 
+func assertRemovedDiff(t *testing.T, before []string) {
+	t.Helper()
 	// Verify removed file diff reports deleted line count.
 	removed := BuildFileDiff(FileChange{CanonicalPath: "/work/demo/old.txt", DisplayPath: "old.txt", OldTag: "AAAA", BeforeLines: before, Removed: true}, 40)
 	if !removed.Removed || removed.Deleted != len(before) || len(removed.Hunks) != 0 {

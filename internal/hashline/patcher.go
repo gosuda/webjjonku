@@ -75,24 +75,8 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 	if len(patch.Sections) == 0 {
 		return ApplyResult{Warnings: patch.Warnings}, nil
 	}
-
-	// Unmask secret placeholders strictly inside PUT payload lines (never paths or headers).
-	if opts.Unmask != nil {
-		for si := range patch.Sections {
-			for oi := range patch.Sections[si].Ops {
-				op := &patch.Sections[si].Ops[oi]
-				for li, line := range op.Lines {
-					unmasked, uErr := opts.Unmask(line)
-					if uErr != nil {
-						return ApplyResult{}, fmt.Errorf("section %s line %d: %w", patch.Sections[si].Path, op.LineNo, uErr)
-					}
-					if strings.IndexByte(unmasked, 0) >= 0 {
-						return ApplyResult{}, fmt.Errorf("section %s line %d: unmasked content contains NUL byte", patch.Sections[si].Path, op.LineNo)
-					}
-					op.Lines[li] = unmasked
-				}
-			}
-		}
+	if err := unmaskPatch(patch, opts.Unmask); err != nil {
+		return ApplyResult{}, err
 	}
 
 	s.applyMu.Lock()
@@ -103,139 +87,220 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 	}
 
 	chatID := normalizeEditChatID(opts.ChatID)
-
 	// Start transactional clipboard batch from persisted named registers for this chat.
-	workClip := s.startClipboardBatch(chatID)
-
-	vfs := make(map[string]virtualFile)
-	staged := make([]stagedSection, 0, len(patch.Sections))
-	anyChanged := false
-	allWarnings := slices.Clone(patch.Warnings)
-
-	var unseenBlocks []string
-	revealedMap := make(map[string][]int)
-	anyWide := false
-
-	for _, sec := range patch.Sections {
-		if err := ctx.Err(); err != nil {
-			return ApplyResult{}, err
-		}
-
-		canonical, err := fs.ResolveCanonical(sec.Path)
-		if err != nil {
-			return ApplyResult{}, fmt.Errorf("resolving %q: %w", sec.Path, err)
-		}
-
-		st := stagedSection{displayPath: sec.Path, canonical: canonical, created: sec.IsNew}
-		canSnapshot, err := st.readSource(fs, vfs)
-		if err != nil {
-			return ApplyResult{}, err
-		}
-		if !st.created {
-			if err := st.resolveFileOps(fs, sec.Ops); err != nil {
-				return ApplyResult{}, err
-			}
-		}
-
-		tf := parseTextFormat(st.beforeRaw)
-		st.beforeLines = tf.lines
-		var resolved []resolvedOp
-		var rec *recoveryOutcome
-		var unseen []int
-		if st.created || st.oldTag == sec.Tag {
-			resolved, err = resolveSectionOps(canonical, tf.lines, sec.Ops)
-			if err != nil {
-				return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
-			}
-			if canSnapshot {
-				unseen = s.checkSeenLines(chatID, &st, tf.normalized, resolved)
-			}
-		} else {
-			rec, err = s.attemptStaleRecovery(chatID, canonical, sec, tf, workClip)
-			if err != nil {
-				mismatch, displayed := buildMismatchError(&st, sec, err.Error())
-				if canSnapshot && st.oldTag != "" {
-					s.recordRevealedLines(chatID, &st, displayed)
-				}
-				return ApplyResult{}, mismatch
-			}
-			workClip = rec.clipAfter
-		}
-
-		if len(unseen) > 0 {
-			block, revealed, wide := s.formatUnseenReveal(chatID, &st, unseen)
-			unseenBlocks = append(unseenBlocks, block)
-			anyWide = anyWide || wide
-			if len(revealed) > 0 {
-				revealedMap[canonical] = revealed
-			}
-		}
-		if len(unseenBlocks) > 0 {
-			continue
-		}
-
-		var afterCells []lineCell
-		if rec != nil {
-			resolved = rec.ops
-			afterCells = rec.afterCells
-			st.afterLines = rec.afterLines
-			allWarnings = append(allWarnings, rec.warning)
-		} else {
-			afterCells, err = executeResolvedOpsWithEOL(tf.lines, tf.lineEOLs, tf.defaultEOL, resolved, workClip)
-			if err != nil {
-				return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
-			}
-			st.afterLines = cellsToLines(afterCells)
-		}
-
-		st.afterRaw = formatLineCells(afterCells, tf.hasBOM, tf.defaultEOL, effectiveTrailingNL(tf, st.afterLines))
-		st.changed = st.created || st.afterRaw != st.beforeRaw || st.moveDest != "" || st.removed
-		st.newTag = FileHash(st.afterRaw)
-		if !st.created {
-			st.replacedSummaries = buildReplacedBoundarySummaries(tf.lines, resolved)
-			st.droppedSummaries = buildUnmatchedDeletedSummaries(tf.lines, resolved)
-			st.warnings = checkBoundaryWarnings(canonical, tf.normalized, tf.lines, st.afterRaw, resolved)
-			allWarnings = append(allWarnings, st.warnings...)
-		}
-		anyChanged = anyChanged || st.changed
-		staged = append(staged, st)
-		st.updateVFS(vfs)
+	b := &applyBatch{
+		store:    s,
+		ctx:      ctx,
+		input:    input,
+		fs:       fs,
+		patch:    patch,
+		chatID:   chatID,
+		clip:     s.startClipboardBatch(chatID),
+		vfs:      make(map[string]virtualFile),
+		staged:   make([]stagedSection, 0, len(patch.Sections)),
+		warnings: slices.Clone(patch.Warnings),
+		revealed: make(map[string][]int),
 	}
-
-	if len(unseenBlocks) > 0 {
-		return ApplyResult{}, &UnseenLinesError{
-			Details:  strings.Join(unseenBlocks, "\n\n"),
-			Revealed: revealedMap,
-			Wide:     anyWide,
-		}
-	}
-
-	if !anyChanged {
-		noopKey := fmt.Sprintf("%016x", PayloadHash(strings.TrimSpace(input)))
-		count := s.recordNoop(chatID, noopKey)
-
-		res := ApplyResult{
-			Output:      "No changes applied (file content already matches target).",
-			Warnings:    allWarnings,
-			NoopCount:   count,
-			SectionTags: make(map[string]string),
-		}
-		for _, st := range staged {
-			res.SectionTags[st.canonical] = st.newTag
-		}
-		if count >= NoopHardLimit {
-			res.Stopped = true
-			return res, fmt.Errorf("%w: identical no-op patch submitted %d times; re-read the file or change approach", ErrNoopStop, count)
-		}
-		return res, nil
-	}
-
-	if err := commitStaged(ctx, fs, staged); err != nil {
+	if err := b.stageAll(); err != nil {
 		return ApplyResult{}, err
 	}
+	if len(b.unseenBlocks) > 0 {
+		return ApplyResult{}, b.unseenError()
+	}
+	if !b.anyChanged {
+		return b.noopResult()
+	}
+	if err := commitStaged(ctx, fs, b.staged); err != nil {
+		return ApplyResult{}, err
+	}
+	res := s.recordCommittedSections(chatID, b.staged, b.warnings)
+	s.commitClipboardAndResetNoop(chatID, b.clip)
+	return res, nil
+}
 
-	res := s.recordCommittedSections(chatID, staged, allWarnings)
-	s.commitClipboardAndResetNoop(chatID, workClip)
+type applyBatch struct {
+	store        *EditStore
+	ctx          context.Context
+	input        string
+	fs           FileIO
+	patch        *Patch
+	chatID       string
+	clip         *Clipboard
+	vfs          map[string]virtualFile
+	staged       []stagedSection
+	warnings     []string
+	anyChanged   bool
+	unseenBlocks []string
+	revealed     map[string][]int
+	wide         bool
+}
+
+func unmaskPatch(patch *Patch, unmask func(string) (string, error)) error {
+	if unmask == nil {
+		return nil
+	}
+	// Unmask secret placeholders strictly inside PUT payload lines (never paths or headers).
+	for si := range patch.Sections {
+		for oi := range patch.Sections[si].Ops {
+			op := &patch.Sections[si].Ops[oi]
+			for li, line := range op.Lines {
+				unmasked, uErr := unmask(line)
+				if uErr != nil {
+					return fmt.Errorf("section %s line %d: %w", patch.Sections[si].Path, op.LineNo, uErr)
+				}
+				if strings.IndexByte(unmasked, 0) >= 0 {
+					return fmt.Errorf("section %s line %d: unmasked content contains NUL byte", patch.Sections[si].Path, op.LineNo)
+				}
+				op.Lines[li] = unmasked
+			}
+		}
+	}
+	return nil
+}
+
+func (b *applyBatch) stageAll() error {
+	for _, sec := range b.patch.Sections {
+		if err := b.ctx.Err(); err != nil {
+			return err
+		}
+		if err := b.stageSection(sec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *applyBatch) stageSection(sec Section) error {
+	canonical, err := b.fs.ResolveCanonical(sec.Path)
+	if err != nil {
+		return fmt.Errorf("resolving %q: %w", sec.Path, err)
+	}
+	st := stagedSection{displayPath: sec.Path, canonical: canonical, created: sec.IsNew}
+	canSnapshot, err := st.readSource(b.fs, b.vfs)
+	if err != nil {
+		return err
+	}
+	if !st.created {
+		if err := st.resolveFileOps(b.fs, sec.Ops); err != nil {
+			return err
+		}
+	}
+	tf := parseTextFormat(st.beforeRaw)
+	st.beforeLines = tf.lines
+	resolved, rec, unseen, err := b.resolveSection(canonical, sec, &st, tf, canSnapshot)
+	if err != nil {
+		return err
+	}
+	b.collectUnseen(canonical, &st, unseen)
+	if len(b.unseenBlocks) > 0 {
+		return nil
+	}
+	return b.finalizeSection(&st, tf, resolved, rec)
+}
+
+func (b *applyBatch) resolveSection(canonical string, sec Section, st *stagedSection, tf textFormat, canSnapshot bool) ([]resolvedOp, *recoveryOutcome, []int, error) {
+	if st.created || st.oldTag == sec.Tag {
+		resolved, err := resolveSectionOps(canonical, tf.lines, sec.Ops)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("section %s: %w", sec.Path, err)
+		}
+		var unseen []int
+		if canSnapshot {
+			unseen = b.store.checkSeenLines(b.chatID, st, tf.normalized, resolved)
+		}
+		return resolved, nil, unseen, nil
+	}
+	rec, err := b.store.attemptStaleRecovery(b.chatID, canonical, sec, tf, b.clip)
+	if err != nil {
+		return nil, nil, nil, b.staleMismatch(st, sec, canSnapshot, err)
+	}
+	b.clip = rec.clipAfter
+	return rec.ops, rec, nil, nil
+}
+
+func (b *applyBatch) staleMismatch(st *stagedSection, sec Section, canSnapshot bool, cause error) error {
+	mismatch, displayed := buildMismatchError(st, sec, cause.Error())
+	if canSnapshot && st.oldTag != "" {
+		b.store.recordRevealedLines(b.chatID, st, displayed)
+	}
+	return mismatch
+}
+
+func (b *applyBatch) collectUnseen(canonical string, st *stagedSection, unseen []int) {
+	if len(unseen) == 0 {
+		return
+	}
+	block, revealed, wide := b.store.formatUnseenReveal(b.chatID, st, unseen)
+	b.unseenBlocks = append(b.unseenBlocks, block)
+	b.wide = b.wide || wide
+	if len(revealed) > 0 {
+		b.revealed[canonical] = revealed
+	}
+}
+
+func (b *applyBatch) finalizeSection(st *stagedSection, tf textFormat, resolved []resolvedOp, rec *recoveryOutcome) error {
+	afterCells, err := b.executeSection(st, tf, resolved, rec)
+	if err != nil {
+		return err
+	}
+	st.afterRaw = formatLineCells(afterCells, tf.hasBOM, tf.defaultEOL, effectiveTrailingNL(tf, st.afterLines))
+	st.changed = st.created || st.afterRaw != st.beforeRaw || st.moveDest != "" || st.removed
+	st.newTag = FileHash(st.afterRaw)
+	b.addBoundaryWarnings(st, tf, resolved)
+	b.anyChanged = b.anyChanged || st.changed
+	b.staged = append(b.staged, *st)
+	st.updateVFS(b.vfs)
+	return nil
+}
+
+func (b *applyBatch) executeSection(st *stagedSection, tf textFormat, resolved []resolvedOp, rec *recoveryOutcome) ([]lineCell, error) {
+	if rec != nil {
+		st.afterLines = rec.afterLines
+		b.warnings = append(b.warnings, rec.warning)
+		return rec.afterCells, nil
+	}
+	afterCells, err := executeResolvedOpsWithEOL(tf.lines, tf.lineEOLs, tf.defaultEOL, resolved, b.clip)
+	if err != nil {
+		return nil, fmt.Errorf("section %s: %w", st.displayPath, err)
+	}
+	st.afterLines = cellsToLines(afterCells)
+	return afterCells, nil
+}
+
+func (b *applyBatch) addBoundaryWarnings(st *stagedSection, tf textFormat, resolved []resolvedOp) {
+	if st.created {
+		return
+	}
+	st.replacedSummaries = buildReplacedBoundarySummaries(tf.lines, resolved)
+	st.droppedSummaries = buildUnmatchedDeletedSummaries(tf.lines, resolved)
+	st.warnings = checkBoundaryWarnings(st.canonical, tf.normalized, tf.lines, st.afterRaw, resolved)
+	b.warnings = append(b.warnings, st.warnings...)
+}
+
+func (b *applyBatch) unseenError() error {
+	return &UnseenLinesError{
+		Details:  strings.Join(b.unseenBlocks, "\n\n"),
+		Revealed: b.revealed,
+		Wide:     b.wide,
+	}
+}
+
+func (b *applyBatch) noopResult() (ApplyResult, error) {
+	noopKey := fmt.Sprintf("%016x", PayloadHash(strings.TrimSpace(b.input)))
+	count := b.store.recordNoop(b.chatID, noopKey)
+	res := ApplyResult{
+		Output:      "No changes applied (file content already matches target).",
+		Warnings:    b.warnings,
+		NoopCount:   count,
+		SectionTags: make(map[string]string),
+	}
+	for _, st := range b.staged {
+		res.SectionTags[st.canonical] = st.newTag
+	}
+	if count >= NoopHardLimit {
+		res.Stopped = true
+		return res, fmt.Errorf("%w: identical no-op patch submitted %d times; re-read the file or change approach", ErrNoopStop, count)
+	}
 	return res, nil
 }
 
@@ -314,50 +379,44 @@ func unseenAnchorLines(r resolvedOp, seenSet map[int]struct{}) []int {
 // replacement body carries unique, token-bounded current content (>= 8 trimmed
 // chars, occurring once in currentLines) of both endpoints (first and last in order).
 func rescueShiftedAnchors(currentLines []string, r resolvedOp, opUnseen []int, retained []Snapshot) bool {
+	return endpointsInBody(currentLines, r) && unseenSeenInRetained(currentLines, opUnseen, retained)
+}
+
+func endpointsInBody(currentLines []string, r resolvedOp) bool {
 	if len(r.op.Lines) == 0 || r.start < 1 || r.end > len(currentLines) {
 		return false
 	}
-
-	// First check endpoint unique token-bounded content in replacement body.
-	firstLine := currentLines[r.start-1]
-	lastLine := currentLines[r.end-1]
-
-	firstPos, okFirst := findUniqueEndpointInBody(firstLine, r.op.Lines, currentLines, 0)
-	if !okFirst {
+	firstPos, ok := findUniqueEndpointInBody(currentLines[r.start-1], r.op.Lines, currentLines, 0)
+	if !ok {
 		return false
 	}
-	startSearch := firstPos
-	if r.start == r.end {
-		// Single-line replacement: first == last already matched at firstPos.
-	} else {
-		_, okLast := findUniqueEndpointInBody(lastLine, r.op.Lines, currentLines, startSearch)
-		if !okLast {
-			return false
-		}
-	}
+	_, ok = findUniqueEndpointInBody(currentLines[r.end-1], r.op.Lines, currentLines, firstPos)
+	return ok
+}
 
-	// Check whether every unseen anchor images a seen line in at least one retained snapshot.
+func unseenSeenInRetained(currentLines []string, opUnseen []int, retained []Snapshot) bool {
 	for _, prev := range retained {
-		revMap := BuildReverseLineMap(prev.Lines, currentLines)
-		allMappedAndSeen := true
-		for _, ln := range opUnseen {
-			prevLn, ok := revMap[ln]
-			if !ok {
-				allMappedAndSeen = false
-				break
-			}
-			if prev.SeenLines != nil {
-				if _, seen := prev.SeenLines[prevLn]; !seen {
-					allMappedAndSeen = false
-					break
-				}
-			}
-		}
-		if allMappedAndSeen {
+		if unseenSeenInSnapshot(prev, currentLines, opUnseen) {
 			return true
 		}
 	}
 	return false
+}
+
+func unseenSeenInSnapshot(prev Snapshot, currentLines []string, opUnseen []int) bool {
+	revMap := BuildReverseLineMap(prev.Lines, currentLines)
+	for _, ln := range opUnseen {
+		prevLn, ok := revMap[ln]
+		if !ok {
+			return false
+		}
+		if prev.SeenLines != nil {
+			if _, seen := prev.SeenLines[prevLn]; !seen {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // findUniqueEndpointInBody checks whether body[fromIdx:] contains unique,
@@ -368,17 +427,20 @@ func findUniqueEndpointInBody(targetLine string, body []string, allLines []strin
 	if len(trimmed) < 8 {
 		return -1, false
 	}
-
-	// Candidate 1: the whole trimmed endpoint line.
-	if countTokenBoundedOccurrences(trimmed, allLines) == 1 {
-		for i := fromIdx; i < len(body); i++ {
-			if containsTokenBounded(body[i], trimmed) {
-				return i, true
-			}
-		}
+	if pos, ok := findWholeEndpoint(trimmed, body, allLines, fromIdx); ok {
+		return pos, true
 	}
+	return findSubspanEndpoint(trimmed, body, allLines, fromIdx)
+}
 
-	// Candidate 2: token-bounded contiguous sub-spans of trimmed (>= 8 chars) that occur once in allLines.
+func findWholeEndpoint(trimmed string, body []string, allLines []string, fromIdx int) (int, bool) {
+	if countTokenBoundedOccurrences(trimmed, allLines) != 1 {
+		return -1, false
+	}
+	return findTokenInBody(body, trimmed, fromIdx)
+}
+
+func findSubspanEndpoint(trimmed string, body []string, allLines []string, fromIdx int) (int, bool) {
 	spans := extractTokenSpans(trimmed)
 	for length := len(spans); length >= 1; length-- {
 		for start := 0; start+length <= len(spans); start++ {
@@ -389,11 +451,18 @@ func findUniqueEndpointInBody(targetLine string, body []string, allLines []strin
 			if countTokenBoundedOccurrences(sub, allLines) != 1 {
 				continue
 			}
-			for i := fromIdx; i < len(body); i++ {
-				if containsTokenBounded(body[i], sub) {
-					return i, true
-				}
+			if pos, ok := findTokenInBody(body, sub, fromIdx); ok {
+				return pos, true
 			}
+		}
+	}
+	return -1, false
+}
+
+func findTokenInBody(body []string, needle string, fromIdx int) (int, bool) {
+	for i := fromIdx; i < len(body); i++ {
+		if containsTokenBounded(body[i], needle) {
+			return i, true
 		}
 	}
 	return -1, false

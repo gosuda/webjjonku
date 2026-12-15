@@ -129,41 +129,50 @@ func (fd *FileDiff) addHunks(beforeLines, afterLines []string, maxLines int) {
 			continue
 		}
 
-		start := max(0, i-DefaultDiffContextLines)
-		end := i
-		for ; i < len(ops) && i-DefaultDiffContextLines <= end; i++ {
-			switch ops[i].Kind {
-			case DiffEqual:
-				continue
-			case DiffInsert:
-				fd.Added++
-			case DiffDelete:
-				fd.Deleted++
-			}
-			end = min(len(ops), i+1+DefaultDiffContextLines)
-		}
-
-		span := ops[start:end]
+		span, next, added, deleted := hunkSpan(ops, i)
+		i = next
+		fd.Added += added
+		fd.Deleted += deleted
 		show := min(remaining, len(span))
 		fd.Truncated += len(span) - show
 		if show == 0 {
 			continue
 		}
-
-		hunk := DiffHunk{
-			StartLine: span[0].NewLine,
-			Lines:     make([]DiffLine, show),
-		}
-		if hunk.StartLine <= 0 {
-			hunk.StartLine = span[0].OldLine
-		}
-		for j, op := range span[:show] {
-			hunk.Lines[j] = DiffLine(op)
-		}
-		hunk.Context = hunkSyntaxContext(targetPath, beforeLines, afterLines, span)
-		fd.Hunks = append(fd.Hunks, hunk)
+		fd.Hunks = append(fd.Hunks, buildDiffHunk(span, show, hunkSyntaxContext(targetPath, beforeLines, afterLines, span)))
 		remaining -= show
 	}
+}
+
+func hunkSpan(ops []DiffOp, i int) (span []DiffOp, next, added, deleted int) {
+	start := max(0, i-DefaultDiffContextLines)
+	end := i
+	for ; i < len(ops) && i-DefaultDiffContextLines <= end; i++ {
+		switch ops[i].Kind {
+		case DiffEqual:
+			continue
+		case DiffInsert:
+			added++
+		case DiffDelete:
+			deleted++
+		}
+		end = min(len(ops), i+1+DefaultDiffContextLines)
+	}
+	return ops[start:end], i, added, deleted
+}
+
+func buildDiffHunk(span []DiffOp, show int, context string) DiffHunk {
+	hunk := DiffHunk{
+		StartLine: span[0].NewLine,
+		Lines:     make([]DiffLine, show),
+		Context:   context,
+	}
+	if hunk.StartLine <= 0 {
+		hunk.StartLine = span[0].OldLine
+	}
+	for j, op := range span[:show] {
+		hunk.Lines[j] = DiffLine(op)
+	}
+	return hunk
 }
 
 func hunkSyntaxContext(filename string, beforeLines, afterLines []string, span []DiffOp) string {
