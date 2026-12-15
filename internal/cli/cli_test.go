@@ -137,6 +137,21 @@ func TestConfigAndAuthOfflineCommands(t *testing.T) {
 	}
 }
 
+func TestOfflineUpdatePreservesInvalidConfig(t *testing.T) {
+	for _, original := range []string{`{"port":`, `{"port":70000,"basePath":"/existing"}`} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, config.ConfigFileName)
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, _, err := execCLI(t, "--config-dir", dir, "--profile", "default", "config", "shell", "false")
+		got, readErr := os.ReadFile(path)
+		if err == nil || out != "" || readErr != nil || string(got) != original {
+			t.Errorf("invalid profile must be left intact: command error=%v, read error=%v, contents=%q", err, readErr, got)
+		}
+	}
+}
+
 func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 	base := t.TempDir()
 	cfgDir, err := hub.ResolveConfigDir(base, "personal")

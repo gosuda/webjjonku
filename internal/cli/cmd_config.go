@@ -103,7 +103,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 
 		cfg, loadErr := config.Load(cd)
 		if loadErr != nil {
-			cfg = config.Default()
+			return fmt.Errorf("cannot update configuration: %w. Fix the file and retry", loadErr)
 		}
 		if err := mutator(cfg); err != nil {
 			return err
