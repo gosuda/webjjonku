@@ -3,6 +3,7 @@ package search
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -74,147 +76,138 @@ func collectConfinedGitignores(
 		defer localRoot.Close()
 		root = localRoot
 	}
-
-	matcher := newGitignoreMatcher(rootAbs, allowDefaults)
-	var ignoreFiles []confinedGitignore
-	seenIgnoreDirs := make(map[string]bool)
-
-	addDirIgnore := func(relDir, dirAbs string) {
-		relDir = cleanRelSlash(relDir)
-		if seenIgnoreDirs[relDir] {
-			return
-		}
-		seenIgnoreDirs[relDir] = true
-		relIgnore := ".gitignore"
-		if relDir != "" {
-			relIgnore = relDir + "/.gitignore"
-		}
-		p := filepath.Join(dirAbs, ".gitignore")
-		if isReadableIgnoreFile(root, rootAbs, relIgnore, p) {
-			ignoreFiles = append(ignoreFiles, confinedGitignore{
-				relDir:    relDir,
-				relIgnore: relIgnore,
-				absPath:   p,
-			})
-		}
+	collector := &confinedGitignoreCollector{
+		root:         root,
+		rootAbs:      rootAbs,
+		matcher:      newGitignoreMatcher(rootAbs, allowDefaults),
+		excludeRules: excludeRules,
+		seenDirs:     make(map[string]bool),
+		walked:       make(map[confinedWalkKey]bool),
 	}
-
-	type walkKey struct {
-		dirRel          string
-		explicitRootRel string
-	}
-	walked := make(map[walkKey]bool)
-
-	var walkDir func(dirAbs, dirRel, explicitRootRel string) error
-	walkDir = func(dirAbs, dirRel, explicitRootRel string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		wk := walkKey{dirRel: dirRel, explicitRootRel: explicitRootRel}
-		if walked[wk] {
-			return nil
-		}
-		walked[wk] = true
-
-		addDirIgnore(dirRel, dirAbs)
-		matcher.loadDir(dirRel)
-
-		entries, err := os.ReadDir(dirAbs)
-		if err != nil {
-			return nil
-		}
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if isSpecialFile(entry.Type()) || entry.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			if !entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			var childRel string
-			if dirRel == "" {
-				childRel = name
-			} else {
-				childRel = dirRel + "/" + name
-			}
-			if matcher.IsIgnoredUnderRoot(childRel, explicitRootRel, true) {
-				continue
-			}
-			if isExcludedByGlobRules(childRel, true, excludeRules) {
-				continue
-			}
-			if err := walkDir(filepath.Join(dirAbs, name), childRel, explicitRootRel); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	// Always check root .gitignore once.
-	addDirIgnore("", rootAbs)
-
+	collector.addDirIgnore("", rootAbs)
 	for _, rel := range relTargets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		clean := cleanRelSlash(rel)
-
-		// Collect strict ancestors from root down to path.Dir(clean).
-		if clean != "" {
-			parent := path.Dir(clean)
-			if parent != "." && parent != "" {
-				curAbs := rootAbs
-				curRel := ""
-				for seg := range strings.SplitSeq(parent, "/") {
-					if seg == "" || seg == "." {
-						continue
-					}
-					curAbs = filepath.Join(curAbs, seg)
-					if curRel == "" {
-						curRel = seg
-					} else {
-						curRel += "/" + seg
-					}
-					addDirIgnore(curRel, curAbs)
-					matcher.loadDir(curRel)
-				}
-			}
-		}
-
-		// For directory targets, walk non-symlink, non-ignored, non-excluded
-		// descendant directories to discover nested .gitignore files.
-		targetAbs := rootAbs
-		var info os.FileInfo
-		var err error
-		if clean != "" {
-			targetAbs = filepath.Join(rootAbs, filepath.FromSlash(clean))
-			info, err = root.Stat(filepath.FromSlash(clean))
-		} else {
-			info, err = os.Stat(rootAbs)
-		}
-		if err != nil || !info.IsDir() {
-			continue
-		}
-		if clean != "" && isExcludedByGlobRules(clean, true, excludeRules) {
-			continue
-		}
-		if err := walkDir(targetAbs, clean, clean); err != nil {
+		if err := collector.collectTarget(ctx, rel); err != nil {
 			return nil, err
 		}
 	}
+	sortConfinedGitignores(collector.ignoreFiles)
+	return collector.ignoreFiles, nil
+}
 
-	sort.Slice(ignoreFiles, func(i, j int) bool {
-		di := gitignoreDirDepth(ignoreFiles[i].relDir)
-		dj := gitignoreDirDepth(ignoreFiles[j].relDir)
-		if di != dj {
-			return di < dj
+type confinedWalkKey struct {
+	dirRel          string
+	explicitRootRel string
+}
+
+type confinedGitignoreCollector struct {
+	root         *os.Root
+	rootAbs      string
+	matcher      *gitignoreMatcher
+	excludeRules []gitignoreRule
+	ignoreFiles  []confinedGitignore
+	seenDirs     map[string]bool
+	walked       map[confinedWalkKey]bool
+}
+
+func (c *confinedGitignoreCollector) addDirIgnore(relDir, dirAbs string) {
+	relDir = cleanRelSlash(relDir)
+	if c.seenDirs[relDir] {
+		return
+	}
+	c.seenDirs[relDir] = true
+	relIgnore := ".gitignore"
+	if relDir != "" {
+		relIgnore = relDir + "/.gitignore"
+	}
+	p := filepath.Join(dirAbs, ".gitignore")
+	if isReadableIgnoreFile(c.root, c.rootAbs, relIgnore, p) {
+		c.ignoreFiles = append(c.ignoreFiles, confinedGitignore{relDir: relDir, relIgnore: relIgnore, absPath: p})
+	}
+}
+
+func (c *confinedGitignoreCollector) collectAncestors(clean string) {
+	if clean == "" {
+		return
+	}
+	parent := path.Dir(clean)
+	if parent == "." || parent == "" {
+		return
+	}
+	curAbs := c.rootAbs
+	curRel := ""
+	for seg := range strings.SplitSeq(parent, "/") {
+		if seg == "" || seg == "." {
+			continue
 		}
-		return ignoreFiles[i].relDir < ignoreFiles[j].relDir
+		curAbs = filepath.Join(curAbs, seg)
+		curRel = childRelSlash(curRel, seg)
+		c.addDirIgnore(curRel, curAbs)
+		c.matcher.loadDir(curRel)
+	}
+}
+
+func (c *confinedGitignoreCollector) walkDir(ctx context.Context, dirAbs, dirRel, explicitRootRel string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	wk := confinedWalkKey{dirRel: dirRel, explicitRootRel: explicitRootRel}
+	if c.walked[wk] {
+		return nil
+	}
+	c.walked[wk] = true
+	c.addDirIgnore(dirRel, dirAbs)
+	c.matcher.loadDir(dirRel)
+	for _, entry := range listReadableDirEntries(dirAbs) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.visitDirEntry(ctx, dirAbs, dirRel, explicitRootRel, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *confinedGitignoreCollector) visitDirEntry(ctx context.Context, dirAbs, dirRel, explicitRootRel string, entry os.DirEntry) error {
+	if isSpecialFile(entry.Type()) || entry.Type()&os.ModeSymlink != 0 {
+		return nil
+	}
+	if !entry.IsDir() {
+		return nil
+	}
+	childRel := childRelSlash(dirRel, entry.Name())
+	if c.matcher.IsIgnoredUnderRoot(childRel, explicitRootRel, true) {
+		return nil
+	}
+	if isExcludedByGlobRules(childRel, true, c.excludeRules) {
+		return nil
+	}
+	return c.walkDir(ctx, filepath.Join(dirAbs, entry.Name()), childRel, explicitRootRel)
+}
+
+func (c *confinedGitignoreCollector) collectTarget(ctx context.Context, rel string) error {
+	clean := cleanRelSlash(rel)
+	c.collectAncestors(clean)
+	targetAbs, info := existingGrepTarget(c.root, c.rootAbs, clean)
+	if info == nil || !info.IsDir() {
+		return nil
+	}
+	if clean != "" && isExcludedByGlobRules(clean, true, c.excludeRules) {
+		return nil
+	}
+	return c.walkDir(ctx, targetAbs, clean, clean)
+}
+
+func sortConfinedGitignores(ignoreFiles []confinedGitignore) {
+	slices.SortFunc(ignoreFiles, func(a, b confinedGitignore) int {
+		return cmp.Or(
+			cmp.Compare(gitignoreDirDepth(a.relDir), gitignoreDirDepth(b.relDir)),
+			cmp.Compare(a.relDir, b.relDir),
+		)
 	})
-	return ignoreFiles, nil
 }
 
 // escapeIgnoreGlobMeta escapes glob and brace metacharacters in a literal
@@ -312,55 +305,35 @@ func rewriteAncestorGitignoreLine(raw, escapedAnc string) []string {
 // kernel confinement and appends its rules (verbatim for root, or anchored
 // relative to rootAbs for nested directories) to buf.
 func appendConfinedGitignoreRules(buf *strings.Builder, root *os.Root, ig confinedGitignore) error {
-	linfo, err := os.Lstat(ig.absPath)
-	if err != nil || isSpecialFile(linfo.Mode()) || linfo.IsDir() {
-		return nil
-	}
-	relClean := cleanRelSlash(ig.relIgnore)
-	if relClean == "" {
-		return nil
-	}
-	relOS := filepath.FromSlash(relClean)
-	rlinfo, err := root.Lstat(relOS)
-	if err != nil || isSpecialFile(rlinfo.Mode()) || rlinfo.IsDir() {
-		return nil
-	}
-	sinfo, err := root.Stat(relOS)
-	if err != nil || isSpecialFile(sinfo.Mode()) || !sinfo.Mode().IsRegular() {
-		return nil
-	}
-
-	f, err := root.Open(relOS)
-	if err != nil {
+	f, relClean, _, ok := openConfinedRegularFile(root, ig.absPath, ig.relIgnore)
+	if !ok {
 		return nil
 	}
 	defer f.Close()
-
-	finfo, err := f.Stat()
-	if err != nil || isSpecialFile(finfo.Mode()) || !finfo.Mode().IsRegular() {
-		return nil
-	}
-
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
-	if ig.relDir == "" {
-		for sc.Scan() {
-			buf.WriteString(strings.TrimRight(sc.Text(), "\r"))
-			buf.WriteByte('\n')
-		}
-	} else {
-		escapedAnc := escapeIgnoreGlobMeta(ig.relDir)
-		for sc.Scan() {
-			for _, rewritten := range rewriteAncestorGitignoreLine(sc.Text(), escapedAnc) {
-				buf.WriteString(rewritten)
-				buf.WriteByte('\n')
-			}
-		}
-	}
+	appendGitignoreLines(buf, sc, ig.relDir)
 	if err := sc.Err(); err != nil {
 		return fmt.Errorf("scan confined gitignore %q: %w", relClean, err)
 	}
 	return nil
+}
+
+func appendGitignoreLines(buf *strings.Builder, sc *bufio.Scanner, relDir string) {
+	if relDir == "" {
+		for sc.Scan() {
+			buf.WriteString(strings.TrimRight(sc.Text(), "\r"))
+			buf.WriteByte('\n')
+		}
+		return
+	}
+	escapedAnc := escapeIgnoreGlobMeta(relDir)
+	for sc.Scan() {
+		for _, rewritten := range rewriteAncestorGitignoreLine(sc.Text(), escapedAnc) {
+			buf.WriteString(rewritten)
+			buf.WriteByte('\n')
+		}
+	}
 }
 
 // writeMergedConfinedGitignores reads all collected .gitignore files strictly

@@ -1,185 +1,212 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 
 	"gosuda.org/webjjonku/internal/hashline"
 )
+
+func listReadableDirEntries(dirAbs string) []os.DirEntry {
+	entries, err := os.ReadDir(dirAbs)
+	if err != nil {
+		return nil
+	}
+	return entries
+}
+
+func childRelSlash(dirRel, name string) string {
+	if dirRel == "" {
+		return name
+	}
+	return dirRel + "/" + name
+}
+
+func isSpecialOrDirFile(info os.FileInfo, err error) bool {
+	return err != nil || isSpecialFile(info.Mode()) || info.IsDir()
+}
+
+func isSpecialOrNonRegularFile(info os.FileInfo, err error) bool {
+	return err != nil || isSpecialFile(info.Mode()) || !info.Mode().IsRegular()
+}
+
+func openConfinedRegularFile(root *os.Root, absPath, relSlash string) (*os.File, string, os.FileInfo, bool) {
+	linfo, err := os.Lstat(absPath)
+	if isSpecialOrDirFile(linfo, err) {
+		return nil, "", nil, false
+	}
+	relClean := cleanRelSlash(relSlash)
+	if relClean == "" {
+		return nil, "", nil, false
+	}
+	relOS := filepath.FromSlash(relClean)
+	rlinfo, err := root.Lstat(relOS)
+	if isSpecialOrDirFile(rlinfo, err) {
+		return nil, relClean, nil, false
+	}
+	sinfo, err := root.Stat(relOS)
+	if isSpecialOrNonRegularFile(sinfo, err) {
+		return nil, relClean, nil, false
+	}
+	f, err := root.Open(relOS)
+	if err != nil {
+		return nil, relClean, nil, false
+	}
+	finfo, err := f.Stat()
+	if isSpecialOrNonRegularFile(finfo, err) {
+		_ = f.Close()
+		return nil, relClean, nil, false
+	}
+	return f, relClean, finfo, true
+}
+
+type goGrepWalk struct {
+	group   *grepGroup
+	query   *grepQuery
+	re      *regexp.Regexp
+	matcher *gitignoreMatcher
+	visited map[string]bool
+	results []*grepFileHits
+}
+
+func (w *goGrepWalk) scanFile(absPath, relSlash string) *grepFileHits {
+	if w.visited[absPath] {
+		return nil
+	}
+	w.visited[absPath] = true
+	if w.group.isSensitive != nil && w.group.isSensitive(absPath) {
+		return nil
+	}
+	if !matchesGlobFiltersWithRules(relSlash, w.query.includeGlobs, w.query.excludeRules) {
+		return nil
+	}
+	relClean, data, ok := w.readFile(absPath, relSlash)
+	if !ok {
+		return nil
+	}
+	return grepBytesRE2(grepFileHits{displayPath: relClean, rootAbs: w.group.rootAbs, absPath: absPath}, data, w.re, w.query)
+}
+
+func (w *goGrepWalk) readFile(absPath, relSlash string) (string, []byte, bool) {
+	f, relClean, finfo, ok := openConfinedRegularFile(w.group.root, absPath, relSlash)
+	if !ok {
+		return "", nil, false
+	}
+	defer f.Close()
+	if finfo.Size() > hashline.MaxTaggedFileBytes {
+		return "", nil, false
+	}
+	data := readGrepFileData(f)
+	if data == nil {
+		return "", nil, false
+	}
+	return relClean, data, true
+}
+
+func readGrepFileData(f *os.File) []byte {
+	probe := make([]byte, binaryProbeBytes)
+	n, perr := io.ReadFull(f, probe)
+	if perr != nil && !errors.Is(perr, io.EOF) && !errors.Is(perr, io.ErrUnexpectedEOF) {
+		return nil
+	}
+	probe = probe[:n]
+	if isBinaryBytes(probe) {
+		return nil
+	}
+	if errors.Is(perr, io.EOF) || errors.Is(perr, io.ErrUnexpectedEOF) {
+		return probe
+	}
+	maxRest := hashline.MaxTaggedFileBytes - int64(len(probe))
+	rest, rerr := io.ReadAll(io.LimitReader(f, maxRest+1))
+	if rerr != nil || int64(len(rest)) > maxRest {
+		return nil
+	}
+	data := make([]byte, len(probe)+len(rest))
+	copy(data, probe)
+	copy(data[len(probe):], rest)
+	return data
+}
+
+func (w *goGrepWalk) walkDir(ctx context.Context, dirAbs, dirRel, explicitRootRel string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, entry := range listReadableDirEntries(dirAbs) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := w.visitEntry(ctx, dirAbs, dirRel, explicitRootRel, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *goGrepWalk) visitEntry(ctx context.Context, dirAbs, dirRel, explicitRootRel string, entry os.DirEntry) error {
+	name := entry.Name()
+	if isSpecialFile(entry.Type()) || entry.Type()&os.ModeSymlink != 0 {
+		return nil
+	}
+	rel := childRelSlash(dirRel, name)
+	isDir := entry.IsDir()
+	if w.matcher.IsIgnoredUnderRoot(rel, explicitRootRel, isDir) {
+		return nil
+	}
+	if isDir && isExcludedByGlobRules(rel, true, w.query.excludeRules) {
+		return nil
+	}
+	full := filepath.Join(dirAbs, name)
+	if isDir {
+		return w.walkDir(ctx, full, rel, explicitRootRel)
+	}
+	if hits := w.scanFile(full, rel); hits != nil {
+		w.results = append(w.results, hits)
+	}
+	return nil
+}
+
+func (w *goGrepWalk) runTarget(ctx context.Context, rel string) error {
+	clean := cleanRelSlash(rel)
+	targetAbs, info := existingGrepTarget(w.group.root, w.group.rootAbs, clean)
+	if info == nil {
+		return nil
+	}
+	if info.IsDir() {
+		if clean != "" && isExcludedByGlobRules(clean, true, w.query.excludeRules) {
+			return nil
+		}
+		return w.walkDir(ctx, targetAbs, clean, clean)
+	}
+	if hits := w.scanFile(targetAbs, clean); hits != nil {
+		w.results = append(w.results, hits)
+	}
+	return nil
+}
 
 func runGoGrepGroup(ctx context.Context, group *grepGroup, query *grepQuery) ([]*grepFileHits, error) {
 	re, err := compileGrepRegex(query.pattern, query.ignoreCase)
 	if err != nil {
 		return nil, err
 	}
-
-	root, rootAbs := group.root, group.rootAbs
-	matcher := newGitignoreMatcher(rootAbs, group.allowDefaults)
-
-	var results []*grepFileHits
-	visited := make(map[string]bool)
-
-	scanFile := func(absPath, relSlash string) error {
-		if visited[absPath] {
-			return nil
-		}
-		visited[absPath] = true
-		if group.isSensitive != nil && group.isSensitive(absPath) {
-			return nil
-		}
-
-		if !matchesGlobFiltersWithRules(relSlash, query.includeGlobs, query.excludeRules) {
-			return nil
-		}
-
-		// Guard against FIFOs, devices, and sockets before opening.
-		linfo, err := os.Lstat(absPath)
-		if err != nil || isSpecialFile(linfo.Mode()) || linfo.IsDir() {
-			return nil
-		}
-
-		relClean := cleanRelSlash(relSlash)
-		if relClean == "" {
-			return nil
-		}
-		relOS := filepath.FromSlash(relClean)
-
-		// Kernel-confined stat checks before opening reject escaping symlinks
-		// and symlinks-to-FIFOs without ever blocking on open.
-		rlinfo, err := root.Lstat(relOS)
-		if err != nil || isSpecialFile(rlinfo.Mode()) || rlinfo.IsDir() {
-			return nil
-		}
-		sinfo, err := root.Stat(relOS)
-		if err != nil || isSpecialFile(sinfo.Mode()) || !sinfo.Mode().IsRegular() {
-			return nil
-		}
-		// Skip huge files > MaxTaggedFileBytes in pure-Go fallback to avoid OOM.
-		if sinfo.Size() > hashline.MaxTaggedFileBytes {
-			return nil
-		}
-
-		f, err := root.Open(relOS)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-
-		// Re-check opened descriptor to guard against TOCTOU swaps.
-		finfo, err := f.Stat()
-		if err != nil || isSpecialFile(finfo.Mode()) || !finfo.Mode().IsRegular() || finfo.Size() > hashline.MaxTaggedFileBytes {
-			return nil
-		}
-
-		probe := make([]byte, binaryProbeBytes)
-		n, perr := io.ReadFull(f, probe)
-		if perr != nil && !errors.Is(perr, io.EOF) && !errors.Is(perr, io.ErrUnexpectedEOF) {
-			return nil
-		}
-		probe = probe[:n]
-		if isBinaryBytes(probe) {
-			return nil
-		}
-		var data []byte
-		if errors.Is(perr, io.EOF) || errors.Is(perr, io.ErrUnexpectedEOF) {
-			data = probe
-		} else {
-			maxRest := hashline.MaxTaggedFileBytes - int64(len(probe))
-			rest, rerr := io.ReadAll(io.LimitReader(f, maxRest+1))
-			if rerr != nil || int64(len(rest)) > maxRest {
-				return nil
-			}
-			data = make([]byte, len(probe)+len(rest))
-			copy(data, probe)
-			copy(data[len(probe):], rest)
-		}
-
-		hits := grepBytesRE2(relClean, rootAbs, absPath, false, data, re, query.ctxLines, query.filesOnly)
-		if hits != nil {
-			results = append(results, hits)
-		}
-		return nil
+	walk := &goGrepWalk{
+		group:   group,
+		query:   query,
+		re:      re,
+		matcher: newGitignoreMatcher(group.rootAbs, group.allowDefaults),
+		visited: make(map[string]bool),
 	}
-
-	var walkDir func(dirAbs, dirRel, explicitRootRel string) error
-	walkDir = func(dirAbs, dirRel, explicitRootRel string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(dirAbs)
-		if err != nil {
-			return nil
-		}
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			name := entry.Name()
-			// Skip special files and all symlinks during directory traversal
-			// (matching ripgrep default non-symlink-following walk semantics).
-			if isSpecialFile(entry.Type()) || entry.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			var rel string
-			if dirRel == "" {
-				rel = name
-			} else {
-				rel = dirRel + "/" + name
-			}
-			isDir := entry.IsDir()
-			if matcher.IsIgnoredUnderRoot(rel, explicitRootRel, isDir) {
-				continue
-			}
-			if isDir && isExcludedByGlobRules(rel, true, query.excludeRules) {
-				continue
-			}
-			full := filepath.Join(dirAbs, name)
-			if isDir {
-				if err := walkDir(full, rel, explicitRootRel); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := scanFile(full, rel); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
 	for _, rel := range group.rels {
-		clean := cleanRelSlash(rel)
-		targetAbs := rootAbs
-		var info os.FileInfo
-		if clean != "" {
-			targetAbs = filepath.Join(rootAbs, filepath.FromSlash(clean))
-			info, err = root.Stat(filepath.FromSlash(clean))
-		} else {
-			info, err = os.Stat(rootAbs)
-		}
-		if err != nil {
-			continue
-		}
-		if info.IsDir() {
-			if clean != "" && isExcludedByGlobRules(clean, true, query.excludeRules) {
-				continue
-			}
-			if err := walkDir(targetAbs, clean, clean); err != nil {
-				return nil, err
-			}
-		} else {
-			if err := scanFile(targetAbs, clean); err != nil {
-				return nil, err
-			}
+		if err := walk.runTarget(ctx, rel); err != nil {
+			return nil, err
 		}
 	}
-
-	return results, nil
+	return walk.results, nil
 }
 
 func compileGrepRegex(pattern string, ignoreCase bool) (*regexp.Regexp, error) {
@@ -194,41 +221,45 @@ func compileGrepRegex(pattern string, ignoreCase bool) (*regexp.Regexp, error) {
 	return re, nil
 }
 
-func grepBytesRE2(displayPath, rootAbs, absPath string, isArtifact bool, data []byte, re *regexp.Regexp, ctxLines int, filesOnly bool) *grepFileHits {
+type grepMatchPos struct {
+	idx int
+	col int
+}
+
+func grepBytesRE2(file grepFileHits, data []byte, re *regexp.Regexp, query *grepQuery) *grepFileHits {
 	lines := splitNormalizedLines(string(data))
 	if len(lines) == 0 {
 		return nil
 	}
-
-	type matchPos struct {
-		idx int
-		col int
-	}
-	var matches []matchPos
-	for i, line := range lines {
-		loc := re.FindStringIndex(line)
-		if loc != nil {
-			matches = append(matches, matchPos{idx: i, col: loc[0]})
-			if filesOnly {
-				return &grepFileHits{
-					displayPath: displayPath,
-					rootAbs:     rootAbs,
-					absPath:     absPath,
-					isArtifact:  isArtifact,
-					lines: []grepLine{{
-						lineNum:      i + 1,
-						text:         line,
-						isMatch:      true,
-						matchByteCol: loc[0],
-					}},
-				}
-			}
-		}
-	}
+	matches := findGrepMatches(lines, re)
 	if len(matches) == 0 {
 		return nil
 	}
+	if query.filesOnly {
+		m := matches[0]
+		file.lines = []grepLine{{
+			lineNum:      m.idx + 1,
+			text:         lines[m.idx],
+			isMatch:      true,
+			matchByteCol: m.col,
+		}}
+		return &file
+	}
+	file.lines = buildGrepContextLines(lines, matches, query.ctxLines)
+	return &file
+}
 
+func findGrepMatches(lines []string, re *regexp.Regexp) []grepMatchPos {
+	var matches []grepMatchPos
+	for i, line := range lines {
+		if loc := re.FindStringIndex(line); loc != nil {
+			matches = append(matches, grepMatchPos{idx: i, col: loc[0]})
+		}
+	}
+	return matches
+}
+
+func buildGrepContextLines(lines []string, matches []grepMatchPos, ctxLines int) []grepLine {
 	included := make(map[int]grepLine, len(matches)*(1+2*ctxLines))
 	for _, m := range matches {
 		included[m.idx] = grepLine{
@@ -237,37 +268,28 @@ func grepBytesRE2(displayPath, rootAbs, absPath string, isArtifact bool, data []
 			isMatch:      true,
 			matchByteCol: m.col,
 		}
-		lo := max(m.idx-ctxLines, 0)
-		hi := m.idx + ctxLines
-		if hi >= len(lines) {
-			hi = len(lines) - 1
-		}
-		for j := lo; j <= hi; j++ {
-			if existing, ok := included[j]; !ok || !existing.isMatch {
-				if j != m.idx {
-					included[j] = grepLine{
-						lineNum: j + 1,
-						text:    lines[j],
-						isMatch: false,
-					}
-				}
-			}
-		}
 	}
-
+	for _, m := range matches {
+		addGrepContextLines(included, lines, m.idx, ctxLines)
+	}
 	outLines := make([]grepLine, 0, len(included))
 	for _, gl := range included {
 		outLines = append(outLines, gl)
 	}
-	sort.Slice(outLines, func(i, j int) bool {
-		return outLines[i].lineNum < outLines[j].lineNum
-	})
+	slices.SortFunc(outLines, func(a, b grepLine) int { return cmp.Compare(a.lineNum, b.lineNum) })
+	return outLines
+}
 
-	return &grepFileHits{
-		displayPath: displayPath,
-		rootAbs:     rootAbs,
-		absPath:     absPath,
-		isArtifact:  isArtifact,
-		lines:       outLines,
+func addGrepContextLines(included map[int]grepLine, lines []string, matchIdx, ctxLines int) {
+	lo := max(matchIdx-ctxLines, 0)
+	hi := min(matchIdx+ctxLines, len(lines)-1)
+	for j := lo; j <= hi; j++ {
+		if j == matchIdx {
+			continue
+		}
+		if existing, ok := included[j]; ok && existing.isMatch {
+			continue
+		}
+		included[j] = grepLine{lineNum: j + 1, text: lines[j]}
 	}
 }

@@ -71,6 +71,33 @@ type renderRecord struct {
 	fullLines   []int
 }
 
+func lstatEligible(info os.FileInfo, err error) bool {
+	return err == nil && !isSpecialFile(info.Mode()) && !info.IsDir()
+}
+
+func regularFileEligible(info os.FileInfo, err error) bool {
+	return err == nil && !isSpecialFile(info.Mode()) && info.Mode().IsRegular() && info.Size() <= hashline.MaxTaggedFileBytes
+}
+
+func readRootFile(root *os.Root, relOS string) ([]byte, bool) {
+	f, err := root.Open(relOS)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if !regularFileEligible(finfo, err) {
+		return nil, false
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, hashline.MaxTaggedFileBytes+1))
+	if err != nil || int64(len(data)) > hashline.MaxTaggedFileBytes {
+		return nil, false
+	}
+	return data, true
+}
+
 func (e *Engine) readFileForGrepSeed(fh *grepFileHits) renderRecord {
 	rec := renderRecord{hits: fh}
 	if fh.isArtifact || fh.absPath == "" || fh.rootAbs == "" {
@@ -80,9 +107,8 @@ func (e *Engine) readFileForGrepSeed(fh *grepFileHits) renderRecord {
 	if relClean == "" {
 		return rec
 	}
-	// Guard against FIFOs, devices, and sockets before opening.
 	linfo, err := os.Lstat(fh.absPath)
-	if err != nil || isSpecialFile(linfo.Mode()) || linfo.IsDir() {
+	if !lstatEligible(linfo, err) {
 		return rec
 	}
 	root, cleanup, err := e.openRootHandle(fh.rootAbs)
@@ -93,27 +119,16 @@ func (e *Engine) readFileForGrepSeed(fh *grepFileHits) renderRecord {
 
 	relOS := filepath.FromSlash(relClean)
 	rlinfo, err := root.Lstat(relOS)
-	if err != nil || isSpecialFile(rlinfo.Mode()) || rlinfo.IsDir() {
+	if !lstatEligible(rlinfo, err) {
 		return rec
 	}
 	sinfo, err := root.Stat(relOS)
-	if err != nil || isSpecialFile(sinfo.Mode()) || !sinfo.Mode().IsRegular() || sinfo.Size() > hashline.MaxTaggedFileBytes {
+	if !regularFileEligible(sinfo, err) {
 		return rec
 	}
 
-	f, err := root.Open(relOS)
-	if err != nil {
-		return rec
-	}
-	defer f.Close()
-
-	finfo, err := f.Stat()
-	if err != nil || isSpecialFile(finfo.Mode()) || !finfo.Mode().IsRegular() || finfo.Size() > hashline.MaxTaggedFileBytes {
-		return rec
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, hashline.MaxTaggedFileBytes+1))
-	if err != nil || int64(len(data)) > hashline.MaxTaggedFileBytes {
+	data, ok := readRootFile(root, relOS)
+	if !ok {
 		return rec
 	}
 	rec.tag, rec.canSnapshot = hashline.FileHashWithCutoff(data)
@@ -123,87 +138,81 @@ func (e *Engine) readFileForGrepSeed(fh *grepFileHits) renderRecord {
 	return rec
 }
 
-func (e *Engine) formatAndSeedGrepFor(ctx context.Context, files []*grepFileHits, maxBytes int, result GrepResult) GrepResult {
-	entries := make([]PathEntry[*grepFileHits], 0, len(files))
-	for _, fh := range files {
-		entries = append(entries, PathEntry[*grepFileHits]{Path: fh.displayPath, Value: fh})
+type grepFileRenderer struct {
+	e         *Engine
+	maxBytes  int
+	b         strings.Builder
+	truncated bool
+	records   []renderRecord
+}
+
+func (r *grepFileRenderer) appendLine(s string) bool {
+	addLen := len(s)
+	if r.b.Len() > 0 {
+		addLen++
 	}
-	tree := BuildPathTree(entries)
-	records := make([]renderRecord, 0, len(files))
-	var b strings.Builder
-	byteTruncated := false
-	appendLine := func(s string) bool {
-		addLen := len(s)
-		if b.Len() > 0 {
-			addLen++
-		}
-		if maxBytes > 0 && b.Len()+addLen > maxBytes {
-			byteTruncated = true
-			return false
-		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(s)
-		return true
+	if r.maxBytes > 0 && r.b.Len()+addLen > r.maxBytes {
+		r.truncated = true
+		return false
 	}
-
-	WalkPathTree(tree,
-		func(headerDepth int, chainName string) {
-			if byteTruncated {
-				return
-			}
-			if b.Len() > 0 && !appendLine("") {
-				return
-			}
-			appendLine(fmt.Sprintf("%s %s/", strings.Repeat("#", headerDepth), chainName))
-		},
-		func(enclosingDepth int, file PathTreeFile[*grepFileHits]) {
-			if byteTruncated {
-				return
-			}
-			if enclosingDepth == 0 && b.Len() > 0 && !appendLine("") {
-				return
-			}
-			rec := e.readFileForGrepSeed(file.Value)
-			fileHeader := fmt.Sprintf("%s %s", strings.Repeat("#", enclosingDepth+1), file.Name)
-			if rec.tag != "" {
-				fileHeader += "#" + rec.tag
-			}
-			if !appendLine(fileHeader) {
-				return
-			}
-
-			prevLine := 0
-			for _, gl := range rec.hits.lines {
-				if prevLine > 0 && gl.lineNum > prevLine+1 && !appendLine("...") {
-					break
-				}
-				displayText, colTrunc := truncateMatchCentered(gl.text, gl.matchByteCol, GrepMaxLineBytes)
-				if !appendLine(fmt.Sprintf("%d:%s", gl.lineNum, displayText)) {
-					break
-				}
-				if !colTrunc && rec.canSnapshot && e.edits != nil {
-					rec.fullLines = append(rec.fullLines, gl.lineNum)
-				}
-				prevLine = gl.lineNum
-			}
-			records = append(records, rec)
-		},
-	)
-
-	if byteTruncated {
-		result.Truncated = true
-		b.WriteString("\n[...output truncated by byte budget...]")
-	} else if result.Truncated {
-		b.WriteString("\n[...additional matches omitted; refine pattern or increase max_results...]")
+	if r.b.Len() > 0 {
+		r.b.WriteByte('\n')
 	}
+	r.b.WriteString(s)
+	return true
+}
 
-	// Seed EditStore strictly AFTER byte truncation so only surviving non-truncated
-	// lines are marked seen; header-only files receive sentinel [0] so the tag is
-	// registered without marking unseen lines editable.
+func (r *grepFileRenderer) appendFileBody(rec *renderRecord, header string) bool {
+	if !r.appendLine(header) {
+		return false
+	}
+	prevLine := 0
+	for _, gl := range rec.hits.lines {
+		if prevLine > 0 && gl.lineNum > prevLine+1 && !r.appendLine("...") {
+			break
+		}
+		displayText, colTrunc := truncateMatchCentered(gl.text, gl.matchByteCol, GrepMaxLineBytes)
+		if !r.appendLine(fmt.Sprintf("%d:%s", gl.lineNum, displayText)) {
+			break
+		}
+		if !colTrunc && rec.canSnapshot && r.e.edits != nil {
+			rec.fullLines = append(rec.fullLines, gl.lineNum)
+		}
+		prevLine = gl.lineNum
+	}
+	return true
+}
+
+func (r *grepFileRenderer) onDir(headerDepth int, chainName string) {
+	if r.truncated {
+		return
+	}
+	if r.b.Len() > 0 && !r.appendLine("") {
+		return
+	}
+	r.appendLine(fmt.Sprintf("%s %s/", strings.Repeat("#", headerDepth), chainName))
+}
+
+func (r *grepFileRenderer) onFile(enclosingDepth int, file PathTreeFile[*grepFileHits]) {
+	if r.truncated {
+		return
+	}
+	if enclosingDepth == 0 && r.b.Len() > 0 && !r.appendLine("") {
+		return
+	}
+	rec := r.e.readFileForGrepSeed(file.Value)
+	fileHeader := fmt.Sprintf("%s %s", strings.Repeat("#", enclosingDepth+1), file.Name)
+	if rec.tag != "" {
+		fileHeader += "#" + rec.tag
+	}
+	if r.appendFileBody(&rec, fileHeader) {
+		r.records = append(r.records, rec)
+	}
+}
+
+func (e *Engine) seedGrepRecords(ctx context.Context, records []renderRecord) []GrepFileSummary {
 	chatID := chatctx.FromContext(ctx)
-	result.Files = make([]GrepFileSummary, len(records))
+	summaries := make([]GrepFileSummary, len(records))
 	for i := range records {
 		rec := &records[i]
 		fh := rec.hits
@@ -215,11 +224,39 @@ func (e *Engine) formatAndSeedGrepFor(ctx context.Context, files []*grepFileHits
 			e.edits.RecordSnapshotFor(chatID, fh.absPath, rec.fullText, seen)
 			e.edits.RecordSeenLinesFor(chatID, fh.absPath, rec.tag, seen)
 		}
-		result.Files[i] = fh.matchSummary()
+		summaries[i] = fh.matchSummary()
+	}
+	return summaries
+}
+
+func (e *Engine) formatAndSeedGrepFor(ctx context.Context, files []*grepFileHits, maxBytes int, result GrepResult) GrepResult {
+	entries := make([]PathEntry[*grepFileHits], 0, len(files))
+	for _, fh := range files {
+		entries = append(entries, PathEntry[*grepFileHits]{Path: fh.displayPath, Value: fh})
+	}
+	tree := BuildPathTree(entries)
+	r := &grepFileRenderer{
+		e:        e,
+		maxBytes: maxBytes,
+		records:  make([]renderRecord, 0, len(files)),
 	}
 
-	result.Output = b.String()
-	result.FileCount = len(records)
+	WalkPathTree(tree, r.onDir, r.onFile)
+
+	if r.truncated {
+		result.Truncated = true
+		r.b.WriteString("\n[...output truncated by byte budget...]")
+	} else if result.Truncated {
+		r.b.WriteString("\n[...additional matches omitted; refine pattern or increase max_results...]")
+	}
+
+	// Seed EditStore strictly AFTER byte truncation so only surviving non-truncated
+	// lines are marked seen; header-only files receive sentinel [0] so the tag is
+	// registered without marking unseen lines editable.
+	result.Files = e.seedGrepRecords(ctx, r.records)
+
+	result.Output = r.b.String()
+	result.FileCount = len(r.records)
 	return result
 }
 

@@ -152,7 +152,7 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 			if isBinaryBytes(data) {
 				continue
 			}
-			hits := grepBytesRE2(fmt.Sprintf("artifact://%d", id), "", "", true, data, re, req.Context, req.FilesOnly)
+			hits := grepBytesRE2(grepFileHits{displayPath: fmt.Sprintf("artifact://%d", id), isArtifact: true}, data, re, &grepQuery{ctxLines: req.Context, filesOnly: req.FilesOnly})
 			if hits != nil {
 				allHits = append(allHits, hits)
 			}
@@ -198,6 +198,23 @@ type grepGroup struct {
 	allowDefaults map[string]bool
 	baseEnv       []string
 	isSensitive   func(string) bool
+}
+
+func existingGrepTarget(root *os.Root, rootAbs, clean string) (string, os.FileInfo) {
+	abs := rootAbs
+	var info os.FileInfo
+	var err error
+	if clean == "" {
+		info, err = os.Stat(rootAbs)
+	} else {
+		rel := filepath.FromSlash(clean)
+		abs = filepath.Join(rootAbs, rel)
+		info, err = root.Stat(rel)
+	}
+	if err != nil {
+		return "", nil
+	}
+	return abs, info
 }
 
 func (e *Engine) resolveGrepTargets(ctx context.Context, rawTargets []string) (map[string][]string, []string, error) {
