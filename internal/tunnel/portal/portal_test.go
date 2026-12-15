@@ -243,7 +243,12 @@ func TestSelectRelayAvoidFailover(t *testing.T) {
 	}
 
 	// Avoiding sticky relayA must fail over to relayB and persist relayB as sticky.
-	chosen2, err := selectRelayWithAvoid(context.Background(), dir, "", false, []string{relayA.URL, relayB.URL}, []string{relayA.URL}, client)
+	chosen2, err := selectRelayWithAvoid(context.Background(), relayPick{
+		dir:        dir,
+		candidates: []string{relayA.URL, relayB.URL},
+		avoid:      []string{relayA.URL},
+		client:     client,
+	})
 	if err != nil || chosen2 != relayB.URL {
 		t.Fatalf("avoid select = (%q, %v), want %q", chosen2, err, relayB.URL)
 	}
