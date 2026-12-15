@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -341,35 +342,15 @@ func (m *Manager) ExecCommand(ctx context.Context, req ExecRequest) (ExecResult,
 	}
 
 	yield := ClampYieldMS(req.YieldTimeMS, DefaultExecYieldMS)
-	maxTokens := effectiveMaxTokens(req.MaxOutputTokens)
-
+	use := sessionUse{m, sess, effectiveMaxTokens(req.MaxOutputTokens), startTime}
 	exited, waitErr := waitForExitOrYield(ctx, sess.exitedCh, yield)
 	if waitErr != nil {
 		// Caller context canceled before a session_id was returned; terminate cleanly
 		// so the child process does not become orphaned.
 		m.removeSession(sess.id)
-		sess.endUse()
-		sess.terminateAndClose()
-		return ExecResult{}, waitErr
+		defer sess.terminateAndClose()
 	}
-
-	if exited {
-		return m.finalizeExitedSession(sess, maxTokens, startTime), nil
-	}
-
-	// Still running after yield: drain buffered output so far and keep session live.
-	chunk, _ := sess.buf.Drain()
-	sess.endUse()
-
-	outText, truncated := budget.TruncateTokens(chunk, maxTokens)
-	return ExecResult{
-		Output:     outText,
-		Exited:     false,
-		SessionID:  sess.id,
-		Shell:      sess.shellName,
-		DurationMS: time.Since(startTime).Milliseconds(),
-		Truncated:  truncated,
-	}, nil
+	return use.resolveWait(exited, waitErr)
 }
 
 // WriteStdin interacts with a live exec session:
@@ -392,20 +373,12 @@ func (m *Manager) WriteStdin(ctx context.Context, req WriteStdinRequest) (ExecRe
 		return ExecResult{}, err
 	}
 
-	maxTokens := effectiveMaxTokens(req.MaxOutputTokens)
-
-	// If session already exited before this WriteStdin call, drain and finalize cleanly.
+	use := sessionUse{m, sess, effectiveMaxTokens(req.MaxOutputTokens), startTime}
 	if sess.isExited() {
-		if err := ctx.Err(); err != nil {
-			sess.endUse()
-			return ExecResult{}, err
-		}
-		return m.finalizeExitedSession(sess, maxTokens, startTime), nil
+		return use.resolveWait(true, ctx.Err())
 	}
 
 	var yield time.Duration
-	isCtrlC := req.Chars == ctrlCString
-
 	switch {
 	case req.ForceKill:
 		sess.markInterrupted()
@@ -414,66 +387,50 @@ func (m *Manager) WriteStdin(ctx context.Context, req WriteStdinRequest) (ExecRe
 		if req.YieldTimeMS <= 0 && yield < killReapWaitGrace {
 			yield = killReapWaitGrace
 		}
-	case isCtrlC:
+	case req.Chars == ctrlCString:
 		sess.markInterrupted()
 		_ = sess.pg.Interrupt()
-		exited, waitErr := m.waitInterruptAndEscalate(ctx, sess, req.YieldTimeMS)
-		if waitErr != nil {
-			sess.endUse()
-			return ExecResult{}, waitErr
-		}
-		if exited {
-			return m.finalizeExitedSession(sess, maxTokens, startTime), nil
-		}
-		chunk, _ := sess.buf.Drain()
-		sess.endUse()
-		outText, truncated := budget.TruncateTokens(chunk, maxTokens)
-		return ExecResult{
-			Output:     outText,
-			Exited:     false,
-			SessionID:  sess.id,
-			Shell:      sess.shellName,
-			DurationMS: time.Since(startTime).Milliseconds(),
-			Truncated:  truncated,
-		}, nil
+		return use.resolveWait(m.waitInterruptAndEscalate(ctx, sess, req.YieldTimeMS))
 	case req.Chars == "":
 		yield = ClampYieldMS(req.YieldTimeMS, DefaultPollYieldMS)
 	default:
 		if writeErr := sess.writeStdin(ctx, req.Chars); writeErr != nil {
 			// If the process exited concurrently, finalize instead of surfacing EPIPE.
 			exited, waitErr := waitForExitOrYield(ctx, sess.exitedCh, EOFDrainGrace)
-			if waitErr != nil {
-				sess.endUse()
-				return ExecResult{}, waitErr
-			}
-			if exited {
-				return m.finalizeExitedSession(sess, maxTokens, startTime), nil
+			if waitErr != nil || exited {
+				return use.resolveWait(exited, waitErr)
 			}
 			sess.endUse()
 			return ExecResult{}, fmt.Errorf("write stdin to session %d: %w", req.SessionID, writeErr)
 		}
 		yield = ClampYieldMS(req.YieldTimeMS, DefaultWriteYieldMS)
 	}
+	return use.resolveWait(waitForExitOrYield(ctx, sess.exitedCh, yield))
+}
 
-	exited, waitErr := waitForExitOrYield(ctx, sess.exitedCh, yield)
+type sessionUse struct {
+	manager   *Manager
+	sess      *session
+	maxTokens int
+	startTime time.Time
+}
+
+func (u sessionUse) resolveWait(exited bool, waitErr error) (ExecResult, error) {
 	if waitErr != nil {
-		sess.endUse()
+		u.sess.endUse()
 		return ExecResult{}, waitErr
 	}
 	if exited {
-		return m.finalizeExitedSession(sess, maxTokens, startTime), nil
+		return u.manager.finalizeExitedSession(u.sess, u.maxTokens, u.startTime), nil
 	}
-
-	chunk, _ := sess.buf.Drain()
-	sess.endUse()
-
-	outText, truncated := budget.TruncateTokens(chunk, maxTokens)
+	chunk, _ := u.sess.buf.Drain()
+	u.sess.endUse()
+	outText, truncated := budget.TruncateTokens(chunk, u.maxTokens)
 	return ExecResult{
 		Output:     outText,
-		Exited:     false,
-		SessionID:  sess.id,
-		Shell:      sess.shellName,
-		DurationMS: time.Since(startTime).Milliseconds(),
+		SessionID:  u.sess.id,
+		Shell:      u.sess.shellName,
+		DurationMS: time.Since(u.startTime).Milliseconds(),
 		Truncated:  truncated,
 	}, nil
 }
@@ -529,10 +486,9 @@ func (m *Manager) finalizeExitedSession(sess *session, maxTokens int, startTime 
 	if !firstFinalizer {
 		sess.endUse()
 		code := sess.getExitCode()
-		exitCodeCopy := code
 		return ExecResult{
 			Exited:     true,
-			ExitCode:   &exitCodeCopy,
+			ExitCode:   &code,
 			Shell:      sess.shellName,
 			DurationMS: time.Since(startTime).Milliseconds(),
 		}
@@ -549,7 +505,6 @@ func (m *Manager) finalizeExitedSession(sess *session, maxTokens int, startTime 
 	sess.endUse()
 	sess.closeResources()
 
-	exitCodeCopy := code
 	artifactSessionID := fmt.Sprintf("%s-%d", m.artifactPrefix, sess.id)
 	if chatctx.IsExplicitID(sess.ownerChatID) {
 		artifactSessionID = chatctx.StorageKey(sess.ownerChatID)
@@ -577,7 +532,7 @@ func (m *Manager) finalizeExitedSession(sess *session, maxTokens int, startTime 
 	return ExecResult{
 		Output:      outText,
 		Exited:      true,
-		ExitCode:    &exitCodeCopy,
+		ExitCode:    &code,
 		Shell:       sess.shellName,
 		DurationMS:  time.Since(startTime).Milliseconds(),
 		Minimized:   processed.Minimized,
@@ -610,30 +565,23 @@ func (m *Manager) ActiveCountFor(ownerChatID string) int {
 
 // ActiveSessions returns a sorted snapshot of all tracked exec sessions.
 func (m *Manager) ActiveSessions() []SessionInfo {
-	m.mu.Lock()
-	list := make([]*session, 0, len(m.sessions))
-	for _, sess := range m.sessions {
-		list = append(list, sess)
-	}
-	m.mu.Unlock()
-
-	infos := make([]SessionInfo, 0, len(list))
-	for _, sess := range list {
-		infos = append(infos, sess.info())
-	}
-	sort.Slice(infos, func(i, j int) bool {
-		return infos[i].SessionID < infos[j].SessionID
-	})
-	return infos
+	return m.activeSessions(nil)
 }
 
 // ActiveSessionsFor returns a sorted snapshot of tracked exec sessions owned by ownerChatID.
 func (m *Manager) ActiveSessionsFor(ownerChatID string) []SessionInfo {
 	owner := normalizeOwnerChatID(ownerChatID)
+	return m.activeSessions(&owner)
+}
+
+func (m *Manager) activeSessions(owner *string) []SessionInfo {
 	m.mu.Lock()
 	var list []*session
+	if owner == nil {
+		list = make([]*session, 0, len(m.sessions))
+	}
 	for _, sess := range m.sessions {
-		if sess.ownerChatID == owner {
+		if owner == nil || sess.ownerChatID == *owner {
 			list = append(list, sess)
 		}
 	}
@@ -653,44 +601,35 @@ func (m *Manager) ActiveSessionsFor(ownerChatID string) []SessionInfo {
 // in chronological order (oldest to newest). When limit <= 0, all retained entries
 // are returned.
 func (m *Manager) RecentFailedCommands(limit int) []FailedCommand {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.failed) == 0 {
-		return nil
-	}
-	n := len(m.failed)
-	if limit > 0 && limit < n {
-		out := make([]FailedCommand, limit)
-		copy(out, m.failed[n-limit:])
-		return out
-	}
-	out := make([]FailedCommand, n)
-	copy(out, m.failed)
-	return out
+	return m.recentFailedCommands(nil, limit)
 }
 
 // RecentFailedCommandsFor returns up to limit most recent non-zero exit commands
 // owned by ownerChatID in chronological order (oldest to newest).
 func (m *Manager) RecentFailedCommandsFor(ownerChatID string, limit int) []FailedCommand {
 	owner := normalizeOwnerChatID(ownerChatID)
+	return m.recentFailedCommands(&owner, limit)
+}
+
+func (m *Manager) recentFailedCommands(owner *string, limit int) []FailedCommand {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.failed) == 0 {
-		return nil
-	}
-	var filtered []FailedCommand
-	for _, fc := range m.failed {
-		if normalizeOwnerChatID(fc.OwnerChatID) == owner {
-			filtered = append(filtered, fc)
+	entries := m.failed
+	if owner != nil {
+		entries = nil
+		for _, fc := range m.failed {
+			if normalizeOwnerChatID(fc.OwnerChatID) == *owner {
+				entries = append(entries, fc)
+			}
 		}
 	}
-	if len(filtered) == 0 {
-		return nil
+	if limit > 0 && limit < len(entries) {
+		entries = entries[len(entries)-limit:]
 	}
-	if limit > 0 && limit < len(filtered) {
-		return filtered[len(filtered)-limit:]
+	if owner == nil {
+		return slices.Clone(entries)
 	}
-	return filtered
+	return entries
 }
 
 // Close stops the background idle reaper, terminates all live sessions, and releases
@@ -727,7 +666,7 @@ func (m *Manager) reserveSlot() (int, []*session, error) {
 	for len(m.sessions)+m.starting >= m.maxSessions {
 		victim := m.findOldestFinishedLocked()
 		if victim == nil {
-			ids := m.sortedSessionIDsLocked()
+			ids := m.sortedSessionIDsLocked(nil)
 			return 0, evicted, fmt.Errorf("%w (%d): active session_ids=%v; poll or terminate a session via write_stdin", ErrSessionCapFull, m.maxSessions, ids)
 		}
 		delete(m.sessions, victim.id)
@@ -775,7 +714,7 @@ func (m *Manager) acquireSession(id int, ownerChatID string) (*session, error) {
 	}
 	sess, ok := m.sessions[id]
 	if !ok || sess.ownerChatID != ownerChatID {
-		ids := m.sortedSessionIDsForOwnerLocked(ownerChatID)
+		ids := m.sortedSessionIDsLocked(&ownerChatID)
 		if len(ids) == 0 {
 			return nil, fmt.Errorf("%w: %d (no active sessions)", ErrSessionNotFound, id)
 		}
@@ -801,19 +740,10 @@ func (m *Manager) findOldestFinishedLocked() *session {
 	return oldest
 }
 
-func (m *Manager) sortedSessionIDsLocked() []int {
-	ids := make([]int, 0, len(m.sessions))
-	for id := range m.sessions {
-		ids = append(ids, id)
-	}
-	sort.Ints(ids)
-	return ids
-}
-
-func (m *Manager) sortedSessionIDsForOwnerLocked(ownerChatID string) []int {
+func (m *Manager) sortedSessionIDsLocked(owner *string) []int {
 	ids := make([]int, 0, len(m.sessions))
 	for id, sess := range m.sessions {
-		if sess.ownerChatID == ownerChatID {
+		if owner == nil || sess.ownerChatID == *owner {
 			ids = append(ids, id)
 		}
 	}
@@ -1271,17 +1201,17 @@ func exitCodeFromError(err error) int {
 	if err == nil {
 		return 0
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		if code := exitErr.ExitCode(); code >= 0 {
-			return code
-		}
-		if ws, ok := exitErr.Sys().(interface{ Signal() syscall.Signal }); ok {
-			if sig := ws.Signal(); sig > 0 {
-				return 128 + int(sig)
-			}
-		}
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
 		return -1
+	}
+	if code := exitErr.ExitCode(); code >= 0 {
+		return code
+	}
+	if ws, ok := exitErr.Sys().(interface{ Signal() syscall.Signal }); ok {
+		if sig := ws.Signal(); sig > 0 {
+			return 128 + int(sig)
+		}
 	}
 	return -1
 }
@@ -1309,7 +1239,7 @@ func sanitizeArtifactPrefix(prefix string) string {
 }
 
 func summarizeOutput(text string) string {
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
