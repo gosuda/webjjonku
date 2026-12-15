@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"sort"
@@ -215,31 +216,37 @@ type Manager struct {
 	reaperDone chan struct{}
 }
 
-type session struct {
-	id          int
-	ownerChatID string
-	cmdStr      string
-	workdir     string
-	shellName   string
-	rawOnly     bool
-	startedAt   time.Time
-	pg          *platform.ProcessGroup
-	buf         *PendingBuffer
-	stdinW      *os.File
-	pipeR       *os.File
-	sessCancel  context.CancelFunc
-	exitedCh    chan struct{}
-	eofCh       chan struct{}
-	escCancel   chan struct{}
-	escDone     chan struct{}
+type stdinWriter interface {
+	io.WriteCloser
+	SetWriteDeadline(time.Time) error
+}
 
-	mu              sync.Mutex // guards lastActivity, inUse, exited, exitCode, exitedAt, stdinClosed, escStarted, interrupted, finalized
+type session struct {
+	id            int
+	ownerChatID   string
+	cmdStr        string
+	workdir       string
+	shellName     string
+	rawOnly       bool
+	startedAt     time.Time
+	pg            *platform.ProcessGroup
+	buf           *PendingBuffer
+	stdinW        stdinWriter
+	stopStdinCopy func()
+	pipeR         *os.File
+	sessCancel    context.CancelFunc
+	exitedCh      chan struct{}
+	eofCh         chan struct{}
+	escCancel     chan struct{}
+	escDone       chan struct{}
+
+	mu              sync.Mutex
 	lastActivity    time.Time
 	inUse           int
 	exited          bool
 	exitCode        int
 	exitedAt        time.Time
-	stdinClosed     bool
+	stdinErr        error
 	escStarted      bool
 	interrupted     bool
 	finalized       bool
@@ -247,7 +254,7 @@ type session struct {
 	pipeCloseOnce   sync.Once
 	pgCloseOnce     sync.Once
 	escCancelOnce   sync.Once
-	stdinWriteGuard sync.Mutex // serializes writes to stdinW
+	stdinWriteGuard chan struct{}
 }
 
 // New constructs a Manager and starts its background idle reaper goroutine.
@@ -432,7 +439,7 @@ func (m *Manager) WriteStdin(ctx context.Context, req WriteStdinRequest) (ExecRe
 	case req.Chars == "":
 		yield = ClampYieldMS(req.YieldTimeMS, DefaultPollYieldMS)
 	default:
-		if writeErr := sess.writeStdin([]byte(req.Chars)); writeErr != nil {
+		if writeErr := sess.writeStdin(ctx, req.Chars); writeErr != nil {
 			// If the process exited concurrently, finalize instead of surfacing EPIPE.
 			exited, waitErr := waitForExitOrYield(ctx, sess.exitedCh, EOFDrainGrace)
 			if waitErr != nil {
@@ -1078,17 +1085,70 @@ func (s *session) info() SessionInfo {
 	return info
 }
 
-func (s *session) writeStdin(data []byte) error {
-	s.stdinWriteGuard.Lock()
-	defer s.stdinWriteGuard.Unlock()
+func (s *session) initStdinWriter() error {
+	s.stdinWriteGuard = make(chan struct{}, 1)
+	if err := s.stdinW.SetWriteDeadline(time.Time{}); !errors.Is(err, os.ErrNoDeadline) {
+		return err
+	}
 
+	pipe := s.stdinW
+	reader, writer := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = reader.Close() }()
+		if _, err := io.Copy(pipe, reader); err != nil {
+			s.mu.Lock()
+			s.stdinErr = err
+			s.mu.Unlock()
+		}
+	}()
+	s.stdinW = writer
+	s.stopStdinCopy = func() {
+		_ = pipe.Close()
+		<-done
+	}
+	return nil
+}
+
+func (s *session) writeStdin(ctx context.Context, data string) error {
 	s.mu.Lock()
-	closed := s.stdinClosed
+	if s.stdinWriteGuard == nil && s.stdinErr == nil {
+		s.stdinErr = s.initStdinWriter()
+	}
+	guard, stdinErr := s.stdinWriteGuard, s.stdinErr
 	s.mu.Unlock()
-	if closed {
+	if stdinErr != nil {
+		return stdinErr
+	}
+
+	select {
+	case guard <- struct{}{}:
+		defer func() { <-guard }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.exitedCh:
 		return io.ErrClosedPipe
 	}
-	_, err := s.stdinW.Write(data)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if ctx.Done() == nil {
+		_, err := io.WriteString(s.stdinW, data)
+		return err
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.stdinW.SetWriteDeadline(time.Now())
+		close(done)
+	})
+	_, err := io.WriteString(s.stdinW, data)
+	if !stop() {
+		<-done
+		_ = s.stdinW.SetWriteDeadline(time.Time{})
+		return ctx.Err()
+	}
 	return err
 }
 
@@ -1131,7 +1191,7 @@ func (s *session) closeResources() {
 	})
 	s.mu.Lock()
 	escDone := s.escDone
-	s.stdinClosed = true
+	s.stdinErr = io.ErrClosedPipe
 	s.mu.Unlock()
 
 	if escDone != nil {
@@ -1140,6 +1200,9 @@ func (s *session) closeResources() {
 
 	s.stdinCloseOnce.Do(func() {
 		_ = s.stdinW.Close()
+		if s.stopStdinCopy != nil {
+			s.stopStdinCopy()
+		}
 	})
 	s.pipeCloseOnce.Do(func() {
 		_ = s.pipeR.Close()
