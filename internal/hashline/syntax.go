@@ -171,13 +171,17 @@ func isGoBlockNode(n ast.Node) bool {
 }
 
 func resolveMarkdownBlock(lines []string, startLine int) (int, error) {
-	level := markdownHeadingLevel(lines[startLine-1])
+	var scanner markdownScanner
+	var level int
+	for _, line := range lines[:startLine] {
+		level = scanner.scanHeading(line)
+	}
 	if level == 0 {
 		return 0, fmt.Errorf("line %d is not a Markdown heading; use concrete PUT N.=M: range", startLine)
 	}
 	end := len(lines)
 	for i := startLine; i < len(lines); i++ {
-		nextLevel := markdownHeadingLevel(lines[i])
+		nextLevel := scanner.scanHeading(lines[i])
 		if nextLevel > 0 && nextLevel <= level {
 			end = i
 			for end > startLine && strings.TrimSpace(lines[end-1]) == "" {
@@ -187,6 +191,38 @@ func resolveMarkdownBlock(lines []string, startLine int) (int, error) {
 		}
 	}
 	return end, nil
+}
+
+type markdownScanner struct {
+	fence string
+}
+
+func (s *markdownScanner) scanHeading(line string) int {
+	body := strings.TrimLeft(line, " ")
+	if len(line)-len(body) <= 3 && (strings.HasPrefix(body, "```") || strings.HasPrefix(body, "~~~")) {
+		s.scanFence(body)
+		return 0
+	}
+	if s.fence != "" {
+		return 0
+	}
+	return markdownHeadingLevel(body)
+}
+
+func (s *markdownScanner) scanFence(body string) {
+	n := 3
+	for n < len(body) && body[n] == body[0] {
+		n++
+	}
+	if s.fence != "" {
+		if strings.HasPrefix(body[:n], s.fence) && strings.Trim(body[n:], " \t") == "" {
+			s.fence = ""
+		}
+		return
+	}
+	if body[0] == '~' || !strings.Contains(body[n:], "`") {
+		s.fence = body[:n]
+	}
 }
 
 func markdownHeadingLevel(line string) int {
@@ -578,9 +614,10 @@ func enclosingMarkdownConstructs(lines []string, lineNum int) []ConstructFrame {
 		frame ConstructFrame
 	}
 	var stack []headingFrame
+	var scanner markdownScanner
 
 	for i := 0; i < lineNum && i < len(lines); i++ {
-		lvl := markdownHeadingLevel(lines[i])
+		lvl := scanner.scanHeading(lines[i])
 		if lvl == 0 {
 			continue
 		}

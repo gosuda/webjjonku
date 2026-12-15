@@ -376,7 +376,7 @@ func (p *Pool) collectDiagnostics(ctx context.Context, root, absPath, content st
 	degraded := true
 	if c, langID := p.getOrStartForFile(ctx, root, absPath); c != nil {
 		serverName = c.spec.Name
-		uri, beforeSeq, err := c.syncDocument(absPath, langID, content, true)
+		uri, beforeSeq, err := c.syncDocumentContext(ctx, documentSync{path: absPath, langID: langID, content: content, save: true})
 		if err == nil {
 			lspDiags = c.waitDiagnostics(ctx, absPath, uri, beforeSeq, p.diagTimeout, p.diagSettle)
 			degraded = false
@@ -413,7 +413,7 @@ func (p *Pool) syncForRequest(ctx context.Context, root, absPath, content string
 	if c == nil {
 		return nil, ""
 	}
-	uri, _, err := c.syncDocument(absPath, langID, content, false)
+	uri, _, err := c.syncDocumentContext(ctx, documentSync{path: absPath, langID: langID, content: content})
 	if err != nil {
 		return nil, ""
 	}

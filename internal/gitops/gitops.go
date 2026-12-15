@@ -416,8 +416,8 @@ func mergeEnv(base, overrides []string) []string {
 }
 
 func validateRepoDir(repoDir string) (string, error) {
-	cleaned := StripWindowsVerbatimPrefix(strings.TrimSpace(repoDir))
-	if cleaned == "" {
+	cleaned := StripWindowsVerbatimPrefix(repoDir)
+	if strings.TrimSpace(cleaned) == "" {
 		return "", ErrEmptyRepoDir
 	}
 	if strings.ContainsRune(cleaned, 0) {

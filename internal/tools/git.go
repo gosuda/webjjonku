@@ -276,6 +276,7 @@ func handleShowDiff(deps *Deps) func(ctx context.Context, rawArgs json.RawMessag
 			diffSessionID = chatctx.StorageKey(chatID)
 		}
 		gitCtx := gitops.ContextWithEnv(ctx, deps.Workspace.EnvForPath(workdir))
+		meta := GitLiveMeta{RepoRoot: workdir, PathFilter: targetPath, Since: args.Since}
 		diffRes, err := deps.Checkpoints.ShowDiff(gitCtx, workdir, gitops.ShowDiffRequest{
 			Since:        args.Since,
 			Advance:      args.Advance,
@@ -284,12 +285,13 @@ func handleShowDiff(deps *Deps) func(ctx context.Context, rawArgs json.RawMessag
 			SessionID:    diffSessionID,
 		})
 		if err != nil {
-			return ToolOutcome{IsError: true, Text: fmt.Sprintf("show diff failed: %v", err)}
+			return ToolOutcome{IsError: true, Text: fmt.Sprintf("show diff failed: %v", err), LiveMeta: meta}
 		}
+		meta.Since = diffRes.Since
 		return ToolOutcome{
 			Text:       diffRes.Text,
 			Structured: diffRes,
-			LiveMeta:   GitLiveMeta{RepoRoot: workdir, Since: diffRes.Since},
+			LiveMeta:   meta,
 		}
 	}
 }

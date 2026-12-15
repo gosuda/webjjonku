@@ -3,7 +3,6 @@ package lsp
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -38,12 +37,14 @@ type client struct {
 	conn       *rpcConn
 	procCancel context.CancelFunc
 	exitCh     chan struct{}
+	reqTimeout time.Duration
+	stopWG     sync.WaitGroup
 	closing    atomic.Bool
 	closeOnce  sync.Once
 	closeErr   error
 
-	syncMu           sync.Mutex // serializes syncDocument didOpen/didChange/didSave wire order
-	mu               sync.Mutex // guards docs, diags, supportsPullDiag
+	syncing          chan struct{}
+	mu               sync.Mutex
 	docs             map[string]*openDoc
 	diags            map[string]*diagState
 	supportsPullDiag bool
@@ -115,6 +116,7 @@ func (opts startOptions) startProcess() (*client, error) {
 		cmd:        cmd,
 		pg:         pg,
 		procCancel: procCancel,
+		reqTimeout: opts.reqTimeout,
 		exitCh:     make(chan struct{}),
 		docs:       make(map[string]*openDoc),
 		diags:      make(map[string]*diagState),
@@ -127,6 +129,7 @@ func (opts startOptions) startProcess() (*client, error) {
 	}()
 
 	c.conn = newRPCConn(pr, stdin, c.handleNotification, c.handleServerRequest)
+	c.stopWG.Go(c.stopProcess)
 	return c, nil
 }
 
@@ -149,7 +152,7 @@ func (c *client) initialize(ctx context.Context) error {
 		c.mu.Unlock()
 	}
 
-	if err := c.conn.Notify("initialized", map[string]any{}); err != nil {
+	if err := c.conn.notify(ctx, "initialized", map[string]any{}); err != nil {
 		return fmt.Errorf("lsp initialized %s: %w", c.spec.Name, err)
 	}
 	return nil
@@ -335,80 +338,89 @@ func (c *client) status() ServerStatus {
 	}
 }
 
-// syncDocument opens or updates absPath in the LSP server and optionally sends didSave.
-// It returns the canonical document URI and the diagnostic sequence counter captured before sending.
-func (c *client) syncDocument(absPath, langID, content string, sendSave bool) (string, uint64, error) {
-	c.syncMu.Lock()
-	defer c.syncMu.Unlock()
+type documentSync struct {
+	path, langID, content string
+	save                  bool
+}
 
-	if !c.isAlive() {
-		return "", 0, errors.New("lsp client is closed")
+func (c *client) syncDocument(absPath, langID, content string, sendSave bool) (string, uint64, error) {
+	return c.syncDocumentContext(context.Background(), documentSync{path: absPath, langID: langID, content: content, save: sendSave})
+}
+
+func (c *client) syncDocumentContext(ctx context.Context, change documentSync) (string, uint64, error) {
+	timeout := c.reqTimeout
+	if timeout <= 0 {
+		timeout = defaultRequestTimeout
 	}
-	uri := PathToURI(absPath)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	c.mu.Lock()
-	beforeSeq := c.ensureDiagStateLocked(uri).seq
-	doc, exists := c.docs[uri]
-	if !exists {
-		doc = &openDoc{
-			version: 1,
-			content: content,
-			langID:  langID,
-		}
-		c.docs[uri] = doc
-		c.mu.Unlock()
-
-		openParams := map[string]any{
-			"textDocument": map[string]any{
-				"uri":        uri,
-				"languageId": langID,
-				"version":    1,
-				"text":       content,
-			},
-		}
-		if err := c.conn.Notify("textDocument/didOpen", openParams); err != nil {
-			c.mu.Lock()
-			delete(c.docs, uri)
-			c.mu.Unlock()
-			return uri, beforeSeq, err
-		}
-	} else {
-		changed := doc.content != content
-		if changed || sendSave {
-			doc.version++
-			doc.content = content
-			ver := doc.version
-			c.mu.Unlock()
-
-			changeParams := map[string]any{
-				"textDocument": map[string]any{
-					"uri":     uri,
-					"version": ver,
-				},
-				"contentChanges": []map[string]any{
-					{"text": content},
-				},
-			}
-			if err := c.conn.Notify("textDocument/didChange", changeParams); err != nil {
-				return uri, beforeSeq, err
-			}
-		} else {
-			c.mu.Unlock()
-		}
+	if c.syncing == nil {
+		c.syncing = make(chan struct{}, 1)
 	}
+	c.mu.Unlock()
+	select {
+	case c.syncing <- struct{}{}:
+		defer func() { <-c.syncing }()
+	case <-ctx.Done():
+		return "", 0, ctx.Err()
+	case <-c.conn.done:
+		return "", 0, errRPCClosed
+	}
+	if !c.isAlive() {
+		return "", 0, errRPCClosed
+	}
+	uri := PathToURI(change.path)
+	c.mu.Lock()
+	beforeSeq := c.ensureDiagStateLocked(uri).seq
+	c.mu.Unlock()
 
-	if sendSave {
+	if err := c.updateDocument(ctx, uri, change); err != nil {
+		return uri, beforeSeq, err
+	}
+	if change.save {
 		saveParams := map[string]any{
-			"textDocument": map[string]any{
-				"uri": uri,
-			},
-			"text": content,
+			"textDocument": map[string]any{"uri": uri},
+			"text":         change.content,
 		}
-		if err := c.conn.Notify("textDocument/didSave", saveParams); err != nil {
+		if err := c.conn.notify(ctx, "textDocument/didSave", saveParams); err != nil {
 			return uri, beforeSeq, err
 		}
 	}
 	return uri, beforeSeq, nil
+}
+
+func (c *client) updateDocument(ctx context.Context, uri string, change documentSync) error {
+	doc := c.docs[uri]
+	if doc == nil {
+		openParams := map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": change.langID,
+				"version":    1,
+				"text":       change.content,
+			},
+		}
+		if err := c.conn.notify(ctx, "textDocument/didOpen", openParams); err != nil {
+			return err
+		}
+		c.docs[uri] = &openDoc{version: 1, content: change.content, langID: change.langID}
+		return nil
+	}
+	if doc.content == change.content && !change.save {
+		return nil
+	}
+	changeParams := map[string]any{
+		"textDocument":   map[string]any{"uri": uri, "version": doc.version + 1},
+		"contentChanges": []map[string]any{{"text": change.content}},
+	}
+	if err := c.conn.notify(ctx, "textDocument/didChange", changeParams); err != nil {
+		return err
+	}
+	doc.version++
+	doc.content = change.content
+	return nil
 }
 
 func (c *client) waitDiagnostics(ctx context.Context, absPath, uri string, afterSeq uint64, timeout, settle time.Duration) []Diagnostic {
@@ -541,60 +553,40 @@ func (c *client) Close() error {
 
 func (c *client) closeClient() {
 	c.closing.Store(true)
-	c.shutdownConn()
-	c.stopProcess()
-	if c.procCancel != nil {
-		c.procCancel()
-	}
-	c.waitForExit(500 * time.Millisecond)
-	c.finishConn()
-}
-
-func (c *client) shutdownConn() {
 	if c.conn == nil {
 		return
 	}
 	shutCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	_ = c.conn.Call(shutCtx, "shutdown", nil, nil)
 	cancel()
-	_ = c.conn.Notify("exit", nil)
+	exitCtx, cancelExit := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	_ = c.conn.notify(exitCtx, "exit", nil)
+	cancelExit()
 	_ = c.conn.Close()
+	c.stopWG.Wait()
 }
 
 func (c *client) stopProcess() {
-	if c.pg == nil {
-		return
-	}
 	select {
 	case <-c.exitCh:
-	case <-time.After(150 * time.Millisecond):
-		c.closeErr = c.pg.Kill()
-	}
-	_ = c.pg.Close()
-}
-
-func (c *client) waitForExit(d time.Duration) {
-	select {
-	case <-c.exitCh:
-	case <-time.After(d):
-	}
-}
-
-func (c *client) finishConn() {
-	if c.conn == nil {
-		return
-	}
-	select {
 	case <-c.conn.done:
-	case <-time.After(500 * time.Millisecond):
-		_ = c.conn.closeReader()
 		select {
-		case <-c.conn.done:
-		case <-time.After(200 * time.Millisecond):
+		case <-c.exitCh:
+		case <-time.After(150 * time.Millisecond):
+			c.closeErr = c.pg.Kill()
 		}
 	}
-	_ = c.conn.closeReader()
-	c.conn.handlerWG.Wait()
+	_ = c.pg.Close()
+	c.procCancel()
+	select {
+	case <-c.exitCh:
+	case <-time.After(500 * time.Millisecond):
+	}
+	select {
+	case <-c.conn.readDone:
+	case <-time.After(500 * time.Millisecond):
+		_ = c.conn.Close()
+	}
 }
 
 func canonicalDocURI(rawURI string) string {

@@ -75,8 +75,7 @@ func newLiveRenderer(out io.Writer, baseDir string, verbose bool, colorOverride 
 	}
 }
 
-func resolveRenderBaseDir(dir string) string {
-	d := strings.TrimSpace(dir)
+func resolveRenderBaseDir(d string) string {
 	if d == "" {
 		if wd, err := os.Getwd(); err == nil {
 			d = wd
@@ -109,7 +108,6 @@ func detectTerminalColor(w io.Writer) bool {
 // formatRelativePath converts an absolute target path into a slash-separated path
 // relative to baseDir (either an inner relative path or ../... for siblings).
 func formatRelativePath(baseDir, target string) string {
-	target = strings.TrimSpace(target)
 	if target == "" {
 		return ""
 	}

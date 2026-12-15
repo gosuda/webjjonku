@@ -25,26 +25,25 @@ import (
 
 // Deps holds all injected dependencies for native tools.
 type Deps struct {
-	Config                func() *config.Config
-	Workspace             *workspace.Manager
-	Edits                 *hashline.EditStore
-	Search                func() *search.Engine
-	LSP                   *lsp.Pool
-	Exec                  *execmgr.Manager
-	Checkpoints           *gitops.CheckpointManager
-	Memory                *memory.Store
-	Skills                *skills.Registry
-	Artifacts             func() *artifact.Store
-	Guard                 *loopguard.Guard
-	GuardFor              func(context.Context) *loopguard.Guard
-	InvalidateReadCache   func(canonicalPath string)
-	Vault                 *secretshield.Vault
-	SnapCompact           *snapcompact.Engine
-	SnapDir               func(activeRoot string) string
-	OnWorkspaceSwitch     func(ctx context.Context, newRoot string)
-	OnChatWorkspaceSwitch func(ctx context.Context, chatID, newRoot string)
-	DeferLSPToMiddleware  bool
-	Now                   func() time.Time
+	Config               func() *config.Config
+	Workspace            *workspace.Manager
+	Edits                *hashline.EditStore
+	Search               func() *search.Engine
+	LSP                  *lsp.Pool
+	Exec                 *execmgr.Manager
+	Checkpoints          *gitops.CheckpointManager
+	Memory               *memory.Store
+	Skills               *skills.Registry
+	Artifacts            func() *artifact.Store
+	Guard                *loopguard.Guard
+	GuardFor             func(context.Context) *loopguard.Guard
+	InvalidateReadCache  func(canonicalPath string)
+	Vault                *secretshield.Vault
+	SnapCompact          *snapcompact.Engine
+	SnapDir              func(activeRoot string) string
+	OnWorkspaceSwitch    func(ctx context.Context, newRoot string)
+	DeferLSPToMiddleware bool
+	Now                  func() time.Time
 }
 
 // ModifiedFile represents a file modified by a tool execution.
@@ -76,12 +75,13 @@ type ExecLiveMeta struct {
 
 // GitLiveMeta holds internal live-log metadata for git tools.
 type GitLiveMeta struct {
-	RepoRoot string
-	Paths    []string
-	Remote   string
-	Branch   string
-	Since    string
-	Count    int
+	RepoRoot   string
+	PathFilter string
+	Paths      []string
+	Remote     string
+	Branch     string
+	Since      string
+	Count      int
 }
 
 // LSPLiveMeta holds internal live-log metadata for lsp calls.

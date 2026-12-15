@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"container/list"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"github.com/rs/zerolog"
 
 	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/loopguard"
@@ -56,6 +58,8 @@ type SessionStore struct {
 	configDir    string
 	now          func() time.Time
 	defaultGuard *loopguard.Guard
+	logger       zerolog.Logger
+	unlock       func(*flock.Flock) error
 
 	mu       sync.Mutex // guards sessions, order
 	sessions map[string]*chatSessionEntry
@@ -77,6 +81,8 @@ func NewSessionStore(configDir string, defaultGuard *loopguard.Guard, nowFn func
 		configDir:    strings.TrimSpace(configDir),
 		now:          nowFn,
 		defaultGuard: defaultGuard,
+		logger:       zerolog.New(os.Stderr),
+		unlock:       (*flock.Flock).Unlock,
 		sessions:     make(map[string]*chatSessionEntry),
 		order:        list.New(),
 		lockSeed:     maphash.MakeSeed(),
@@ -93,7 +99,7 @@ func (s *SessionStore) GuardFor(chatID string) *loopguard.Guard {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.touchLocked(chatID).guard
+	return s.touchLocked(chatID, s.now()).guard
 }
 
 func (s *SessionStore) TouchAndHydrate(chatID string, ws *workspace.Manager) {
@@ -101,7 +107,7 @@ func (s *SessionStore) TouchAndHydrate(chatID string, ws *workspace.Manager) {
 		return
 	}
 	s.mu.Lock()
-	s.touchLocked(chatID)
+	s.touchLocked(chatID, s.now())
 	s.mu.Unlock()
 
 	if ws == nil || s.configDir == "" || ws.RefreshCachedChatRoot(chatID) {
@@ -119,22 +125,43 @@ func (s *SessionStore) TouchAndHydrate(chatID string, ws *workspace.Manager) {
 	}
 }
 
-// SaveActiveRoot persists chatID's active workspace root atomically on disk so it
-// survives in-memory LRU eviction and Hub restarts.
-func (s *SessionStore) SaveActiveRoot(chatID, activeRoot string) {
+// SaveActiveRoot prepares the session record before publish validates and binds the selection.
+func (s *SessionStore) SaveActiveRoot(ctx context.Context, chatID, activeRoot string, publish func(commit func() error) error) error {
 	if s == nil || !chatctx.IsExplicitID(chatID) || s.configDir == "" {
-		return
+		return publish(nil)
+	}
+	updated := s.now()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	s.mu.Lock()
-	s.touchLocked(chatID)
+	s.touchLocked(chatID, updated)
 	s.mu.Unlock()
 
-	rec := persistedChatSession{
-		ChatID:     chatID,
-		ActiveRoot: strings.TrimSpace(activeRoot),
-		UpdatedAt:  s.now().UTC(),
+	dir, filePath, lockPath := s.sessionPaths(chatID)
+	fl, err := lockSession(ctx, dir, lockPath)
+	if err != nil {
+		return err
 	}
-	_ = s.savePersisted(chatID, rec)
+	rec := persistedChatSession{ChatID: chatID, ActiveRoot: activeRoot, UpdatedAt: updated.UTC()}
+	tmp, err := stageSessionFile(dir, rec)
+	if err == nil {
+		pm := s.pathMutex(lockPath)
+		pm.Lock()
+		err = publish(func() error { return os.Rename(tmp, filePath) })
+		pm.Unlock()
+		if err != nil {
+			err = errors.Join(err, os.Remove(tmp))
+		}
+	}
+	if unlockErr := s.unlock(fl); unlockErr != nil {
+		s.logger.Warn().Err(unlockErr).Msg("release chat session lock")
+	}
+	if err != nil {
+		return fmt.Errorf("save active workspace %q: %w", activeRoot, err)
+	}
+	s.pruneStaleDiskSessions(dir)
+	return nil
 }
 
 // RecentActiveExplicitCount returns how many distinct explicit chats were active
@@ -181,8 +208,7 @@ func (s *SessionStore) InvalidatePathAll(canonicalPath string) {
 	}
 }
 
-func (s *SessionStore) touchLocked(chatID string) *chatSessionEntry {
-	now := s.now()
+func (s *SessionStore) touchLocked(chatID string, now time.Time) *chatSessionEntry {
 	if entry, ok := s.sessions[chatID]; ok {
 		entry.lastSeen = now
 		s.order.MoveToFront(entry.elem)
@@ -230,37 +256,21 @@ func loadPersistedRoot(filePath string) (string, bool) {
 	return rec.ActiveRoot, true
 }
 
-func (s *SessionStore) savePersisted(chatID string, rec persistedChatSession) error {
-	dir, filePath, lockPath := s.sessionPaths(chatID)
-	pm := s.pathMutex(lockPath)
-	pm.Lock()
-	defer pm.Unlock()
-
+func lockSession(ctx context.Context, dir, lockPath string) (*flock.Flock, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return nil, fmt.Errorf("create chat directory: %w", err)
 	}
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(dir, 0o700)
 	}
-
 	fl := flock.New(lockPath)
-	if err := fl.Lock(); err != nil {
-		return fmt.Errorf("acquire session lock %s: %w", lockPath, err)
+	if _, err := fl.TryLockContext(ctx, 10*time.Millisecond); err != nil {
+		return nil, fmt.Errorf("acquire session lock %s: %w", lockPath, err)
 	}
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(lockPath, 0o600)
 	}
-
-	encoded, err := json.MarshalIndent(rec, "", "  ")
-	if err == nil {
-		encoded = append(encoded, '\n')
-		err = writeSessionFileAtomic(filePath, encoded)
-	}
-	if err == nil {
-		s.pruneStaleDiskSessions(dir)
-	}
-	unlockErr := fl.Unlock()
-	return errors.Join(err, unlockErr)
+	return fl, nil
 }
 
 func (s *SessionStore) pruneStaleDiskSessions(dir string) {
@@ -278,43 +288,43 @@ func (s *SessionStore) pruneStaleDiskSessions(dir string) {
 			continue
 		}
 		if info.ModTime().Before(cutoff) {
-			base := strings.TrimSuffix(entry.Name(), ".json")
-			_ = os.Remove(filepath.Join(dir, entry.Name()))
-			_ = os.Remove(filepath.Join(dir, base+".lock"))
+			if err := pruneExpiredSession(filepath.Join(dir, entry.Name()), cutoff); err != nil && !errors.Is(err, os.ErrNotExist) {
+				s.logger.Warn().Err(err).Msg("prune expired chat session")
+			}
 		}
 	}
 }
 
-func writeSessionFileAtomic(target string, data []byte) error {
-	dir := filepath.Dir(target)
+func pruneExpiredSession(path string, cutoff time.Time) (err error) {
+	fl := flock.New(strings.TrimSuffix(path, ".json") + ".lock")
+	if ok, lockErr := fl.TryLock(); lockErr != nil || !ok {
+		return lockErr
+	}
+	defer func() { err = errors.Join(err, fl.Unlock()) }()
+	info, err := os.Stat(path)
+	if err != nil || !info.ModTime().Before(cutoff) {
+		return err
+	}
+	return os.Remove(path)
+}
+
+func stageSessionFile(dir string, rec persistedChatSession) (string, error) {
+	encoded, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return "", err
+	}
 	tmp, err := os.CreateTemp(dir, ".chat-tmp-*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+	if err = tmp.Chmod(0o600); err == nil {
+		_, err = tmp.Write(append(encoded, '\n'))
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+	if err == nil {
+		err = tmp.Sync()
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return "", errors.Join(err, os.Remove(tmp.Name()))
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return tmp.Name(), nil
 }

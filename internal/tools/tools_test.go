@@ -499,16 +499,16 @@ func assertGitPathsBlocked(t *testing.T, h *testHarness) {
 		t.Fatalf("expected write_file to .git/config to fail when allowShell=false")
 	}
 	fio := newConfinedFileIOFor(h.ws, chatctx.DefaultID, false)
-	if err := fio.WriteFileAtomic(".git/hooks/pre-commit", []byte("#!/bin/sh\n")); err == nil {
+	if _, err := fio.WriteFileAtomic(".git/hooks/pre-commit", []byte("#!/bin/sh\n"), nil); err == nil {
 		t.Errorf("confinedFileIO.WriteFileAtomic should block .git/hooks under allowShell=false")
 	}
-	if err := fio.RemoveFile(".git/config"); err == nil {
+	if _, err := fio.RemoveFile(".git/config"); err == nil {
 		t.Errorf("confinedFileIO.RemoveFile should block .git/config under allowShell=false")
 	}
 	if err := fio.RenameFile("src/hello.go", ".git/hooks/post-checkout"); err == nil {
 		t.Errorf("confinedFileIO.RenameFile should block .git/hooks destination under allowShell=false")
 	}
-	if _, err := fio.ReadFile("../outside.txt"); err == nil {
+	if _, _, err := fio.ReadFile("../outside.txt"); err == nil {
 		t.Errorf("confinedFileIO.ReadFile should reject path outside workspace")
 	}
 	h.cfg.AllowShell = true

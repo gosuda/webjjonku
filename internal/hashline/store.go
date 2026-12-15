@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -45,9 +46,13 @@ type ApplyOptions struct {
 // plug in workspace-confined roots (*os.Root) or in-memory test fakes.
 type FileIO interface {
 	ResolveCanonical(path string) (string, error)
-	ReadFile(canonical string) ([]byte, error)
-	WriteFileAtomic(canonical string, data []byte) error
-	RemoveFile(canonical string) error
+	// ReadFile returns bytes and permissions from the same open file.
+	ReadFile(canonical string) ([]byte, os.FileMode, error)
+	// WriteFileAtomic returns the installed permissions. A nil perm preserves
+	// existing permissions or uses the creation default; otherwise it is exact.
+	WriteFileAtomic(canonical string, data []byte, perm *os.FileMode) (os.FileMode, error)
+	// RemoveFile returns the permissions of the removed file.
+	RemoveFile(canonical string) (os.FileMode, error)
 	RenameFile(oldCanonical, newCanonical string) error
 }
 
@@ -75,26 +80,43 @@ func (o *OSFileIO) ResolveCanonical(path string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
-// ReadFile reads the entire file at canonical.
-func (o *OSFileIO) ReadFile(canonical string) ([]byte, error) {
-	return os.ReadFile(canonical)
+// ReadFile reads the contents and permissions of canonical.
+func (o *OSFileIO) ReadFile(canonical string) ([]byte, os.FileMode, error) {
+	f, err := os.Open(canonical)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	data, err := io.ReadAll(f)
+	return data, info.Mode().Perm(), err
 }
 
-// WriteFileAtomic writes data to a temporary file in the same directory, syncs
-// it, and atomically renames it over canonical.
-func (o *OSFileIO) WriteFileAtomic(canonical string, data []byte) error {
+// WriteFileAtomic installs the contents and permissions together by rename.
+func (o *OSFileIO) WriteFileAtomic(canonical string, data []byte, perm *os.FileMode) (os.FileMode, error) {
+	mode := os.FileMode(0o644)
+	if perm != nil {
+		mode = perm.Perm()
+	} else if info, err := os.Stat(canonical); err == nil {
+		mode = info.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	return writeAtomic(canonical, data, mode)
+}
+
+func writeAtomic(canonical string, data []byte, mode os.FileMode) (os.FileMode, error) {
 	dir := filepath.Dir(canonical)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("creating directory %q: %w", dir, err)
-	}
-	mode := os.FileMode(0o644)
-	if info, err := os.Stat(canonical); err == nil {
-		mode = info.Mode().Perm()
+		return 0, fmt.Errorf("creating directory %q: %w", dir, err)
 	}
 
 	tmp, err := os.CreateTemp(dir, ".hashline-tmp-*")
 	if err != nil {
-		return fmt.Errorf("creating temp file in %q: %w", dir, err)
+		return 0, fmt.Errorf("creating temp file in %q: %w", dir, err)
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -106,29 +128,38 @@ func (o *OSFileIO) WriteFileAtomic(canonical string, data []byte) error {
 
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("writing temp file %q: %w", tmpName, err)
+		return 0, fmt.Errorf("writing temp file %q: %w", tmpName, err)
 	}
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file %q: %w", tmpName, err)
+		return 0, fmt.Errorf("chmod temp file %q: %w", tmpName, err)
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return 0, fmt.Errorf("stat temp file %q: %w", tmpName, err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("syncing temp file %q: %w", tmpName, err)
+		return 0, fmt.Errorf("syncing temp file %q: %w", tmpName, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("closing temp file %q: %w", tmpName, err)
+		return 0, fmt.Errorf("closing temp file %q: %w", tmpName, err)
 	}
 	if err := os.Rename(tmpName, canonical); err != nil {
-		return fmt.Errorf("renaming %q to %q: %w", tmpName, canonical, err)
+		return 0, fmt.Errorf("renaming %q to %q: %w", tmpName, canonical, err)
 	}
 	cleanup = false
-	return nil
+	return info.Mode().Perm(), nil
 }
 
-// RemoveFile deletes canonical from disk.
-func (o *OSFileIO) RemoveFile(canonical string) error {
-	return os.Remove(canonical)
+// RemoveFile deletes canonical and returns its prior permissions.
+func (o *OSFileIO) RemoveFile(canonical string) (os.FileMode, error) {
+	info, err := os.Stat(canonical)
+	if err != nil {
+		return 0, err
+	}
+	return info.Mode().Perm(), os.Remove(canonical)
 }
 
 // RenameFile renames oldCanonical to newCanonical, creating parent directories if needed.

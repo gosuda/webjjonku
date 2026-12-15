@@ -74,9 +74,17 @@ type ResolvedPath struct {
 // WorktreeCreator creates an isolated detached worktree for rootPath and returns its path.
 type WorktreeCreator func(ctx context.Context, rootPath string) (string, error)
 
+// WorktreePreparer returns a new checkout and an optional abort function owned by its creator.
+type WorktreePreparer func(ctx context.Context, rootPath string) (path string, abort func() error, err error)
+
+// ChatRootSaver stages a record and calls publish with only its atomic commit.
+// Once publish succeeds the selection is committed, even if cleanup fails.
+type ChatRootSaver func(ctx context.Context, chatID, root string, publish func(commit func() error) error) error
+
 type managerConfig struct {
 	configDir       string
-	worktreeCreator WorktreeCreator
+	prepareWorktree WorktreePreparer
+	saveChatRoot    ChatRootSaver
 }
 
 // Option configures a workspace Manager.
@@ -91,8 +99,24 @@ func WithConfigDir(dir string) Option {
 
 // WithWorktreeCreator configures the callback used by SetActiveRoot when createWorktree is true.
 func WithWorktreeCreator(fn WorktreeCreator) Option {
+	if fn == nil {
+		return WithWorktreePreparer(nil)
+	}
+	return WithWorktreePreparer(func(ctx context.Context, root string) (string, func() error, error) {
+		path, err := fn(ctx, root)
+		return path, nil, err
+	})
+}
+
+func WithWorktreePreparer(prepare WorktreePreparer) Option {
 	return func(cfg *managerConfig) {
-		cfg.worktreeCreator = fn
+		cfg.prepareWorktree = prepare
+	}
+}
+
+func WithChatRootSaver(save ChatRootSaver) Option {
+	return func(cfg *managerConfig) {
+		cfg.saveChatRoot = save
 	}
 }
 
@@ -111,7 +135,8 @@ type Manager struct {
 	closed           bool
 
 	env             sensitiveEnv
-	worktreeCreator WorktreeCreator
+	prepareWorktree WorktreePreparer
+	saveChatRoot    ChatRootSaver
 }
 
 // NewManager creates a workspace Manager validated against existing directories
@@ -132,7 +157,8 @@ func NewManager(roots []string, activeRoot string, opts ...Option) (*Manager, er
 		sessions:        make(map[string]*chatRootState),
 		sessionOrder:    list.New(),
 		env:             env,
-		worktreeCreator: cfg.worktreeCreator,
+		prepareWorktree: cfg.prepareWorktree,
+		saveChatRoot:    cfg.saveChatRoot,
 	}
 
 	for _, rawRoot := range roots {

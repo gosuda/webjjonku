@@ -210,6 +210,8 @@ func (b *boot) prepare() error {
 	if err := validateCfg.Validate(); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}
+	validateCfg.Port = b.cfg.Port
+	b.cfg = &validateCfg
 	b.idleTimeout = b.opts.IdleTimeout
 	if b.idleTimeout <= 0 {
 		b.idleTimeout = defaultIdleTimeout
@@ -725,7 +727,7 @@ func resolvePublicBaseURL(explicitPublicURL, relayURL, localBaseURL, effectiveBa
 	if raw := strings.TrimSpace(explicitPublicURL); raw != "" {
 		u, err := url.Parse(raw)
 		if err == nil && u.Host != "" {
-			if (u.Path == "" || u.Path == "/") && effectiveBase != "" {
+			if strings.Trim(u.Path, "/") == "" && effectiveBase != "" {
 				u.Path = effectiveBase
 			}
 			return strings.TrimRight(u.String(), "/")
