@@ -141,7 +141,12 @@ func TestWorkspaceBannerWarnings(t *testing.T) {
 	} {
 		cfg.Git.AllowedGitEmails = tc.allowed
 		out.Reset()
-		printUpBanner(&out, "work", "flag", &hub.AttachSession{Status: st}, "", tc.email, nil)
+		printUpBanner(&out, upBanner{
+			profile:  "work",
+			source:   "flag",
+			sess:     &hub.AttachSession{Status: st},
+			gitEmail: tc.email,
+		})
 		text := out.String()
 		if strings.Contains(text, "blocked") != tc.blocked || (tc.blocked && !strings.Contains(text, "git config user.email")) {
 			t.Errorf("email %q with %v: unexpected commit guidance:\n%s", tc.email, tc.allowed, text)
@@ -307,6 +312,24 @@ func TestConfigAndAuthOfflineCommands(t *testing.T) {
 	run("config", "relay", "https://relay.example.com", "secret-relay-tok")
 
 	rawCfg := run("config", "show")
+	assertOfflineCfg(t, rawCfg)
+
+	// Offline status and rotate-link work cleanly.
+	assertOfflineStatusRotate(t, run)
+
+	// Pinning static key blocks rotate-link cleanly.
+	staticKey := "my-pinned-static-key-at-least-24-bytes"
+	run("config", "set-key", staticKey)
+	if _, _, err := execCLI(t, "--config-dir", tmpDir, "--profile", "work", "rotate-link"); err == nil {
+		t.Fatalf("expected rotate-link to fail while staticKey is pinned")
+	}
+
+	// Revoke works offline.
+	assertOfflineRevoke(t, run)
+}
+
+func assertOfflineCfg(t *testing.T, rawCfg string) {
+	t.Helper()
 	var cfg config.Config
 	if err := json.Unmarshal([]byte(rawCfg), &cfg); err != nil {
 		t.Fatalf("parse config show: %v\n%s", err, rawCfg)
@@ -320,8 +343,10 @@ func TestConfigAndAuthOfflineCommands(t *testing.T) {
 	if cfg.Relay.URL != "https://relay.example.com" || cfg.Relay.Token != "secret-relay-tok" {
 		t.Fatalf("unexpected relay config: %+v", cfg.Relay)
 	}
+}
 
-	// Offline status and rotate-link work cleanly.
+func assertOfflineStatusRotate(t *testing.T, run func(args ...string) string) {
+	t.Helper()
 	statusOut := run("status", "--json")
 	if !strings.Contains(statusOut, `"running": false`) || !strings.Contains(statusOut, "/m/wjm_") {
 		t.Fatalf("unexpected offline status output:\n%s", statusOut)
@@ -330,15 +355,10 @@ func TestConfigAndAuthOfflineCommands(t *testing.T) {
 	if !strings.Contains(rotOut, `"ok": true`) {
 		t.Fatalf("unexpected rotate-link output:\n%s", rotOut)
 	}
+}
 
-	// Pinning static key blocks rotate-link cleanly.
-	staticKey := "my-pinned-static-key-at-least-24-bytes"
-	run("config", "set-key", staticKey)
-	if _, _, err := execCLI(t, "--config-dir", tmpDir, "--profile", "work", "rotate-link"); err == nil {
-		t.Fatalf("expected rotate-link to fail while staticKey is pinned")
-	}
-
-	// Revoke works offline.
+func assertOfflineRevoke(t *testing.T, run func(args ...string) string) {
+	t.Helper()
 	revOut := run("revoke", "--json")
 	var revResp struct {
 		OK bool `json:"ok"`
@@ -382,7 +402,7 @@ func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 	cfg.Port = 0
 	cfg.KeepAwake = false
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	h, err := hub.Start(ctx, hub.Options{
@@ -400,6 +420,21 @@ func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 	go func() { done <- h.Wait() }()
 
 	// Live status via CLI.
+	assertLiveStatus(t, base)
+
+	assertRunningDoctor(t, base, "personal", h.Status().Port)
+
+	// Live config patch via CLI.
+	assertLivePatches(t, base)
+
+	assertLiveTunnelRelay(t, base)
+
+	// Live down via CLI shuts down Hub cleanly.
+	assertLiveDown(t, base, done)
+}
+
+func assertLiveStatus(t *testing.T, base string) {
+	t.Helper()
 	out, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "status", "--json")
 	if err != nil {
 		t.Fatalf("status --json failed: %v", err)
@@ -407,10 +442,10 @@ func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 	if !strings.Contains(out, `"running": true`) || !strings.Contains(out, "/personal/m/") {
 		t.Fatalf("unexpected live status output:\n%s", out)
 	}
+}
 
-	assertRunningDoctor(t, base, "personal", h.Status().Port)
-
-	// Live config patch via CLI.
+func assertLivePatches(t *testing.T, base string) {
+	t.Helper()
 	patchOut, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "config", "allowed-emails", "me@personal.dev", "--json")
 	if err != nil {
 		t.Fatalf("live config allowed-emails failed: %v", err)
@@ -427,7 +462,10 @@ func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 	if !strings.Contains(shieldOut, `"shieldSecrets": false`) {
 		t.Fatalf("expected shieldSecrets=false in live config output:\n%s", shieldOut)
 	}
+}
 
+func assertLiveTunnelRelay(t *testing.T, base string) {
+	t.Helper()
 	// Live config tunnel preserves existing portal options across consecutive calls.
 	if _, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "config", "tunnel", "portal", "--tunnel-opt", "portal.service=my-box"); err != nil {
 		t.Fatalf("live config tunnel portal service failed: %v", err)
@@ -448,8 +486,10 @@ func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 	if !strings.Contains(relayOut, "Restart the hub") {
 		t.Fatalf("expected restart hint in live config relay output:\n%s", relayOut)
 	}
+}
 
-	// Live down via CLI shuts down Hub cleanly.
+func assertLiveDown(t *testing.T, base string, done <-chan error) {
+	t.Helper()
 	downOut, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "down", "--json")
 	if err != nil {
 		t.Fatalf("down --json failed: %v", err)

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,26 +51,9 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			launchCWD, _ := os.Getwd()
-			targetDir := ""
-			if len(args) == 1 {
-				targetDir = args[0]
-			} else {
-				var err error
-				targetDir, err = os.Getwd()
-				if err != nil {
-					return fmt.Errorf("get working directory: %w", err)
-				}
-			}
-			absDir, err := filepath.Abs(targetDir)
+			absDir, err := resolveUpDir(args)
 			if err != nil {
-				return fmt.Errorf("resolve directory %q: %w", targetDir, err)
-			}
-			if resolved, evalErr := filepath.EvalSymlinks(absDir); evalErr == nil {
-				absDir = resolved
-			}
-			info, statErr := os.Stat(absDir)
-			if statErr != nil || !info.IsDir() {
-				return fmt.Errorf("directory %q does not exist or is not a directory", absDir)
+				return err
 			}
 
 			profile, profileSource, configDir, err := resolveProfileAndDir(absDir, flags)
@@ -77,55 +61,25 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 				return err
 			}
 
-			scrubbedEnv := security.ScrubEnv(os.Environ())
-			envCtx := gitops.ContextWithEnv(c.Context(), scrubbedEnv)
-			gitName, gitEmail := gitops.EffectiveIdentity(envCtx, absDir)
-
-			attachReq := hub.AttachRequest{
-				Alias:    strings.TrimSpace(alias),
-				Root:     absDir,
-				Env:      scrubbedEnv,
-				GitName:  gitName,
-				GitEmail: gitEmail,
-				PID:      os.Getpid(),
-			}
+			attachReq := makeUpAttachReq(c.Context(), absDir, alias)
 
 			var fgHub *hub.Hub
 			if foreground {
-				cfg, err := config.Load(configDir)
+				fgHub, err = startForegroundHub(c, configDir, profile, hf)
 				if err != nil {
-					return fmt.Errorf("load config: %w", err)
-				}
-				if err := applyHubStartOverrides(cfg, c, hf); err != nil {
 					return err
-				}
-				logger := newCLILogger(c.ErrOrStderr(), zerolog.WarnLevel)
-				fgHub, err = hub.Start(c.Context(), hub.Options{
-					ConfigDir: configDir,
-					Profile:   profile,
-					Config:    cfg,
-					Version:   Version,
-					KeepHub:   hf.keepHub,
-					Logger:    &logger,
-				})
-				if err != nil {
-					return fmt.Errorf("start foreground hub: %w", err)
 				}
 				defer func() { _ = fgHub.Close() }()
 			}
 
-			var sess *hub.AttachSession
-			if fgHub != nil {
-				sess, err = hub.Attach(c.Context(), configDir, attachReq)
-			} else {
-				extraArgs, extraEnv := buildSpawnHubArgs(c, hf)
-				sess, err = hub.EnsureHubAndAttach(c.Context(), configDir, attachReq, hub.SpawnHubOptions{
-					ConfigDir: flags.configDir,
-					Profile:   profile,
-					ExtraArgs: extraArgs,
-					ExtraEnv:  extraEnv,
-				})
+			spawn := hub.SpawnHubOptions{
+				ConfigDir: flags.configDir,
+				Profile:   profile,
 			}
+			if fgHub == nil {
+				spawn.ExtraArgs, spawn.ExtraEnv = buildSpawnHubArgs(c, hf)
+			}
+			sess, err := attachUpSession(c, fgHub, configDir, attachReq, spawn)
 			if err != nil {
 				return err
 			}
@@ -133,45 +87,25 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 
 			out := c.OutOrStdout()
 			response := &cliOutput{w: out}
-			detectedEnvKeys := detectNotableEnvKeys(scrubbedEnv)
+			banner := upBanner{
+				profile:  profile,
+				source:   profileSource,
+				sess:     sess,
+				gitName:  attachReq.GitName,
+				gitEmail: attachReq.GitEmail,
+				envKeys:  detectNotableEnvKeys(attachReq.Env),
+			}
 			if flags.json {
-				payload := map[string]any{
-					"profile":       profile,
-					"profileSource": profileSource,
-					"mountId":       sess.MountID,
-					"alias":         sess.Alias,
-					"root":          sess.Root,
-					"gitName":       gitName,
-					"gitEmail":      gitEmail,
-					"detectedEnv":   detectedEnvKeys,
-					"status":        sess.Status,
-				}
-				response.err = writeCLIJSON(response, payload)
+				response.err = writeCLIJSON(response, upAttachPayload(banner))
 			} else {
-				printUpBanner(response, profile, profileSource, sess, gitName, gitEmail, detectedEnvKeys)
+				printUpBanner(response, banner)
 			}
 			if response.err != nil {
 				return response.err
 			}
 
 			renderer := newLiveRenderer(out, launchCWD, verbose, nil)
-			onEvent := renderer.eventFunc(flags)
-			for {
-				select {
-				case <-c.Context().Done():
-					if !flags.json {
-						fmt.Fprintf(response, "\nDetached [%s] (%s).\n", sess.Alias, formatRelativePath(renderer.baseDir, sess.Root))
-					}
-					return response.err
-				case ev, ok := <-sess.Events:
-					if !ok {
-						return nil
-					}
-					onEvent(ev)
-				case <-sess.Done:
-					return nil
-				}
-			}
+			return waitUpSession(c, sess, renderer, flags, response)
 		},
 	}
 
@@ -180,6 +114,118 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 	cmd.Flags().BoolVar(&foreground, "foreground", false, "Run the profile Hub in the foreground of this process")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show all raw HTTP access logs including 200 tool calls and health checks")
 	return cmd
+}
+
+type upBanner struct {
+	profile  string
+	source   string
+	sess     *hub.AttachSession
+	gitName  string
+	gitEmail string
+	envKeys  []string
+}
+
+func resolveUpDir(args []string) (string, error) {
+	targetDir := ""
+	if len(args) == 1 {
+		targetDir = args[0]
+	} else {
+		var err error
+		targetDir, err = os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("get working directory: %w", err)
+		}
+	}
+	absDir, err := filepath.Abs(targetDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve directory %q: %w", targetDir, err)
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(absDir); evalErr == nil {
+		absDir = resolved
+	}
+	info, statErr := os.Stat(absDir)
+	if statErr != nil || !info.IsDir() {
+		return "", fmt.Errorf("directory %q does not exist or is not a directory", absDir)
+	}
+	return absDir, nil
+}
+
+func makeUpAttachReq(ctx context.Context, absDir, alias string) hub.AttachRequest {
+	scrubbedEnv := security.ScrubEnv(os.Environ())
+	envCtx := gitops.ContextWithEnv(ctx, scrubbedEnv)
+	gitName, gitEmail := gitops.EffectiveIdentity(envCtx, absDir)
+	return hub.AttachRequest{
+		Alias:    strings.TrimSpace(alias),
+		Root:     absDir,
+		Env:      scrubbedEnv,
+		GitName:  gitName,
+		GitEmail: gitEmail,
+		PID:      os.Getpid(),
+	}
+}
+
+func startForegroundHub(c *cobra.Command, configDir, profile string, hf *hubStartFlags) (*hub.Hub, error) {
+	cfg, err := config.Load(configDir)
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	if err := applyHubStartOverrides(cfg, c, hf); err != nil {
+		return nil, err
+	}
+	logger := newCLILogger(c.ErrOrStderr(), zerolog.WarnLevel)
+	fgHub, err := hub.Start(c.Context(), hub.Options{
+		ConfigDir: configDir,
+		Profile:   profile,
+		Config:    cfg,
+		Version:   Version,
+		KeepHub:   hf.keepHub,
+		Logger:    &logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("start foreground hub: %w", err)
+	}
+	return fgHub, nil
+}
+
+func attachUpSession(c *cobra.Command, fgHub *hub.Hub, configDir string, req hub.AttachRequest, spawn hub.SpawnHubOptions) (*hub.AttachSession, error) {
+	if fgHub != nil {
+		return hub.Attach(c.Context(), configDir, req)
+	}
+	return hub.EnsureHubAndAttach(c.Context(), configDir, req, spawn)
+}
+
+func upAttachPayload(b upBanner) map[string]any {
+	return map[string]any{
+		"profile":       b.profile,
+		"profileSource": b.source,
+		"mountId":       b.sess.MountID,
+		"alias":         b.sess.Alias,
+		"root":          b.sess.Root,
+		"gitName":       b.gitName,
+		"gitEmail":      b.gitEmail,
+		"detectedEnv":   b.envKeys,
+		"status":        b.sess.Status,
+	}
+}
+
+func waitUpSession(c *cobra.Command, sess *hub.AttachSession, renderer *liveRenderer, flags *cliFlags, response *cliOutput) error {
+	onEvent := renderer.eventFunc(flags)
+	for {
+		select {
+		case <-c.Context().Done():
+			if !flags.json {
+				fmt.Fprintf(response, "\nDetached [%s] (%s).\n", sess.Alias, formatRelativePath(renderer.baseDir, sess.Root))
+			}
+			return response.err
+		case ev, ok := <-sess.Events:
+			if !ok {
+				return nil
+			}
+			onEvent(ev)
+		case <-sess.Done:
+			return nil
+		}
+	}
 }
 
 func newServeCmd(flags *cliFlags) *cobra.Command {
@@ -315,48 +361,56 @@ func newCLILogger(w io.Writer, level zerolog.Level) zerolog.Logger {
 }
 
 func buildSpawnHubArgs(cmd *cobra.Command, f *hubStartFlags) (args []string, extraEnv []string) {
-	if cmd.Flags().Changed("port") {
-		args = append(args, "--port", strconv.Itoa(f.port))
+	changed := cmd.Flags().Changed
+	values := []struct {
+		flag  string
+		name  string
+		value string
+	}{
+		{"port", "--port", strconv.Itoa(f.port)},
+		{"base-path", "--base-path", f.basePath},
+		{"public-url", "--public-url", f.publicURL},
+		{"relay", "--relay", f.relayURL},
+		{"tunnel", "--tunnel", f.tunnelSpec},
 	}
-	if cmd.Flags().Changed("base-path") {
-		args = append(args, "--base-path", f.basePath)
-	}
-	if cmd.Flags().Changed("public-url") {
-		args = append(args, "--public-url", f.publicURL)
-	}
-	if cmd.Flags().Changed("key") && strings.TrimSpace(f.key) != "" {
-		// Pass secrets via env rather than argv so they stay out of process listings.
-		extraEnv = append(extraEnv, "WEBJJONKU_KEY="+strings.TrimSpace(f.key))
-	}
-	if cmd.Flags().Changed("relay") {
-		args = append(args, "--relay", f.relayURL)
-	}
-	if cmd.Flags().Changed("relay-token") && strings.TrimSpace(f.relayToken) != "" {
-		extraEnv = append(extraEnv, "WEBJJONKU_RELAY_TOKEN="+strings.TrimSpace(f.relayToken))
-	}
-	if cmd.Flags().Changed("tunnel") {
-		args = append(args, "--tunnel", f.tunnelSpec)
+	for _, v := range values {
+		if changed(v.flag) {
+			args = append(args, v.name, v.value)
+		}
 	}
 	for _, opt := range f.tunnelOpts {
 		args = append(args, "--tunnel-opt", opt)
 	}
-	if cmd.Flags().Changed("trust-proxy") && f.trustProxy {
-		args = append(args, "--trust-proxy")
+	bools := []struct {
+		flag string
+		name string
+		on   bool
+	}{
+		{"trust-proxy", "--trust-proxy", f.trustProxy},
+		{"read-only", "--read-only", f.readOnly},
+		{"no-shell", "--no-shell", f.noShell},
+		{"no-push", "--no-push", f.noPush},
+		{"no-secret-shield", "--no-secret-shield", f.noSecretShield},
+		{"keep-hub", "--keep-hub", f.keepHub},
 	}
-	if cmd.Flags().Changed("read-only") && f.readOnly {
-		args = append(args, "--read-only")
+	for _, b := range bools {
+		if changed(b.flag) && b.on {
+			args = append(args, b.name)
+		}
 	}
-	if cmd.Flags().Changed("no-shell") && f.noShell {
-		args = append(args, "--no-shell")
+	// Pass secrets via env rather than argv so they stay out of process listings.
+	secrets := []struct {
+		flag  string
+		name  string
+		value string
+	}{
+		{"key", "WEBJJONKU_KEY=", strings.TrimSpace(f.key)},
+		{"relay-token", "WEBJJONKU_RELAY_TOKEN=", strings.TrimSpace(f.relayToken)},
 	}
-	if cmd.Flags().Changed("no-push") && f.noPush {
-		args = append(args, "--no-push")
-	}
-	if cmd.Flags().Changed("no-secret-shield") && f.noSecretShield {
-		args = append(args, "--no-secret-shield")
-	}
-	if cmd.Flags().Changed("keep-hub") && f.keepHub {
-		args = append(args, "--keep-hub")
+	for _, s := range secrets {
+		if changed(s.flag) && s.value != "" {
+			extraEnv = append(extraEnv, s.name+s.value)
+		}
 	}
 	return args, extraEnv
 }
@@ -379,10 +433,14 @@ func detectNotableEnvKeys(env []string) []string {
 	return found
 }
 
-func printUpBanner(w io.Writer, profile, source string, sess *hub.AttachSession, gitName, gitEmail string, envKeys []string) {
+func printUpBanner(w io.Writer, b upBanner) {
+	sess := b.sess
+	gitName := b.gitName
+	gitEmail := b.gitEmail
+	envKeys := b.envKeys
 	st := sess.Status
 	fmt.Fprintf(w, "webjjonku attached!\n")
-	fmt.Fprintf(w, "  - Profile:     %s (%s)\n", profile, source)
+	fmt.Fprintf(w, "  - Profile:     %s (%s)\n", b.profile, b.source)
 	fmt.Fprintf(w, "  - Workspace:   [%s] %s\n", sess.Alias, sess.Root)
 	if gitEmail != "" || gitName != "" {
 		fmt.Fprintf(w, "  - Git Author:  %s <%s>\n", gitName, gitEmail)

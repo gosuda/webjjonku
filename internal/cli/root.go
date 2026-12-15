@@ -126,7 +126,7 @@ func NewRootCmd() *cobra.Command {
 	rootCmd.AddCommand(newDoctorCmd(flags))
 	rootCmd.AddCommand(newFailuresCmd(flags))
 	rootCmd.AddCommand(newLicenseCmd(flags))
-	rootCmd.AddCommand(newRelayCmd(flags))
+	rootCmd.AddCommand(newRelayCmd())
 	setLeafArgs(rootCmd)
 
 	return rootCmd
@@ -203,6 +203,16 @@ func applyHubStartOverrides(cfg *config.Config, cmd *cobra.Command, f *hubStartF
 	if cfg == nil || cmd == nil || f == nil {
 		return nil
 	}
+	applyHubAddr(cfg, cmd, f)
+	applyHubRelay(cfg, cmd, f)
+	if err := applyHubTunnel(cfg, cmd, f); err != nil {
+		return err
+	}
+	applyHubAccess(cfg, cmd, f)
+	return nil
+}
+
+func applyHubAddr(cfg *config.Config, cmd *cobra.Command, f *hubStartFlags) {
 	if cmd.Flags().Changed("port") {
 		cfg.Port = f.port
 	}
@@ -217,6 +227,9 @@ func applyHubStartOverrides(cfg *config.Config, cmd *cobra.Command, f *hubStartF
 	} else if envKey := strings.TrimSpace(os.Getenv("WEBJJONKU_KEY")); envKey != "" && cfg.Auth.StaticKey == "" {
 		cfg.Auth.StaticKey = envKey
 	}
+}
+
+func applyHubRelay(cfg *config.Config, cmd *cobra.Command, f *hubStartFlags) {
 	if cmd.Flags().Changed("relay") {
 		cfg.Relay.URL = strings.TrimSpace(f.relayURL)
 		if cfg.Relay.URL != "" {
@@ -230,6 +243,9 @@ func applyHubStartOverrides(cfg *config.Config, cmd *cobra.Command, f *hubStartF
 	} else if envTok := strings.TrimSpace(os.Getenv("WEBJJONKU_RELAY_TOKEN")); envTok != "" && cfg.Relay.Token == "" {
 		cfg.Relay.Token = envTok
 	}
+}
+
+func applyHubTunnel(cfg *config.Config, cmd *cobra.Command, f *hubStartFlags) error {
 	if cmd.Flags().Changed("tunnel") {
 		if err := tunnel.ApplySpec(cfg, f.tunnelSpec); err != nil {
 			return err
@@ -240,6 +256,10 @@ func applyHubStartOverrides(cfg *config.Config, cmd *cobra.Command, f *hubStartF
 			return err
 		}
 	}
+	return nil
+}
+
+func applyHubAccess(cfg *config.Config, cmd *cobra.Command, f *hubStartFlags) {
 	if cmd.Flags().Changed("trust-proxy") {
 		cfg.TrustProxy = f.trustProxy
 	}
@@ -255,5 +275,4 @@ func applyHubStartOverrides(cfg *config.Config, cmd *cobra.Command, f *hubStartF
 	if cmd.Flags().Changed("no-secret-shield") {
 		cfg.ShieldSecrets = !f.noSecretShield
 	}
-	return nil
 }

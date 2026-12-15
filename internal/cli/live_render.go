@@ -138,115 +138,137 @@ func (r *liveRenderer) Render(ev hub.Event) {
 	if ev.VerboseOnly && !r.verbose {
 		return
 	}
-
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
 	lvl := parseZerologLevel(ev.Level)
-
 	switch ev.Kind {
 	case "http":
-		e := r.logger.WithLevel(lvl).
-			Str("method", ev.Method).
-			Str("path", ev.Path).
-			Int("status", ev.StatusCode).
-			Int64("ms", ev.DurationMs)
-		if ev.RPCMethod != "" {
-			e = e.Str("rpc", ev.RPCMethod)
-		}
-		if ev.ChatID != "" {
-			e = e.Str("chat", ev.ChatID)
-		}
-		if ev.Error != "" {
-			e = e.Str("err", ev.Error)
-		}
-		e.Msg("http")
-
+		r.renderHTTPLocked(lvl, ev)
 	case "tool":
-		e := r.logger.WithLevel(lvl).
-			Str("name", ev.Tool)
-		if ev.ChatID != "" {
-			e = e.Str("chat", ev.ChatID)
-		}
-		if ev.Action != "" {
-			e = e.Str("action", ev.Action)
-		}
-		if target := r.formatEventTarget(ev); target != "" {
-			e = e.Str("target", target)
-		}
-		hasCountMeta := false
-		for _, kv := range ev.Meta {
-			if kv.Key == "count" || kv.Key == "items" {
-				hasCountMeta = true
-				break
-			}
-		}
-		if ev.Count > 0 && !hasCountMeta {
-			e = e.Int("count", ev.Count)
-		}
-		if ev.Pattern != "" {
-			e = e.Str("pattern", ev.Pattern)
-		}
-		if ev.Command != "" {
-			e = e.Str("cmd", ev.Command)
-		}
-		for _, kv := range ev.Meta {
-			if kv.Key != "" && kv.Value != "" {
-				e = e.Str(kv.Key, kv.Value)
-			}
-		}
-		if delta := summarizeDiffDelta(ev.Diffs); delta != "" {
-			e = e.Str("delta", delta)
-		}
-		if ev.ToolStatus != "" {
-			e = e.Str("status", ev.ToolStatus)
-		}
-		e = e.Int64("ms", ev.DurationMs)
-		if ev.Error != "" {
-			e = e.Str("err", ev.Error)
-		}
-		e.Msg("tool")
-
-		if len(ev.Entries) > 0 {
-			r.renderLiveEntriesLocked(ev.Entries, "  ")
-		}
-		if ev.Body != nil {
-			r.renderLiveBodyLocked(ev.Body)
-		}
-
-		for i, fd := range ev.Diffs {
-			var diags []string
-			if i == len(ev.Diffs)-1 {
-				diags = ev.Diagnostics
-			}
-			r.renderFileDiffLocked(fd, diags)
-		}
-
+		r.writeToolEventLocked(lvl, ev)
+		r.renderToolExtrasLocked(ev)
 	case "attach", "detach":
-		e := r.logger.WithLevel(lvl)
-		if ev.TargetExtra != "" {
-			e = e.Str("alias", ev.TargetExtra)
-		}
-		if ev.TargetPath != "" {
-			e = e.Str("path", formatRelativePath(r.baseDir, ev.TargetPath))
-		}
-		e.Msg(ev.Kind)
-
+		r.renderAttachLocked(lvl, ev)
 	case "relay":
-		e := r.logger.WithLevel(lvl)
-		if ev.Error != "" {
-			e = e.Str("err", ev.Error)
-		}
-		e.Msg(ev.Summary)
-
+		r.renderRelayLocked(lvl, ev)
 	default:
-		e := r.logger.WithLevel(lvl).
-			Str("kind", ev.Kind)
-		if ev.ChatID != "" {
-			e = e.Str("chat", ev.ChatID)
-		}
-		e.Msg(ev.Summary)
+		r.renderDefaultLocked(lvl, ev)
 	}
+}
+
+func (r *liveRenderer) renderHTTPLocked(lvl zerolog.Level, ev hub.Event) {
+	e := r.logger.WithLevel(lvl).
+		Str("method", ev.Method).
+		Str("path", ev.Path).
+		Int("status", ev.StatusCode).
+		Int64("ms", ev.DurationMs)
+	if ev.RPCMethod != "" {
+		e = e.Str("rpc", ev.RPCMethod)
+	}
+	if ev.ChatID != "" {
+		e = e.Str("chat", ev.ChatID)
+	}
+	if ev.Error != "" {
+		e = e.Str("err", ev.Error)
+	}
+	e.Msg("http")
+}
+
+func (r *liveRenderer) writeToolEventLocked(lvl zerolog.Level, ev hub.Event) {
+	e := r.logger.WithLevel(lvl).
+		Str("name", ev.Tool)
+	if ev.ChatID != "" {
+		e = e.Str("chat", ev.ChatID)
+	}
+	if ev.Action != "" {
+		e = e.Str("action", ev.Action)
+	}
+	if target := r.formatEventTarget(ev); target != "" {
+		e = e.Str("target", target)
+	}
+	if ev.Count > 0 && !hasCountOrItemsMeta(ev.Meta) {
+		e = e.Int("count", ev.Count)
+	}
+	if ev.Pattern != "" {
+		e = e.Str("pattern", ev.Pattern)
+	}
+	if ev.Command != "" {
+		e = e.Str("cmd", ev.Command)
+	}
+	e = addToolMetaFields(e, ev.Meta)
+	if delta := summarizeDiffDelta(ev.Diffs); delta != "" {
+		e = e.Str("delta", delta)
+	}
+	if ev.ToolStatus != "" {
+		e = e.Str("status", ev.ToolStatus)
+	}
+	e = e.Int64("ms", ev.DurationMs)
+	if ev.Error != "" {
+		e = e.Str("err", ev.Error)
+	}
+	e.Msg("tool")
+}
+
+func addToolMetaFields(e *zerolog.Event, meta []hub.LiveKV) *zerolog.Event {
+	for _, kv := range meta {
+		if kv.Key != "" && kv.Value != "" {
+			e = e.Str(kv.Key, kv.Value)
+		}
+	}
+	return e
+}
+
+func hasCountOrItemsMeta(meta []hub.LiveKV) bool {
+	for _, kv := range meta {
+		if kv.Key == "count" || kv.Key == "items" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *liveRenderer) renderToolExtrasLocked(ev hub.Event) {
+	if len(ev.Entries) > 0 {
+		r.renderLiveEntriesLocked(ev.Entries, "  ")
+	}
+	if ev.Body != nil {
+		r.renderLiveBodyLocked(ev.Body)
+	}
+	for i, fd := range ev.Diffs {
+		var diags []string
+		if i == len(ev.Diffs)-1 {
+			diags = ev.Diagnostics
+		}
+		r.renderFileDiffLocked(fd, diags)
+	}
+}
+
+func (r *liveRenderer) renderAttachLocked(lvl zerolog.Level, ev hub.Event) {
+	e := r.logger.WithLevel(lvl)
+	if ev.TargetExtra != "" {
+		e = e.Str("alias", ev.TargetExtra)
+	}
+	if ev.TargetPath != "" {
+		e = e.Str("path", formatRelativePath(r.baseDir, ev.TargetPath))
+	}
+	e.Msg(ev.Kind)
+}
+
+func (r *liveRenderer) renderRelayLocked(lvl zerolog.Level, ev hub.Event) {
+	e := r.logger.WithLevel(lvl)
+	if ev.Error != "" {
+		e = e.Str("err", ev.Error)
+	}
+	e.Msg(ev.Summary)
+}
+
+func (r *liveRenderer) renderDefaultLocked(lvl zerolog.Level, ev hub.Event) {
+	e := r.logger.WithLevel(lvl).
+		Str("kind", ev.Kind)
+	if ev.ChatID != "" {
+		e = e.Str("chat", ev.ChatID)
+	}
+	e.Msg(ev.Summary)
 }
 
 func (r *liveRenderer) formatEventTarget(ev hub.Event) string {
@@ -265,75 +287,93 @@ func (r *liveRenderer) formatEventTarget(ev hub.Event) string {
 
 func (r *liveRenderer) renderLiveEntriesLocked(entries []hub.LiveEntry, indent string) {
 	for i, ent := range entries {
-		isLast := i == len(entries)-1
-		branch := "├─ "
-		cont := "│  "
-		if isLast {
-			branch = "└─ "
-			cont = "   "
-		}
+		childIndent := r.writeLiveEntryLocked(ent, indent, i == len(entries)-1)
+		r.renderEntryChildrenLocked(ent, childIndent)
+	}
+}
 
-		var line strings.Builder
-		line.WriteString(r.paint(ansiDim, indent+branch))
+func (r *liveRenderer) writeLiveEntryLocked(ent hub.LiveEntry, indent string, isLast bool) string {
+	branch := "├─ "
+	cont := "│  "
+	if isLast {
+		branch = "└─ "
+		cont = "   "
+	}
+	var line strings.Builder
+	line.WriteString(r.paint(ansiDim, indent+branch))
+	r.appendEntryBadge(&line, ent)
+	relPath := ""
+	if ent.Path != "" {
+		relPath = formatRelativePath(r.baseDir, ent.Path)
+	}
+	r.appendEntryLabel(&line, ent, relPath, sanitizeTerminalText(ent.Label))
+	r.appendEntryDetail(&line, ent.Detail)
+	fmt.Fprintln(r.out, line.String())
+	return indent + cont
+}
 
-		if ent.Badge != "" {
-			badgeCode := r.toneColor(ent.Tone)
-			if badgeCode == "" {
-				badgeCode = ansiBold
-			}
-			line.WriteString(r.paint(badgeCode, sanitizeTerminalText(ent.Badge)))
-			line.WriteString("  ")
-		}
+func (r *liveRenderer) appendEntryBadge(line *strings.Builder, ent hub.LiveEntry) {
+	if ent.Badge == "" {
+		return
+	}
+	badgeCode := r.toneColor(ent.Tone)
+	if badgeCode == "" {
+		badgeCode = ansiBold
+	}
+	line.WriteString(r.paint(badgeCode, sanitizeTerminalText(ent.Badge)))
+	line.WriteString("  ")
+}
 
-		relPath := ""
-		if ent.Path != "" {
-			relPath = formatRelativePath(r.baseDir, ent.Path)
-		}
-		labelText := sanitizeTerminalText(ent.Label)
-
-		switch {
-		case relPath != "" && labelText == "":
-			line.WriteString(r.paint(ansiCyan, relPath))
-		case relPath != "" && strings.HasPrefix(labelText, ":"):
-			line.WriteString(r.paint(ansiCyan, relPath))
-			line.WriteString(r.paint(ansiDim, labelText))
-		case relPath != "" && labelText != "":
+func (r *liveRenderer) appendEntryLabel(line *strings.Builder, ent hub.LiveEntry, relPath, labelText string) {
+	if relPath != "" && labelText == "" {
+		line.WriteString(r.paint(ansiCyan, relPath))
+		return
+	}
+	if relPath != "" && strings.HasPrefix(labelText, ":") {
+		line.WriteString(r.paint(ansiCyan, relPath))
+		line.WriteString(r.paint(ansiDim, labelText))
+		return
+	}
+	if relPath != "" && labelText != "" {
+		line.WriteString(labelText)
+		line.WriteByte(' ')
+		line.WriteString(r.paint(ansiCyan, relPath))
+		return
+	}
+	if labelText != "" {
+		if ent.Badge == "" && ent.Tone != "" {
+			line.WriteString(r.paint(r.toneColor(ent.Tone), labelText))
+		} else {
 			line.WriteString(labelText)
-			line.WriteByte(' ')
-			line.WriteString(r.paint(ansiCyan, relPath))
-		case labelText != "":
-			if ent.Badge == "" && ent.Tone != "" {
-				line.WriteString(r.paint(r.toneColor(ent.Tone), labelText))
-			} else {
-				line.WriteString(labelText)
-			}
 		}
+	}
+}
 
-		if ent.Detail != "" {
-			detailClean := sanitizeTerminalText(ent.Detail)
-			detailTone := ansiDim
-			switch {
-			case strings.Contains(detailClean, "[error:"):
-				detailTone = ansiRed
-			case strings.Contains(detailClean, "[truncated]"):
-				detailTone = ansiYellow
-			}
-			line.WriteByte(' ')
-			line.WriteString(r.paint(detailTone, detailClean))
-		}
+func (r *liveRenderer) appendEntryDetail(line *strings.Builder, detail string) {
+	if detail == "" {
+		return
+	}
+	detailClean := sanitizeTerminalText(detail)
+	detailTone := ansiDim
+	switch {
+	case strings.Contains(detailClean, "[error:"):
+		detailTone = ansiRed
+	case strings.Contains(detailClean, "[truncated]"):
+		detailTone = ansiYellow
+	}
+	line.WriteByte(' ')
+	line.WriteString(r.paint(detailTone, detailClean))
+}
 
-		fmt.Fprintln(r.out, line.String())
-
-		childIndent := indent + cont
-		if len(ent.Snippet) > 0 {
-			for _, snip := range ent.Snippet {
-				cleanSnip := sanitizeTerminalText(snip)
-				fmt.Fprintf(r.out, "%s%s\n", r.paint(ansiDim, childIndent+"  "), r.paint(ansiDim, cleanSnip))
-			}
+func (r *liveRenderer) renderEntryChildrenLocked(ent hub.LiveEntry, childIndent string) {
+	if len(ent.Snippet) > 0 {
+		for _, snip := range ent.Snippet {
+			cleanSnip := sanitizeTerminalText(snip)
+			fmt.Fprintf(r.out, "%s%s\n", r.paint(ansiDim, childIndent+"  "), r.paint(ansiDim, cleanSnip))
 		}
-		if len(ent.Children) > 0 {
-			r.renderLiveEntriesLocked(ent.Children, childIndent)
-		}
+	}
+	if len(ent.Children) > 0 {
+		r.renderLiveEntriesLocked(ent.Children, childIndent)
 	}
 }
 
@@ -548,20 +588,33 @@ func (r *liveRenderer) renderFileDiffLocked(fd hashline.FileDiff, diagnostics []
 	if rel == "" {
 		rel = fd.RelPath
 	}
+	r.writeDiffCardHeaderLocked(fd, rel)
+	gutterWidth := max(maxDiffLineDigits(fd.Hunks), 4)
+	bar := r.paint(ansiDim, "│")
+	r.writeDiffHunksLocked(fd, gutterWidth, bar)
+	if fd.Truncated > 0 {
+		msg := fmt.Sprintf("%s ... (+%d more lines)", strings.Repeat(" ", gutterWidth), fd.Truncated)
+		r.writeCardRowLocked(bar, "", ansiDim, msg)
+	}
+	if len(diagnostics) > 0 {
+		r.writeDiffDiagnosticsLocked(diagnostics, bar)
+		return
+	}
+	fmt.Fprintf(r.out, "%s\n", r.paint(ansiDim, "╰"+strings.Repeat("─", diffCardMinRuleWidth)))
+}
 
+func (r *liveRenderer) writeDiffCardHeaderLocked(fd hashline.FileDiff, rel string) {
 	header := cardHeader{r: r}
 	header.add(ansiBold+ansiCyan, rel)
 	if fd.MoveAbsPath != "" {
 		header.add(ansiDim, " -> ")
 		header.add(ansiBold+ansiCyan, formatRelativePath(r.baseDir, fd.MoveAbsPath))
 	}
-
 	header.addDiffTagAndCounts(fd)
 	header.writeLocked()
+}
 
-	gutterWidth := max(maxDiffLineDigits(fd.Hunks), 4)
-
-	bar := r.paint(ansiDim, "│")
+func (r *liveRenderer) writeDiffHunksLocked(fd hashline.FileDiff, gutterWidth int, bar string) {
 	for hi, h := range fd.Hunks {
 		if hi > 0 {
 			r.writeCardRowLocked(bar, "", ansiDim, strings.Repeat(" ", gutterWidth)+" ...")
@@ -573,41 +626,37 @@ func (r *liveRenderer) renderFileDiffLocked(fd hashline.FileDiff, diagnostics []
 			}
 			r.writeCardRowLocked(bar, "", ansiMagenta, hunkHdr)
 		}
-		for _, ln := range h.Lines {
-			num, tone, sign := ln.NewLine, ansiDim, "  "
-			switch ln.Kind {
-			case hashline.DiffDelete:
-				num, tone, sign = ln.OldLine, ansiRed, "- "
-			case hashline.DiffInsert:
-				tone, sign = ansiGreen, "+ "
-			}
-			gutter := fmt.Sprintf("%*d", gutterWidth, num)
-			r.writeCardRowLocked(bar, gutter, tone, sign+sanitizeTerminalText(ln.Text))
-		}
+		r.writeDiffHunkLinesLocked(h, gutterWidth, bar)
 	}
+}
 
-	if fd.Truncated > 0 {
-		msg := fmt.Sprintf("%s ... (+%d more lines)", strings.Repeat(" ", gutterWidth), fd.Truncated)
-		r.writeCardRowLocked(bar, "", ansiDim, msg)
-	}
-
-	if len(diagnostics) > 0 {
-		show := min(len(diagnostics), maxLiveDiagLines)
-		for i := range show {
-			diagText := sanitizeTerminalText(diagnostics[i])
-			r.writeCardRowLocked(bar, "", ansiYellow, "! "+diagText)
+func (r *liveRenderer) writeDiffHunkLinesLocked(h hashline.DiffHunk, gutterWidth int, bar string) {
+	for _, ln := range h.Lines {
+		num, tone, sign := ln.NewLine, ansiDim, "  "
+		switch ln.Kind {
+		case hashline.DiffDelete:
+			num, tone, sign = ln.OldLine, ansiRed, "- "
+		case hashline.DiffInsert:
+			tone, sign = ansiGreen, "+ "
 		}
-		if len(diagnostics) > show {
-			more := fmt.Sprintf("... (+%d more diagnostics)", len(diagnostics)-show)
-			r.writeCardRowLocked(bar, "", ansiDim, more)
-		}
-		footer := fmt.Sprintf("╰─ lsp: %d diagnostic(s) ", len(diagnostics))
-		footPad := max(diffCardMinRuleWidth-utf8.RuneCountInString(footer), 3)
-		fmt.Fprintf(r.out, "%s%s\n", r.paint(ansiYellow, footer), r.paint(ansiDim, strings.Repeat("─", footPad)))
-		return
+		gutter := fmt.Sprintf("%*d", gutterWidth, num)
+		r.writeCardRowLocked(bar, gutter, tone, sign+sanitizeTerminalText(ln.Text))
 	}
+}
 
-	fmt.Fprintf(r.out, "%s\n", r.paint(ansiDim, "╰"+strings.Repeat("─", diffCardMinRuleWidth)))
+func (r *liveRenderer) writeDiffDiagnosticsLocked(diagnostics []string, bar string) {
+	show := min(len(diagnostics), maxLiveDiagLines)
+	for i := range show {
+		diagText := sanitizeTerminalText(diagnostics[i])
+		r.writeCardRowLocked(bar, "", ansiYellow, "! "+diagText)
+	}
+	if len(diagnostics) > show {
+		more := fmt.Sprintf("... (+%d more diagnostics)", len(diagnostics)-show)
+		r.writeCardRowLocked(bar, "", ansiDim, more)
+	}
+	footer := fmt.Sprintf("╰─ lsp: %d diagnostic(s) ", len(diagnostics))
+	footPad := max(diffCardMinRuleWidth-utf8.RuneCountInString(footer), 3)
+	fmt.Fprintf(r.out, "%s%s\n", r.paint(ansiYellow, footer), r.paint(ansiDim, strings.Repeat("─", footPad)))
 }
 
 func (r *liveRenderer) paint(code, text string) string {
