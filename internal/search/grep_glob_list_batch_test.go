@@ -17,6 +17,29 @@ import (
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
+func TestBatchSeparatesLimitsAndPreservesOrder(t *testing.T) {
+	t.Parallel()
+	root, eng, _, _, _ := setupTestEngine(t)
+	writeTestFile(t, root, "first.txt", strings.Repeat("a line of text\n", 16)+"last row\n")
+	writeTestFile(t, root, "second.txt", "other\n")
+	got, err := eng.BatchRead(t.Context(), BatchReadRequest{Requests: []BatchItem{
+		{Kind: "read", Read: &ReadRequest{Path: "first.txt:raw", MaxBytes: 64}},
+		{Kind: "glob", Glob: &GlobRequest{Pattern: "*.txt", MaxResults: 1}},
+		{Kind: "read", Read: &ReadRequest{Path: "first.txt:raw", MaxBytes: 1024}},
+		{Kind: "glob", Glob: &GlobRequest{Pattern: "*.txt", MaxResults: 2}},
+		{Kind: "glob", Glob: &GlobRequest{Pattern: "*.txt", MaxResults: 1}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Items[0].Truncated || !strings.Contains(got.Items[2].Output, "last row") {
+		t.Fatalf("distinct read windows lost their budgets: %s", got.Output)
+	}
+	if len(got.Items[1].GlobMeta.Matches) != 1 || len(got.Items[3].GlobMeta.Matches) != 2 || got.Items[4].DuplicateOf != 2 {
+		t.Fatalf("glob results must retain the limit and first matching index: %s", got.Output)
+	}
+}
+
 func TestBatchGrepRespectsPerRequestBudgets(t *testing.T) {
 	t.Parallel()
 	root, eng, _, _, _ := setupTestEngine(t, WithForceGoGrep(true))
