@@ -31,6 +31,22 @@ func TestAcquireUpdateReleaseLifecycle(t *testing.T) {
 	defer func() { _ = h.Release() }()
 
 	info := h.Info()
+	checkInitialInfo(t, info)
+
+	checkLockFilePerm(t, dir)
+
+	checkDuplicateAcquire(t, dir)
+
+	checkLiveMatches(t, dir, info)
+
+	checkLifecycleUpdate(t, h, dir, info)
+
+	h2 := checkReleaseAndReacquire(t, dir, h, info)
+	defer func() { _ = h2.Release() }()
+}
+
+func checkInitialInfo(t *testing.T, info lock.InstanceInfo) {
+	t.Helper()
 	if info.PID != os.Getpid() {
 		t.Fatalf("expected PID %d, got %d", os.Getpid(), info.PID)
 	}
@@ -46,22 +62,32 @@ func TestAcquireUpdateReleaseLifecycle(t *testing.T) {
 	if info.LocalBaseURL != "http://127.0.0.1:3847" {
 		t.Fatalf("unexpected default localBaseUrl: %+v", info)
 	}
+}
 
-	if runtime.GOOS != "windows" {
-		st, err := os.Stat(filepath.Join(dir, lock.LockFileName))
-		if err != nil {
-			t.Fatalf("stat instance.lock: %v", err)
-		}
-		if perm := st.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("expected instance.lock mode 0600, got %04o", perm)
-		}
+func checkLockFilePerm(t *testing.T, dir string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
 	}
+	st, err := os.Stat(filepath.Join(dir, lock.LockFileName))
+	if err != nil {
+		t.Fatalf("stat instance.lock: %v", err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected instance.lock mode 0600, got %04o", perm)
+	}
+}
 
+func checkDuplicateAcquire(t *testing.T, dir string) {
+	t.Helper()
 	// Duplicate acquire must fail with ErrAlreadyRunning.
 	if _, err := lock.Acquire(dir, lock.InstanceInfo{Port: 3847}); !errors.Is(err, lock.ErrAlreadyRunning) {
 		t.Fatalf("expected ErrAlreadyRunning on duplicate Acquire, got %v", err)
 	}
+}
 
+func checkLiveMatches(t *testing.T, dir string, info lock.InstanceInfo) {
+	t.Helper()
 	// ReadLive must report live with matching info.
 	live, ok, err := lock.ReadLive(dir)
 	if err != nil || !ok || live == nil {
@@ -70,7 +96,10 @@ func TestAcquireUpdateReleaseLifecycle(t *testing.T) {
 	if live.IPCToken != info.IPCToken || live.InstanceID != info.InstanceID || live.Profile != "work" {
 		t.Fatalf("ReadLive mismatch: got=%+v want=%+v", live, info)
 	}
+}
 
+func checkLifecycleUpdate(t *testing.T, h *lock.Handle, dir string, info lock.InstanceInfo) {
+	t.Helper()
 	// Update preserves immutable identity & IPC fields while updating public & relay URLs.
 	if err := h.Update(lock.InstanceInfo{
 		PublicBaseURL: "https://relay.example.com/work",
@@ -82,13 +111,21 @@ func TestAcquireUpdateReleaseLifecycle(t *testing.T) {
 	if err != nil || !ok || live2 == nil {
 		t.Fatalf("ReadLive after Update: live=%+v ok=%v err=%v", live2, ok, err)
 	}
+	checkUpdateFields(t, live2, info)
+}
+
+func checkUpdateFields(t *testing.T, live2 *lock.InstanceInfo, info lock.InstanceInfo) {
+	t.Helper()
 	if live2.PublicBaseURL != "https://relay.example.com/work" || live2.RelayURL != "wss://relay.example.com" {
 		t.Fatalf("Update not reflected: %+v", live2)
 	}
 	if live2.IPCToken != info.IPCToken || live2.IPCNetwork != "unix" || live2.Port != 3847 {
 		t.Fatalf("Update clobbered preserved fields: got=%+v", live2)
 	}
+}
 
+func checkReleaseAndReacquire(t *testing.T, dir string, h *lock.Handle, info lock.InstanceInfo) *lock.Handle {
+	t.Helper()
 	// Release is idempotent and frees lock.
 	if err := h.Release(); err != nil {
 		t.Fatalf("Release failed: %v", err)
@@ -106,10 +143,10 @@ func TestAcquireUpdateReleaseLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-Acquire after Release failed: %v", err)
 	}
-	defer func() { _ = h2.Release() }()
 	if h2.Info().IPCToken == info.IPCToken {
 		t.Fatalf("expected fresh unique ipcToken on re-Acquire")
 	}
+	return h2
 }
 
 func TestReadLiveIgnoresStaleLockfile(t *testing.T) {
@@ -146,9 +183,7 @@ func TestAcquireConcurrencyExclusive(t *testing.T) {
 	handles := make(chan *lock.Handle, workers)
 
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			h, err := lock.Acquire(dir, lock.InstanceInfo{Port: 3847})
 			if err == nil {
@@ -161,7 +196,7 @@ func TestAcquireConcurrencyExclusive(t *testing.T) {
 				return
 			}
 			t.Errorf("unexpected Acquire error: %v", err)
-		}()
+		})
 	}
 
 	close(start)
