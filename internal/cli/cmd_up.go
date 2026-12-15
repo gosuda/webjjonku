@@ -45,7 +45,7 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "up [dir]",
 		Short:   "Attach a directory to the profile hub, starting it if needed",
-		Long:    "Attach a directory (default: current directory) to the profile hub, starting it if needed.\nTools in this workspace use the captured shell environment. Press Ctrl+C to detach.",
+		Long:    "Attach a directory (default: current directory) and its shell environment.\nA running hub keeps its settings. New background hubs prefer saved credentials\nto --key and --relay-token. Press Ctrl+C to detach.\n" + endpointNotice,
 		Example: "  webjjonku up\n  webjjonku up ./backend --name api",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
@@ -261,6 +261,7 @@ func newServeCmd(flags *cliFlags) *cobra.Command {
 		},
 	}
 
+	cmd.Long = cmd.Short + ".\n" + endpointNotice
 	bindHubStartFlags(cmd, hf)
 	cmd.Flags().StringSliceVar(&roots, "root", nil, "Workspace root directories to pre-mount")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show all raw HTTP access logs including 200 tool calls and health checks")

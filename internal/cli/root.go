@@ -68,7 +68,7 @@ type hubStartFlags struct {
 	keepHub        bool
 }
 
-const endpointNotice = "Keep Magic Links and keys private. Use 'rotate-link' to replace them or 'revoke' to invalidate OAuth tokens."
+const endpointNotice = "Keep Magic Links, Bearer keys and OAuth approval keys private.\n'rotate-link' replaces generated keys, not pinned keys.\n'revoke' invalidates issued OAuth tokens."
 
 // NewRootCmd builds the root Cobra command for the v2 Web MCP CLI.
 func NewRootCmd() *cobra.Command {
@@ -86,9 +86,9 @@ func NewRootCmd() *cobra.Command {
 	rootCmd.Long = rootCmd.Short + "\n" + endpointNotice
 	rootCmd.SetFlagErrorFunc(usageError)
 
-	rootCmd.PersistentFlags().StringVar(&flags.configDir, "config-dir", "", "Custom base configuration directory")
-	rootCmd.PersistentFlags().StringVar(&flags.profile, "profile", "", "Profile name (overrides WEBJJONKU_PROFILE and .webjjonku-profile)")
-	rootCmd.PersistentFlags().BoolVar(&flags.json, "json", false, "Output results in JSON format")
+	rootCmd.PersistentFlags().StringVar(&flags.configDir, "config-dir", "", "Base config directory (fallback: WEBJJONKU_CONFIG_DIR, then OS default)")
+	rootCmd.PersistentFlags().StringVar(&flags.profile, "profile", "", "Profile (fallback: WEBJJONKU_PROFILE, nearest .webjjonku-profile, then default)")
+	rootCmd.PersistentFlags().BoolVar(&flags.json, "json", false, "Print JSON, which may include credentials")
 
 	rootCmd.AddCommand(newUpCmd(flags))
 	rootCmd.AddCommand(newServeCmd(flags))
@@ -145,13 +145,13 @@ func bindHubStartFlags(cmd *cobra.Command, f *hubStartFlags) {
 	}
 	cmd.Flags().StringVar(&f.basePath, "base-path", "", "Reverse-proxy sub-path prefix (e.g. /jjonku)")
 	cmd.Flags().StringVar(&f.publicURL, "public-url", "", "External HTTPS base URL (e.g. https://example.com/jjonku)")
-	cmd.Flags().StringVar(&f.key, "key", "", "Set a static Magic Link and Bearer key (saved key takes precedence over WEBJJONKU_KEY)")
+	cmd.Flags().StringVar(&f.key, "key", "", "Pin one key for Magic Link, Bearer and OAuth approval (saved key before WEBJJONKU_KEY)")
 	cmd.Flags().StringVar(&f.relayURL, "relay", "", "Outbound relay server URL (e.g. https://relay.example.com)")
-	cmd.Flags().StringVar(&f.relayToken, "relay-token", "", "Set the relay token (saved token takes precedence over WEBJJONKU_RELAY_TOKEN)")
+	cmd.Flags().StringVar(&f.relayToken, "relay-token", "", "Relay token (saved token before WEBJJONKU_RELAY_TOKEN)")
 	cmd.Flags().StringVar(&f.tunnelSpec, "tunnel", "", "Outbound tunnel provider (e.g. portal, portal=https://s-h.day, relay=https://..., off)")
 	cmd.Flags().StringArrayVar(&f.tunnelOpts, "tunnel-opt", nil, "Provider-specific tunnel option (e.g. portal.service=my-box, portal.monitor=true)")
 	_ = cmd.Flags().MarkHidden("tunnel-opt")
-	cmd.Flags().BoolVar(&f.trustProxy, "trust-proxy", false, "Trust X-Forwarded-For and X-Real-IP for rate limiting only behind a trusted proxy")
+	cmd.Flags().BoolVar(&f.trustProxy, "trust-proxy", false, "Rate-limit by forwarded IP only if a trusted proxy strips or overwrites X-Forwarded-For and X-Real-IP on every request")
 	cmd.Flags().BoolVar(&f.readOnly, "read-only", false, "Disable file writes and git mutations")
 	cmd.Flags().BoolVar(&f.noShell, "no-shell", false, "Disable shell execution tools")
 	cmd.Flags().BoolVar(&f.noPush, "no-push", false, "Disable git push capability")

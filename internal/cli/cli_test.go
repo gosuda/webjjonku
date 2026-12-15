@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -187,24 +189,74 @@ func TestDoctorHealthyAndDegraded(t *testing.T) {
 	}
 }
 
-func TestFailuresListOpensTheDisplayedRecord(t *testing.T) {
-	dir := t.TempDir()
+func recordRuntimeFailure(t *testing.T, dir string) failure.Record {
+	t.Helper()
 	store, err := failure.NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := store.Record(failure.Input{Class: failure.ClassRuntime, Error: strings.Repeat("界", 110) + " end of diagnostic"})
+	record := store.Record(failure.Input{
+		Class:     failure.ClassRuntime,
+		Component: "workspace",
+		Tool:      "read_file",
+		Error:     strings.Repeat("界", 110) + " end of diagnostic",
+	})
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return record
+}
+
+func TestFailuresListOpensTheDisplayedRecord(t *testing.T) {
+	dir := t.TempDir()
+	record := recordRuntimeFailure(t, dir)
 	args := []string{"--config-dir", dir, "--profile", "default", "failures"}
 	list, _, err := execCLI(t, args...)
-	if err != nil || !utf8.ValidString(list) || !strings.Contains(list, record.ID) {
+	if err != nil || !utf8.ValidString(list) || !strings.HasPrefix(list, record.ID) {
 		t.Fatalf("expected the complete record ID and valid UTF-8, got %v: %s", err, list)
 	}
+	header, body, _ := strings.Cut(list, "\n")
+	if len(header) > 80 || !strings.Contains(header, record.Time.Local().Format(time.RFC3339Nano)) {
+		t.Fatalf("the ID and timestamp must fit on the first line: %q", header)
+	}
+	preview, _, _ := strings.Cut(body, "\n")
+	assertFailurePreview(t, preview, record)
 	detail, _, err := execCLI(t, append(args, strings.Fields(list)[0])...)
 	if err != nil || !strings.Contains(detail, record.ID) || !strings.Contains(detail, "end of diagnostic") {
 		t.Fatalf("the listed ID must open the complete record, got %v: %s", err, detail)
+	}
+}
+
+func assertFailurePreview(t *testing.T, preview string, record failure.Record) {
+	t.Helper()
+	start := strings.Index(preview, "界")
+	if !strings.HasPrefix(preview, " ") || start < 0 || start > 60 {
+		t.Fatalf("expected an indented diagnostic visible at 80 columns: %q", preview)
+	}
+	for _, field := range []string{string(record.Class), record.Tool, record.Fingerprint[:12]} {
+		if !strings.Contains(preview, field) {
+			t.Errorf("missing failure metadata %q in %q", field, preview)
+		}
+	}
+	if !strings.HasSuffix(preview, "...") || strings.Contains(preview, "end of diagnostic") {
+		t.Errorf("long diagnostics must be abbreviated in the list: %q", preview)
+	}
+}
+
+func TestFailuresPropagatesOutputErrors(t *testing.T) {
+	dir := t.TempDir()
+	record := recordRuntimeFailure(t, dir)
+	reader, writer := io.Pipe()
+	_ = reader.Close()
+	defer writer.Close()
+
+	for _, args := range [][]string{nil, {"--class", "panic"}, {record.ID}, {"--json"}, {record.ID, "--json"}} {
+		cmd := NewRootCmd()
+		cmd.SetOut(writer)
+		cmd.SetArgs(append([]string{"--config-dir", dir, "--profile", "default", "failures"}, args...))
+		if err := cmd.ExecuteContext(t.Context()); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("failures %v: expected closed pipe error, got %v", args, err)
+		}
 	}
 }
 
@@ -287,6 +339,15 @@ func TestOfflineUpdatePreservesInvalidConfig(t *testing.T) {
 	}
 }
 
+func assertRunningDoctor(t *testing.T, base, profile string, port int) {
+	t.Helper()
+	diagnosis, _, err := execCLI(t, "--config-dir", base, "--profile", profile, "doctor")
+	if err != nil || !strings.Contains(diagnosis, "Hub: running") ||
+		!strings.Contains(diagnosis, "port "+strconv.Itoa(port)) || strings.Contains(diagnosis, "webjjonku up") {
+		t.Fatalf("doctor must report the live port without telling users to start a second Hub: %v: %s", err, diagnosis)
+	}
+}
+
 func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 	base := t.TempDir()
 	cfgDir, err := hub.ResolveConfigDir(base, "personal")
@@ -323,10 +384,7 @@ func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 		t.Fatalf("unexpected live status output:\n%s", out)
 	}
 
-	diagnosis, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "doctor")
-	if err != nil || !strings.Contains(diagnosis, "Hub: running") || !strings.Contains(diagnosis, strconv.Itoa(h.Status().Port)) || strings.Contains(diagnosis, "webjjonku up") {
-		t.Fatalf("doctor must report the live port without telling users to start a second Hub: %v: %s", err, diagnosis)
-	}
+	assertRunningDoctor(t, base, "personal", h.Status().Port)
 
 	// Live config patch via CLI.
 	patchOut, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "config", "allowed-emails", "me@personal.dev", "--json")

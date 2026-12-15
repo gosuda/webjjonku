@@ -18,7 +18,7 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:     "status",
 		Short:   "Show hub status, attached workspaces and MCP endpoints",
-		Long:    "Show this profile's workspaces and MCP endpoints. If the hub is offline, show its saved connection details.",
+		Long:    "Show this profile's workspaces and MCP endpoints, or saved endpoints if offline.\n" + endpointNotice,
 		Example: "  webjjonku status --profile work",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, source, configDir, err := resolveProfileAndDir("", flags)
@@ -173,8 +173,8 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:     "rotate-link",
 		Aliases: []string{"rotate"},
-		Short:   "Replace the Magic Link, Bearer and OAuth approval keys",
-		Long:    "Replace this profile's Magic Link, Bearer and OAuth approval keys.\nTo invalidate issued OAuth tokens, use 'webjjonku revoke'.",
+		Short:   "Replace generated Magic Link, Bearer and OAuth approval keys",
+		Long:    "Replace this profile's generated Magic Link, Bearer and OAuth approval keys.\nA pinned key blocks rotation. Run 'webjjonku config set-key \"\"',\nremove --key and WEBJJONKU_KEY, then restart the hub.\nUse 'webjjonku revoke' to invalidate issued OAuth tokens.",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, _, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
@@ -248,7 +248,7 @@ func newRevokeCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "revoke",
 		Short: "Revoke all OAuth access and refresh tokens",
-		Long:  "Revoke this profile's OAuth access and refresh tokens.\nTo replace the Magic Link, Bearer and OAuth approval keys, use 'webjjonku rotate-link'.",
+		Long:  "Revoke this profile's OAuth access and refresh tokens.\nTo replace generated keys, use 'webjjonku rotate-link'.",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, _, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
