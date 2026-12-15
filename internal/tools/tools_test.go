@@ -402,6 +402,33 @@ func TestGlobBoundsOversizedRequests(t *testing.T) {
 	}
 }
 
+func TestGrepArgumentBoundary(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, false)
+	if err := os.WriteFile(filepath.Join(h.repo, "match.txt"), []byte("webjjonku\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := h.call("grep", map[string]any{
+		"pattern":      "WEBJJONKU",
+		"path":         ".",
+		"include_glob": "*.txt",
+		"context":      0,
+		"ignore_case":  true,
+		"files_only":   true,
+		"skip":         0,
+		"max_results":  1,
+	})
+	if got.IsError || !strings.Contains(got.Text, "match.txt") {
+		t.Fatalf("grep with supported arguments failed: %s", got.Text)
+	}
+	for _, extra := range []string{"max_bytes", "undocumented"} {
+		res := h.call("grep", map[string]any{"pattern": "webjjonku", extra: 1})
+		if !res.IsError || !strings.Contains(res.Text, extra) {
+			t.Errorf("grep accepted an unsupported argument %q: %s", extra, res.Text)
+		}
+	}
+}
+
 func TestFSToolsConfinementAndHashlineEdit(t *testing.T) {
 	h := newTestHarness(t, true)
 
@@ -513,12 +540,6 @@ func TestFSToolsConfinementAndHashlineEdit(t *testing.T) {
 	grepOut := h.call("grep", map[string]any{"pattern": "webjjonku"})
 	if grepOut.IsError || !strings.Contains(grepOut.Text, "hello.go") {
 		t.Fatalf("grep failed: %s", grepOut.Text)
-	}
-	for _, extra := range []string{"max_bytes", "undocumented"} {
-		res := h.call("grep", map[string]any{"pattern": "webjjonku", extra: 1})
-		if !res.IsError || !strings.Contains(res.Text, extra) {
-			t.Errorf("grep accepted an unsupported argument %q: %s", extra, res.Text)
-		}
 	}
 
 	batchOut := h.call("batch_read", map[string]any{
