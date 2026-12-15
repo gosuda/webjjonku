@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -59,10 +60,8 @@ func waitConnected(t *testing.T, srv *relay.Server, profile string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		for _, p := range srv.ConnectedProfiles() {
-			if p == profile {
-				return
-			}
+		if slices.Contains(srv.ConnectedProfiles(), profile) {
+			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -107,13 +106,18 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func TestRelayMultiProfileIsolationOffline503AndLogMasking(t *testing.T) {
-	t.Parallel()
+type relayFixture struct {
+	srv          *relay.Server
+	httpBase     string
+	url          string
+	logger       *zerolog.Logger
+	logBuf       *syncBuffer
+	workAuth     *auth.Engine
+	personalAuth *auth.Engine
+}
 
-	var logBuf syncBuffer
-	zl := zerolog.New(&logBuf).Level(zerolog.DebugLevel)
-	logger := &zl
-
+func newRelayFixture(t *testing.T, logger *zerolog.Logger, logBuf *syncBuffer) *relayFixture {
+	t.Helper()
 	relaySrv, err := relay.NewServer(relay.ServerConfig{
 		BasePath:          "/jjonku",
 		Token:             "relay-shared-secret-token-12345",
@@ -123,43 +127,41 @@ func TestRelayMultiProfileIsolationOffline503AndLogMasking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("relay.NewServer: %v", err)
 	}
-	defer func() { _ = relaySrv.Close() }()
+	t.Cleanup(func() { _ = relaySrv.Close() })
 
 	httpSrv := httptest.NewServer(relaySrv.Handler())
-	defer httpSrv.Close()
+	t.Cleanup(func() { httpSrv.Close() })
 
-	relayURL := httpSrv.URL + "/jjonku"
+	return &relayFixture{srv: relaySrv, httpBase: httpSrv.URL, url: httpSrv.URL + "/jjonku", logger: logger, logBuf: logBuf}
+}
 
-	// 1. Offline profile returns 503 hub_offline.
-	status, body := postMCPInitialize(t, relayURL+"/work/mcp", "dummy")
-	if status != http.StatusServiceUnavailable || !strings.Contains(body, "hub_offline") {
-		t.Fatalf("offline profile got status=%d body=%s, want 503 hub_offline", status, body)
-	}
-
-	// 2. Connect two isolated profiles ("work" and "personal") simultaneously.
-	workTransport, workAuth := buildProfileTransport(t, "/jjonku", "work", httpSrv.URL)
-	personalTransport, personalAuth := buildProfileTransport(t, "/jjonku", "personal", httpSrv.URL)
+func (f *relayFixture) startProfiles(t *testing.T) {
+	t.Helper()
+	workTransport, workAuth := buildProfileTransport(t, "/jjonku", "work", f.httpBase)
+	personalTransport, personalAuth := buildProfileTransport(t, "/jjonku", "personal", f.httpBase)
+	f.workAuth = workAuth
+	f.personalAuth = personalAuth
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 
 	workClient, err := relay.NewClient(relay.ClientConfig{
-		RelayURL:          relayURL,
+		RelayURL:          f.url,
 		Token:             "relay-shared-secret-token-12345",
 		Profile:           "work",
 		ServeListener:     workTransport.ServeListener,
-		Logger:            logger,
+		Logger:            f.logger,
 		KeepAliveInterval: 5 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("NewClient(work): %v", err)
 	}
 	personalClient, err := relay.NewClient(relay.ClientConfig{
-		RelayURL:          relayURL,
+		RelayURL:          f.url,
 		Token:             "relay-shared-secret-token-12345",
 		Profile:           "personal",
 		ServeListener:     personalTransport.ServeListener,
-		Logger:            logger,
+		Logger:            f.logger,
 		KeepAliveInterval: 5 * time.Second,
 	})
 	if err != nil {
@@ -169,60 +171,97 @@ func TestRelayMultiProfileIsolationOffline503AndLogMasking(t *testing.T) {
 	go func() { _ = workClient.Run(ctx) }()
 	go func() { _ = personalClient.Run(ctx) }()
 
-	waitConnected(t, relaySrv, "work")
-	waitConnected(t, relaySrv, "personal")
+	waitConnected(t, f.srv, "work")
+	waitConnected(t, f.srv, "personal")
+}
 
-	// 3. Magic Link routes cleanly to each isolated profile, and cross-profile keys fail with 401.
-	stWork, bodyWork := postMCPInitialize(t, workAuth.MagicURL(), "")
-	if stWork != http.StatusOK || !strings.Contains(bodyWork, "webjjonku-work") {
-		t.Fatalf("work Magic Link failed: status=%d body=%s", stWork, bodyWork)
+func (f *relayFixture) checkOffline(t *testing.T) {
+	t.Helper()
+	status, body := postMCPInitialize(t, f.url+"/work/mcp", "dummy")
+	if status != http.StatusServiceUnavailable || !strings.Contains(body, "hub_offline") {
+		t.Fatalf("offline profile got status=%d body=%s, want 503 hub_offline", status, body)
 	}
-	stPersonal, bodyPersonal := postMCPInitialize(t, personalAuth.MagicURL(), "")
-	if stPersonal != http.StatusOK || !strings.Contains(bodyPersonal, "webjjonku-personal") {
-		t.Fatalf("personal Magic Link failed: status=%d body=%s", stPersonal, bodyPersonal)
-	}
+}
 
+func (f *relayFixture) checkMagic(t *testing.T, eng *auth.Engine, label, want string) {
+	t.Helper()
+	status, body := postMCPInitialize(t, eng.MagicURL(), "")
+	if status != http.StatusOK || !strings.Contains(body, want) {
+		t.Fatalf("%s Magic Link failed: status=%d body=%s", label, status, body)
+	}
+}
+
+func (f *relayFixture) checkCrossProfile(t *testing.T) {
+	t.Helper()
 	// Cross-profile key on /work endpoint must be rejected (404 hides key validity).
-	crossURL := relayURL + "/work/m/" + personalAuth.MagicKey() + "/mcp"
-	stCross, _ := postMCPInitialize(t, crossURL, "")
-	if stCross != http.StatusNotFound {
-		t.Fatalf("cross-profile key status = %d, want 404", stCross)
+	crossURL := f.url + "/work/m/" + f.personalAuth.MagicKey() + "/mcp"
+	status, _ := postMCPInitialize(t, crossURL, "")
+	if status != http.StatusNotFound {
+		t.Fatalf("cross-profile key status = %d, want 404", status)
 	}
+}
 
-	// 4. Bearer auth over relay works too.
-	stBearer, bodyBearer := postMCPInitialize(t, workAuth.MCPURL(), workAuth.BearerKey())
-	if stBearer != http.StatusOK || !strings.Contains(bodyBearer, "webjjonku-work") {
-		t.Fatalf("work Bearer over relay failed: status=%d body=%s", stBearer, bodyBearer)
+func (f *relayFixture) checkBearer(t *testing.T) {
+	t.Helper()
+	status, body := postMCPInitialize(t, f.workAuth.MCPURL(), f.workAuth.BearerKey())
+	if status != http.StatusOK || !strings.Contains(body, "webjjonku-work") {
+		t.Fatalf("work Bearer over relay failed: status=%d body=%s", status, body)
 	}
+}
 
-	// 5. Health endpoint reports connected profiles.
-	hResp, err := http.Get(relayURL + "/healthz")
+func (f *relayFixture) checkHealth(t *testing.T) {
+	t.Helper()
+	resp, err := http.Get(f.url + "/healthz")
 	if err != nil {
 		t.Fatalf("GET healthz: %v", err)
 	}
-	defer hResp.Body.Close()
+	defer resp.Body.Close()
 	var health struct {
 		Status            string   `json:"status"`
 		ConnectedProfiles []string `json:"connectedProfiles"`
 	}
-	if err := json.NewDecoder(hResp.Body).Decode(&health); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
 		t.Fatalf("decode healthz: %v", err)
 	}
 	if health.Status != "ok" || len(health.ConnectedProfiles) != 2 {
 		t.Fatalf("unexpected healthz payload: %+v", health)
 	}
+}
 
-	// 6. SanitizePath redacts Magic Link secrets and logs never leak keys.
-	gotSanitized := relay.SanitizePath("/jjonku/work/m/" + workAuth.MagicKey() + "/mcp")
-	if strings.Contains(gotSanitized, workAuth.MagicKey()) || gotSanitized != "/jjonku/work/m/[REDACTED]/mcp" {
+func (f *relayFixture) checkSanitizeAndLogs(t *testing.T) {
+	t.Helper()
+	gotSanitized := relay.SanitizePath("/jjonku/work/m/" + f.workAuth.MagicKey() + "/mcp")
+	if strings.Contains(gotSanitized, f.workAuth.MagicKey()) || gotSanitized != "/jjonku/work/m/[REDACTED]/mcp" {
 		t.Fatalf("SanitizePath = %q, want /jjonku/work/m/[REDACTED]/mcp", gotSanitized)
 	}
-	if strings.Contains(logBuf.String(), workAuth.MagicKey()) || strings.Contains(logBuf.String(), personalAuth.MagicKey()) {
-		t.Fatalf("relay logs leaked magic key:\n%s", logBuf.String())
+	if strings.Contains(f.logBuf.String(), f.workAuth.MagicKey()) || strings.Contains(f.logBuf.String(), f.personalAuth.MagicKey()) {
+		t.Fatalf("relay logs leaked magic key:\n%s", f.logBuf.String())
 	}
+}
 
-	// 7. DerivePublicBaseURL matches expected sub-path + profile URL.
+func checkDeriveBaseURL(t *testing.T) {
+	t.Helper()
 	if got := relay.DerivePublicBaseURL("wss://relay.example.com/jjonku", "work"); got != "https://relay.example.com/jjonku/work" {
 		t.Fatalf("DerivePublicBaseURL = %q, want https://relay.example.com/jjonku/work", got)
 	}
+}
+
+func TestRelayMultiProfileIsolationOffline503AndLogMasking(t *testing.T) {
+	t.Parallel()
+
+	var logBuf syncBuffer
+	zl := zerolog.New(&logBuf).Level(zerolog.DebugLevel)
+	logger := &zl
+
+	f := newRelayFixture(t, logger, &logBuf)
+
+	f.checkOffline(t)
+	f.startProfiles(t)
+	f.checkMagic(t, f.workAuth, "work", "webjjonku-work")
+	f.checkMagic(t, f.personalAuth, "personal", "webjjonku-personal")
+	f.checkCrossProfile(t)
+	f.checkBearer(t)
+	f.checkHealth(t)
+	f.checkSanitizeAndLogs(t)
+	checkDeriveBaseURL(t)
 }

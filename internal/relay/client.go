@@ -173,14 +173,12 @@ func DerivePublicBaseURL(relayURL, profile string) string {
 func (c *Client) Run(ctx context.Context) error {
 	backoff := initialBackoff
 
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-
+	for ctx.Err() == nil {
 		connectedAt, err := c.runOnce(ctx)
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return nil
+		default:
 		}
 
 		if c.onStateChange != nil {
@@ -202,11 +200,9 @@ func (c *Client) Run(ctx context.Context) error {
 			return nil
 		case <-timer.C:
 		}
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
-		}
+		backoff = min(backoff*2, maxBackoff)
 	}
+	return nil
 }
 
 func (c *Client) runOnce(ctx context.Context) (time.Time, error) {
