@@ -308,6 +308,17 @@ func TestServerSpecsAndRootDetector(t *testing.T) {
 	t.Parallel()
 
 	specs := DefaultServerSpecs()
+	checkServerSpecs(t, specs)
+
+	checkLangIDs(t)
+
+	checkProjectRoot(t)
+
+	checkPyrightFallback(t, specs)
+}
+
+func checkServerSpecs(t *testing.T, specs []ServerSpec) {
+	t.Helper()
 	wantNames := map[string]bool{
 		"gopls":                      false,
 		"typescript-language-server": false,
@@ -328,8 +339,10 @@ func TestServerSpecsAndRootDetector(t *testing.T) {
 			t.Fatalf("missing built-in server spec %q", name)
 		}
 	}
+}
 
-	// Verify language IDs across extensions.
+func checkLangIDs(t *testing.T) {
+	t.Helper()
 	pool := NewPool()
 	defer func() { _ = pool.Close() }()
 	langCases := map[string]string{
@@ -350,8 +363,10 @@ func TestServerSpecsAndRootDetector(t *testing.T) {
 			t.Fatalf("MatchSpec(%q) = (%q, %v), want (%q, true)", file, lang, ok, wantLang)
 		}
 	}
+}
 
-	// Verify upward marker walk stops at workspace root and prefers nested marker.
+func checkProjectRoot(t *testing.T) {
+	t.Helper()
 	ws := t.TempDir()
 	nestedMod := filepath.Join(ws, "services", "api")
 	deepDir := filepath.Join(nestedMod, "internal", "handler")
@@ -365,8 +380,6 @@ func TestServerSpecsAndRootDetector(t *testing.T) {
 	if gotRoot != nestedMod {
 		t.Fatalf("FindProjectRoot = %q, want %q", gotRoot, nestedMod)
 	}
-
-	// Without marker, defaults to workspace root.
 	otherDir := filepath.Join(ws, "orphan", "sub")
 	if err := os.MkdirAll(otherDir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -375,8 +388,10 @@ func TestServerSpecsAndRootDetector(t *testing.T) {
 	if gotDefault != ws {
 		t.Fatalf("FindProjectRoot fallback = %q, want %q", gotDefault, ws)
 	}
+}
 
-	// Verify pyright fallback binary resolution when primary is absent.
+func checkPyrightFallback(t *testing.T, specs []ServerSpec) {
+	t.Helper()
 	var pySpec ServerSpec
 	for _, s := range specs {
 		if s.Name == "pyright-langserver" {
@@ -427,7 +442,7 @@ func TestJSONRPCFraming(t *testing.T) {
 	// Multi-byte UTF-8 payload (Korean + emoji) with case-insensitive header and extra Content-Type.
 	payload := []byte(`{"jsonrpc":"2.0","method":"test","params":{"text":"한글 🚀"}}`)
 	raw := fmt.Sprintf("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: %d\r\n\r\n%s", len(payload), payload)
-	got, err := readFrame(bufio.NewReader(strings.NewReader(raw)), maxFrameSize)
+	got, err := readFrame(bufio.NewReader(strings.NewReader(raw)))
 	if err != nil {
 		t.Fatalf("readFrame failed: %v", err)
 	}
@@ -436,14 +451,180 @@ func TestJSONRPCFraming(t *testing.T) {
 	}
 
 	huge := fmt.Sprintf("Content-Length: %d\r\n\r\n{}", maxFrameSize+1)
-	if _, err := readFrame(bufio.NewReader(strings.NewReader(huge)), maxFrameSize); err == nil {
+	if _, err := readFrame(bufio.NewReader(strings.NewReader(huge))); err == nil {
 		t.Fatalf("expected oversized frame to be rejected")
 	}
 
 	missing := "Content-Type: application/json\r\n\r\n{}"
-	if _, err := readFrame(bufio.NewReader(strings.NewReader(missing)), maxFrameSize); err == nil {
+	if _, err := readFrame(bufio.NewReader(strings.NewReader(missing))); err == nil {
 		t.Fatalf("expected missing Content-Length to be rejected")
 	}
+}
+
+func checkMockDiagFresh(t *testing.T, ctx context.Context, pool *Pool, root, filePath, initial string) {
+	t.Helper()
+	diags1, err := pool.PostEditDiagnostics(ctx, root, filePath, initial)
+	if err != nil {
+		t.Fatalf("PostEditDiagnostics #1 error: %v", err)
+	}
+	if len(diags1) != 1 || diags1[0].Message != "first error" || diags1[0].Code != "E100" {
+		t.Fatalf("unexpected diagnostics #1: %+v", diags1)
+	}
+	active := pool.ActiveServers()
+	if len(active) != 1 || !active[0].Running || active[0].Name != "mock-lsp" || active[0].PID <= 0 {
+		t.Fatalf("unexpected ActiveServers: %+v", active)
+	}
+}
+
+func checkMockDiagLedger(t *testing.T, ctx context.Context, pool *Pool, root, filePath, initial string) {
+	t.Helper()
+	diags2, err := pool.PostEditDiagnostics(ctx, root, filePath, initial)
+	if err != nil {
+		t.Fatalf("PostEditDiagnostics #2 error: %v", err)
+	}
+	if len(diags2) != 0 {
+		t.Fatalf("expected 0 fresh diagnostics on repeat, got %+v", diags2)
+	}
+	clean := strings.ReplaceAll(initial, "// DIAG_ERR:first error", "")
+	diags3, err := pool.PostEditDiagnostics(ctx, root, filePath, clean)
+	if err != nil || len(diags3) != 0 {
+		t.Fatalf("expected 0 diagnostics after fix, got (%+v, %v)", diags3, err)
+	}
+	diags4, err := pool.PostEditDiagnostics(ctx, root, filePath, initial)
+	if err != nil || len(diags4) != 1 {
+		t.Fatalf("expected reintroduced error to report again, got (%+v, %v)", diags4, err)
+	}
+}
+
+func checkMockBulkDiagnostics(t *testing.T, ctx context.Context, pool *Pool, root, filePath, initial string) {
+	t.Helper()
+	diagsBulk, err := pool.PostEditDiagnostics(ctx, root, filePath, "// DIAG_BULK:30\n")
+	if err != nil {
+		t.Fatalf("PostEditDiagnostics bulk error: %v", err)
+	}
+	if len(diagsBulk) != MaxInlineDiagnostics {
+		t.Fatalf("bulk diagnostics len = %d, want %d", len(diagsBulk), MaxInlineDiagnostics)
+	}
+	if err := os.WriteFile(filePath, []byte(initial), 0o600); err != nil {
+		t.Fatalf("restore sample: %v", err)
+	}
+}
+
+func checkMockDiagnosticsAction(t *testing.T, ctx context.Context, pool *Pool, root string) Response {
+	t.Helper()
+	resp, err := pool.Execute(ctx, root, Request{Action: "diagnostics", Path: "sample.mock"})
+	if err != nil || len(resp.Diagnostics) != 1 {
+		t.Fatalf("Execute diagnostics = (%+v, %v)", resp, err)
+	}
+	return resp
+}
+
+func checkMockDefinition(t *testing.T, ctx context.Context, pool *Pool, root string) Response {
+	t.Helper()
+	resp, err := pool.Execute(ctx, root, Request{Action: "definition", Path: "sample.mock", Line: 2, Symbol: "alpha#2"})
+	if err != nil || len(resp.Locations) != 1 || resp.Locations[0].Line != 2 || resp.Locations[0].Column != 6 {
+		t.Fatalf("Execute definition = (%+v, %v)", resp, err)
+	}
+	return resp
+}
+
+func checkMockTypeDefinition(t *testing.T, ctx context.Context, pool *Pool, root string) Response {
+	t.Helper()
+	resp, err := pool.Execute(ctx, root, Request{Action: "type_definition", Path: "sample.mock", Line: 2, Symbol: "alpha"})
+	if err != nil || len(resp.Locations) != 1 || resp.Locations[0].Line != 3 {
+		t.Fatalf("Execute type_definition = (%+v, %v)", resp, err)
+	}
+	return resp
+}
+
+func checkMockImplementation(t *testing.T, ctx context.Context, pool *Pool, root string) Response {
+	t.Helper()
+	resp, err := pool.Execute(ctx, root, Request{Action: "implementation", Path: "sample.mock", Line: 2, Symbol: "alpha"})
+	if err != nil || len(resp.Locations) != 1 || resp.Locations[0].Line != 4 {
+		t.Fatalf("Execute implementation = (%+v, %v)", resp, err)
+	}
+	return resp
+}
+
+func checkMockReferences(t *testing.T, ctx context.Context, pool *Pool, root string) Response {
+	t.Helper()
+	// Line 2: `const label = "한글 🚀"; alpha := alpha + 1`
+	// `const label = "` (15) + `한`(1)+`글`(1)+` `(1)+`🚀`(2) = 20 + `"; `(3) = 23 (1st alpha) + `alpha := `(9) = 32 (2nd alpha)
+	resp, err := pool.Execute(ctx, root, Request{Action: "references", Path: "sample.mock", Line: 2, Symbol: "alpha#2"})
+	if err != nil || len(resp.Locations) != 2 {
+		t.Fatalf("Execute references = (%+v, %v)", resp, err)
+	}
+	// Column is 1-based in FileLocation, so 0-based UTF-16 col 32 -> 1-based col 33.
+	if resp.Locations[0].Line != 2 || resp.Locations[0].Column != 33 {
+		t.Fatalf("references echoed pos = (%d, %d), want (2, 33)", resp.Locations[0].Line, resp.Locations[0].Column)
+	}
+	return resp
+}
+
+func checkMockHover(t *testing.T, ctx context.Context, pool *Pool, root string) Response {
+	t.Helper()
+	resp, err := pool.Execute(ctx, root, Request{Action: "hover", Path: "sample.mock", Line: 2, Symbol: "alpha#2"})
+	if err != nil {
+		t.Fatalf("Execute hover error: %v", err)
+	}
+	if !strings.Contains(resp.Hover, "한글 hover 🚀 at line=1 col=32") {
+		t.Fatalf("unexpected hover text: %q", resp.Hover)
+	}
+	return resp
+}
+
+func checkMockSymbols(t *testing.T, ctx context.Context, pool *Pool, root string) (Response, Response) {
+	t.Helper()
+	docResp, err := pool.Execute(ctx, root, Request{Action: "symbols", Path: "sample.mock"})
+	if err != nil || len(docResp.Symbols) != 2 || docResp.Symbols[1].ContainerName != "Greeter" {
+		t.Fatalf("Execute document symbols = (%+v, %v)", docResp, err)
+	}
+	wsResp, err := pool.Execute(ctx, root, Request{Action: "symbols", Query: "Alpha"})
+	if err != nil || len(wsResp.Symbols) != 1 || wsResp.Symbols[0].Name != "Workspace_Alpha" {
+		t.Fatalf("Execute workspace symbols = (%+v, %v)", wsResp, err)
+	}
+	return docResp, wsResp
+}
+
+func checkMockRename(t *testing.T, ctx context.Context, pool *Pool, root, filePath string) Response {
+	t.Helper()
+	preview, err := pool.Execute(ctx, root, Request{Action: "rename", Path: "sample.mock", Line: 2, Symbol: "alpha#2", NewName: "beta", Apply: false})
+	if err != nil || len(preview.Applied) != 0 {
+		t.Fatalf("Execute rename preview = (%+v, %v)", preview, err)
+	}
+	applied, err := pool.Execute(ctx, root, Request{Action: "rename", Path: "sample.mock", Line: 2, Symbol: "alpha#2", NewName: "beta", Apply: true})
+	if err != nil || len(applied.Applied) != 1 {
+		t.Fatalf("Execute rename apply = (%+v, %v)", applied, err)
+	}
+	after, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatalf("read renamed file: %v", err)
+	}
+	if !strings.Contains(string(after), `const label = "한글 🚀"; alpha := beta + 1`) {
+		t.Fatalf("rename did not replace exact UTF-16 span on multi-byte line:\n%s", string(after))
+	}
+	docChanges, err := pool.Execute(ctx, root, Request{Action: "rename", Path: "sample.mock", Line: 2, Symbol: "beta", NewName: "doc_gamma", Apply: true})
+	if err != nil || len(docChanges.Applied) != 1 {
+		t.Fatalf("Execute rename documentChanges = (%+v, %v)", docChanges, err)
+	}
+	afterDoc, _ := os.ReadFile(filePath)
+	if !strings.Contains(string(afterDoc), `alpha := doc_gamma + 1`) {
+		t.Fatalf("documentChanges rename failed:\n%s", string(afterDoc))
+	}
+	return applied
+}
+
+func checkMockCodeActions(t *testing.T, ctx context.Context, pool *Pool, root, filePath string) Response {
+	t.Helper()
+	resp, err := pool.Execute(ctx, root, Request{Action: "code_actions", Path: "sample.mock", Line: 1, Apply: true})
+	if err != nil || len(resp.CodeActions) != 1 || len(resp.Applied) != 1 {
+		t.Fatalf("Execute code_actions = (%+v, %v)", resp, err)
+	}
+	after, _ := os.ReadFile(filePath)
+	if !strings.HasPrefix(string(after), "// FIXED_BY_CODE_ACTION\n") {
+		t.Fatalf("code_action edit not applied:\n%s", string(after))
+	}
+	return resp
 }
 
 func TestPoolMockLSPAllActionsAndDiagnostics(t *testing.T) {
@@ -475,148 +656,30 @@ func TestPoolMockLSPAllActionsAndDiagnostics(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. PostEditDiagnostics receives fresh error from mock LSP + handles server-to-client requests cleanly.
-	diags1, err := pool.PostEditDiagnostics(ctx, root, filePath, initial)
-	if err != nil {
-		t.Fatalf("PostEditDiagnostics #1 error: %v", err)
-	}
-	if len(diags1) != 1 || diags1[0].Message != "first error" || diags1[0].Code != "E100" {
-		t.Fatalf("unexpected diagnostics #1: %+v", diags1)
-	}
+	checkMockDiagFresh(t, ctx, pool, root, filePath, initial)
 
-	// ActiveServers reports the running subprocess.
-	active := pool.ActiveServers()
-	if len(active) != 1 || !active[0].Running || active[0].Name != "mock-lsp" || active[0].PID <= 0 {
-		t.Fatalf("unexpected ActiveServers: %+v", active)
-	}
+	checkMockDiagLedger(t, ctx, pool, root, filePath, initial)
 
-	// 2. Same error unchanged -> 0 fresh diagnostics via DiagnosticsLedger.
-	diags2, err := pool.PostEditDiagnostics(ctx, root, filePath, initial)
-	if err != nil {
-		t.Fatalf("PostEditDiagnostics #2 error: %v", err)
-	}
-	if len(diags2) != 0 {
-		t.Fatalf("expected 0 fresh diagnostics on repeat, got %+v", diags2)
-	}
-
-	// 3. Clear error -> 0, then reintroduce -> reported again.
-	clean := strings.ReplaceAll(initial, "// DIAG_ERR:first error", "")
-	diags3, err := pool.PostEditDiagnostics(ctx, root, filePath, clean)
-	if err != nil || len(diags3) != 0 {
-		t.Fatalf("expected 0 diagnostics after fix, got (%+v, %v)", diags3, err)
-	}
-	diags4, err := pool.PostEditDiagnostics(ctx, root, filePath, initial)
-	if err != nil || len(diags4) != 1 {
-		t.Fatalf("expected reintroduced error to report again, got (%+v, %v)", diags4, err)
-	}
-
-	// 4. Bulk diagnostics capped at 20.
-	bulkContent := "// DIAG_BULK:30\n"
-	diagsBulk, err := pool.PostEditDiagnostics(ctx, root, filePath, bulkContent)
-	if err != nil {
-		t.Fatalf("PostEditDiagnostics bulk error: %v", err)
-	}
-	if len(diagsBulk) != MaxInlineDiagnostics {
-		t.Fatalf("bulk diagnostics len = %d, want %d", len(diagsBulk), MaxInlineDiagnostics)
-	}
-
-	// Restore file content on disk and sync for Execute tests.
-	if err := os.WriteFile(filePath, []byte(initial), 0o600); err != nil {
-		t.Fatalf("restore sample: %v", err)
-	}
+	checkMockBulkDiagnostics(t, ctx, pool, root, filePath, initial)
 
 	// 5. Execute all 9 actions.
-	// 5a. diagnostics
-	diagResp, err := pool.Execute(ctx, root, Request{Action: "diagnostics", Path: "sample.mock"})
-	if err != nil || len(diagResp.Diagnostics) != 1 {
-		t.Fatalf("Execute diagnostics = (%+v, %v)", diagResp, err)
-	}
+	diagResp := checkMockDiagnosticsAction(t, ctx, pool, root)
 
-	// 5b. definition (LocationLink)
-	defResp, err := pool.Execute(ctx, root, Request{Action: "definition", Path: "sample.mock", Line: 2, Symbol: "alpha#2"})
-	if err != nil || len(defResp.Locations) != 1 || defResp.Locations[0].Line != 2 || defResp.Locations[0].Column != 6 {
-		t.Fatalf("Execute definition = (%+v, %v)", defResp, err)
-	}
+	defResp := checkMockDefinition(t, ctx, pool, root)
 
-	// 5c. type_definition (single Location)
-	tdefResp, err := pool.Execute(ctx, root, Request{Action: "type_definition", Path: "sample.mock", Line: 2, Symbol: "alpha"})
-	if err != nil || len(tdefResp.Locations) != 1 || tdefResp.Locations[0].Line != 3 {
-		t.Fatalf("Execute type_definition = (%+v, %v)", tdefResp, err)
-	}
+	tdefResp := checkMockTypeDefinition(t, ctx, pool, root)
 
-	// 5d. implementation ([]Location)
-	implResp, err := pool.Execute(ctx, root, Request{Action: "implementation", Path: "sample.mock", Line: 2, Symbol: "alpha"})
-	if err != nil || len(implResp.Locations) != 1 || implResp.Locations[0].Line != 4 {
-		t.Fatalf("Execute implementation = (%+v, %v)", implResp, err)
-	}
+	implResp := checkMockImplementation(t, ctx, pool, root)
 
-	// 5e. references (verifies UTF-16 column transmitted over wire for alpha#2 after Korean + emoji!)
-	// Line 2: `const label = "한글 🚀"; alpha := alpha + 1`
-	// `const label = "` (15) + `한`(1)+`글`(1)+` `(1)+`🚀`(2) = 20 + `"; `(3) = 23 (1st alpha) + `alpha := `(9) = 32 (2nd alpha)
-	refResp, err := pool.Execute(ctx, root, Request{Action: "references", Path: "sample.mock", Line: 2, Symbol: "alpha#2"})
-	if err != nil || len(refResp.Locations) != 2 {
-		t.Fatalf("Execute references = (%+v, %v)", refResp, err)
-	}
-	// Column is 1-based in FileLocation, so 0-based UTF-16 col 32 -> 1-based col 33.
-	if refResp.Locations[0].Line != 2 || refResp.Locations[0].Column != 33 {
-		t.Fatalf("references echoed pos = (%d, %d), want (2, 33)", refResp.Locations[0].Line, refResp.Locations[0].Column)
-	}
+	refResp := checkMockReferences(t, ctx, pool, root)
 
-	// 5f. hover (verifies Korean + emoji JSON-RPC framing AND exact UTF-16 column 32)
-	hoverResp, err := pool.Execute(ctx, root, Request{Action: "hover", Path: "sample.mock", Line: 2, Symbol: "alpha#2"})
-	if err != nil {
-		t.Fatalf("Execute hover error: %v", err)
-	}
-	if !strings.Contains(hoverResp.Hover, "한글 hover 🚀 at line=1 col=32") {
-		t.Fatalf("unexpected hover text: %q", hoverResp.Hover)
-	}
+	hoverResp := checkMockHover(t, ctx, pool, root)
 
-	// 5g. symbols (document symbols with nested children AND workspace symbols)
-	docSymResp, err := pool.Execute(ctx, root, Request{Action: "symbols", Path: "sample.mock"})
-	if err != nil || len(docSymResp.Symbols) != 2 || docSymResp.Symbols[1].ContainerName != "Greeter" {
-		t.Fatalf("Execute document symbols = (%+v, %v)", docSymResp, err)
-	}
-	wsSymResp, err := pool.Execute(ctx, root, Request{Action: "symbols", Query: "Alpha"})
-	if err != nil || len(wsSymResp.Symbols) != 1 || wsSymResp.Symbols[0].Name != "Workspace_Alpha" {
-		t.Fatalf("Execute workspace symbols = (%+v, %v)", wsSymResp, err)
-	}
+	docSymResp, wsSymResp := checkMockSymbols(t, ctx, pool, root)
 
-	// 5h. rename (preview first, then apply=true on line with Korean + emoji, and documentChanges)
-	renPreview, err := pool.Execute(ctx, root, Request{Action: "rename", Path: "sample.mock", Line: 2, Symbol: "alpha#2", NewName: "beta", Apply: false})
-	if err != nil || len(renPreview.Applied) != 0 {
-		t.Fatalf("Execute rename preview = (%+v, %v)", renPreview, err)
-	}
-	renApply, err := pool.Execute(ctx, root, Request{Action: "rename", Path: "sample.mock", Line: 2, Symbol: "alpha#2", NewName: "beta", Apply: true})
-	if err != nil || len(renApply.Applied) != 1 {
-		t.Fatalf("Execute rename apply = (%+v, %v)", renApply, err)
-	}
-	afterRename, err := os.ReadFile(filePath)
-	if err != nil {
-		t.Fatalf("read renamed file: %v", err)
-	}
-	if !strings.Contains(string(afterRename), `const label = "한글 🚀"; alpha := beta + 1`) {
-		t.Fatalf("rename did not replace exact UTF-16 span on multi-byte line:\n%s", string(afterRename))
-	}
+	renApply := checkMockRename(t, ctx, pool, root, filePath)
 
-	// Also test documentChanges form of WorkspaceEdit.
-	renDocChanges, err := pool.Execute(ctx, root, Request{Action: "rename", Path: "sample.mock", Line: 2, Symbol: "beta", NewName: "doc_gamma", Apply: true})
-	if err != nil || len(renDocChanges.Applied) != 1 {
-		t.Fatalf("Execute rename documentChanges = (%+v, %v)", renDocChanges, err)
-	}
-	afterDocChanges, _ := os.ReadFile(filePath)
-	if !strings.Contains(string(afterDocChanges), `alpha := doc_gamma + 1`) {
-		t.Fatalf("documentChanges rename failed:\n%s", string(afterDocChanges))
-	}
-
-	// 5i. code_actions (preview + apply=true)
-	caResp, err := pool.Execute(ctx, root, Request{Action: "code_actions", Path: "sample.mock", Line: 1, Apply: true})
-	if err != nil || len(caResp.CodeActions) != 1 || len(caResp.Applied) != 1 {
-		t.Fatalf("Execute code_actions = (%+v, %v)", caResp, err)
-	}
-	afterCA, _ := os.ReadFile(filePath)
-	if !strings.HasPrefix(string(afterCA), "// FIXED_BY_CODE_ACTION\n") {
-		t.Fatalf("code_action edit not applied:\n%s", string(afterCA))
-	}
+	caResp := checkMockCodeActions(t, ctx, pool, root, filePath)
 
 	// Verify zero em-dashes across all response texts.
 	for _, r := range []Response{diagResp, defResp, tdefResp, implResp, refResp, hoverResp, docSymResp, wsSymResp, renApply, caResp} {
@@ -1120,6 +1183,7 @@ func TestSymlinkEscapeBlocked(t *testing.T) {
 	}
 
 	t.Run("Pool.Execute diagnostics rejects escaping and dangling symlinks", func(t *testing.T) {
+		t.Parallel()
 		pool := NewPool(WithLookPath(func(string) (string, error) {
 			return "", exec.ErrNotFound
 		}))
@@ -1152,6 +1216,7 @@ func TestSymlinkEscapeBlocked(t *testing.T) {
 	})
 
 	t.Run("applyFileEdits rejects rename and code_actions targeting escaping symlink", func(t *testing.T) {
+		t.Parallel()
 		validMock := filepath.Join(root, "valid.mock")
 		if err := os.WriteFile(validMock, []byte("const alpha = 1\n"), 0o600); err != nil {
 			t.Fatalf("write valid.mock: %v", err)
@@ -1197,6 +1262,7 @@ func TestSymlinkEscapeBlocked(t *testing.T) {
 	})
 
 	t.Run("applyFileEdits rejects rename targeting dangling escaping symlink", func(t *testing.T) {
+		t.Parallel()
 		validMock := filepath.Join(root, "valid_dangling.mock")
 		if err := os.WriteFile(validMock, []byte("const alpha = 1\n"), 0o600); err != nil {
 			t.Fatalf("write valid_dangling.mock: %v", err)
@@ -1229,6 +1295,7 @@ func TestSymlinkEscapeBlocked(t *testing.T) {
 	})
 
 	t.Run("isPathWithinRoot canonical symlink matrix", func(t *testing.T) {
+		t.Parallel()
 		if isPathWithinRoot(root, escapeLink) {
 			t.Fatalf("isPathWithinRoot allowed escaping file symlink %q", escapeLink)
 		}
