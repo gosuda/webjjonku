@@ -276,7 +276,7 @@ func saveSnapFramesAtomic(snapDir, prefix string, frames []snapcompact.Frame) ([
 
 func resolveSnapDir(deps *Deps, activeRoot string) string {
 	if deps != nil && deps.SnapDir != nil {
-		if d := strings.TrimSpace(deps.SnapDir()); d != "" {
+		if d := strings.TrimSpace(deps.SnapDir(activeRoot)); d != "" {
 			return d
 		}
 	}

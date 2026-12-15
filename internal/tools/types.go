@@ -39,7 +39,7 @@ type Deps struct {
 	InvalidateReadCache   func(canonicalPath string)
 	Vault                 *secretshield.Vault
 	SnapCompact           *snapcompact.Engine
-	SnapDir               func() string
+	SnapDir               func(activeRoot string) string
 	OnWorkspaceSwitch     func(ctx context.Context, newRoot string)
 	OnChatWorkspaceSwitch func(ctx context.Context, chatID, newRoot string)
 	DeferLSPToMiddleware  bool

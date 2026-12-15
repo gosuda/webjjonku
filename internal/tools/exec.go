@@ -76,10 +76,14 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 					}
 					rootPath = wsRoot
 				}
+				const attachFirst = "attach a workspace before running exec_command"
 				workdir := rootPath
 				if args.Workdir != "" {
 					resolved, err := deps.Workspace.ResolvePathInWorkspaceFor(chatID, args.Workspace, args.Workdir)
 					if err != nil {
+						if rootPath == "" {
+							return ToolOutcome{IsError: true, Text: err.Error() + "; " + attachFirst}
+						}
 						return ToolOutcome{IsError: true, Text: err.Error()}
 					}
 					info, statErr := os.Stat(resolved.AbsPath)
@@ -92,15 +96,16 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 					workdir = resolved.AbsPath
 					rootPath = resolved.Root
 				}
+				if workdir == "" {
+					return ToolOutcome{IsError: true, Text: "no active workspace; " + attachFirst}
+				}
 
-				if deps.Checkpoints != nil && workdir != "" {
+				if deps.Checkpoints != nil {
 					cpRoot := rootPath
 					if subRepo, ok := findEnclosingGitRepo(workdir, rootPath); ok {
 						cpRoot = subRepo
 					}
-					if cpRoot != "" {
-						_ = deps.Checkpoints.RecordPreMutation(ctx, cpRoot)
-					}
+					_ = deps.Checkpoints.RecordPreMutation(ctx, cpRoot)
 				}
 
 				res, err := deps.Exec.ExecCommand(ctx, execmgr.ExecRequest{

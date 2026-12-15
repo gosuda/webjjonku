@@ -1446,6 +1446,90 @@ func TestSelfBudgetedToolsBypassStep7AndStep8Truncation(t *testing.T) {
 	}
 }
 
+func TestExecCommandRequiresWorkspaceAfterLastDetach(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cfg := config.Default()
+	cfg.Roots = []string{t.TempDir()}
+	rt, err := NewRuntime(ctx, RuntimeOptions{ConfigDir: t.TempDir(), Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
+	defer cleanup()
+	ws := rt.Workspace()
+	if err := ws.DetachMount(ws.Mounts()[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if rt.ActiveRoot() != "" || rt.ActiveRootFor("detached") != "" {
+		t.Errorf("runtime still reports startup root: default=%q chat=%q", rt.ActiveRoot(), rt.ActiveRootFor("detached"))
+	}
+	res := callMCPTool(t, ctx, cs, "exec_command", map[string]any{"chat_id": "detached", "cmd": "echo unexpected"})
+	if !res.IsError || !strings.Contains(strings.ToLower(firstTextContent(t, res)), "attach") {
+		t.Fatalf("expected attach-first error, got %s", firstTextContent(t, res))
+	}
+}
+
+func TestFrameToolsSaveInChatWorkspace(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	defaultRoot, chatRoot := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(chatRoot, "source.txt"), []byte(strings.Repeat("sample text ", 200)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Roots = []string{defaultRoot, chatRoot}
+	cfg.SnapCompact.FrameSize = 768
+	cfg.SnapCompact.MinTokens = 0
+	rt, err := NewRuntime(ctx, RuntimeOptions{ConfigDir: t.TempDir(), Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
+	defer cleanup()
+	const chatID = "frame-chat"
+	if res := callMCPTool(t, ctx, cs, "set_project_root", map[string]any{"chat_id": chatID, "path": chatRoot}); res.IsError {
+		t.Fatal(firstTextContent(t, res))
+	}
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"pack_to_frames", map[string]any{
+			"chat_id": chatID,
+			"mode":    "file_only",
+			"sources": []map[string]string{{"kind": "file", "target": "source.txt"}},
+		}},
+		{"session_handoff", map[string]any{"chat_id": chatID, "goal": "frame fixture", "save_snap_frames": true}},
+	} {
+		res := callMCPTool(t, ctx, cs, tc.tool, tc.args)
+		text := firstTextContent(t, res)
+		if res.IsError {
+			t.Fatalf("%s: %s", tc.tool, text)
+		}
+		frames, err := os.ReadDir(filepath.Join(chatRoot, ".webjjonku", "snap-frames"))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.tool, err)
+		}
+		found := false
+		for _, frame := range frames {
+			if strings.HasSuffix(frame.Name(), ".png") && strings.Contains(text, frame.Name()) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%s did not save its reported frame to the chat workspace: %s", tc.tool, text)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(defaultRoot, ".webjjonku", "snap-frames")); !os.IsNotExist(err) {
+		t.Fatalf("chat frames reached the default workspace: %v", err)
+	}
+}
+
 func TestWorkspaceSwitchSharedArtifactStoreRoundTrip(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/hashline"
 	"gosuda.org/webjjonku/internal/hub"
+	"gosuda.org/webjjonku/internal/lock"
 )
 
 func TestResolveProfilePriority(t *testing.T) {
@@ -162,6 +164,137 @@ func TestHubMultiAttachDetachEnvIsolationAndIdleAutoExit(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("Hub did not auto-exit after all attachers disconnected")
+	}
+}
+
+func requireDetach(t *testing.T, detached <-chan string, root string) {
+	t.Helper()
+	select {
+	case got := <-detached:
+		if got != root {
+			t.Fatalf("detached %q, want %q", got, root)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no detach event")
+	}
+}
+
+func TestHubFinalDetachClearsWorkspaceUntilReattach(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	ctx := t.Context()
+	cfgDir := t.TempDir()
+	cfg := config.Default()
+	cfg.Port = 0
+	cfg.KeepAwake = false
+	detached := make(chan string, 2)
+	h, err := hub.Start(ctx, hub.Options{
+		ConfigDir: cfgDir,
+		Config:    cfg,
+		KeepHub:   true,
+		OnEvent: func(ev hub.Event) {
+			if ev.Kind == "detach" {
+				detached <- ev.Workspace
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	rt := h.Runtime()
+	artifacts := rt.Artifacts()
+	root := t.TempDir()
+	skillDir := filepath.Join(root, ".agents", "skills", "mounted-only")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: mounted-only\ndescription: Fixture\n---\nFixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkSkill := func(want bool) {
+		t.Helper()
+		catalog, err := rt.Skills().List("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, got := catalog.Lookup("mounted-only"); got != want {
+			t.Fatalf("mounted-only skill present = %v, want %v", got, want)
+		}
+	}
+
+	first, err := hub.Attach(ctx, cfgDir, hub.AttachRequest{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSkill(true)
+	mountedSearch := rt.Search()
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireDetach(t, detached, first.Root)
+	if rt.ActiveRoot() != "" || rt.ActiveRootFor("other") != "" {
+		t.Errorf("detached roots: default=%q chat=%q", rt.ActiveRoot(), rt.ActiveRootFor("other"))
+	}
+	checkSkill(false)
+	unboundSearch := rt.Search()
+	if unboundSearch == mountedSearch {
+		t.Error("search was not refreshed on final detach")
+	}
+
+	second, err := hub.Attach(ctx, cfgDir, hub.AttachRequest{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if rt.ActiveRoot() != second.Root || rt.ActiveRootFor("other") != second.Root {
+		t.Fatalf("reattached roots: default=%q chat=%q, want %q", rt.ActiveRoot(), rt.ActiveRootFor("other"), second.Root)
+	}
+	if rt.Search() == unboundSearch || rt.Artifacts() != artifacts {
+		t.Error("reattachment must refresh search and preserve the shared artifact store")
+	}
+	checkSkill(false)
+}
+
+func TestHubShutdownUnblocksIdleIPCBeforeFirstMessage(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cfgDir := t.TempDir()
+	cfg := config.Default()
+	cfg.Port = 0
+	cfg.KeepAwake = false
+	h, err := hub.Start(ctx, hub.Options{ConfigDir: cfgDir, Config: cfg, KeepHub: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	info, live, err := lock.ReadLive(cfgDir)
+	if err != nil || !live {
+		t.Fatalf("read live hub: live=%v err=%v", live, err)
+	}
+	var dialer net.Dialer
+	idle, err := dialer.DialContext(ctx, info.IPCNetwork, info.IPCAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	if _, err := hub.QueryStatus(ctx, cfgDir); err != nil {
+		t.Fatalf("accept a second connection behind the idle one: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- h.Shutdown() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		_ = idle.Close()
+		<-done
+		t.Fatal("shutdown waited for an idle client's first message")
 	}
 }
 

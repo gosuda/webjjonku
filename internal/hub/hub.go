@@ -608,6 +608,8 @@ func (h *Hub) acceptIPCLoop() {
 
 func (h *Hub) handleIPCConn(conn net.Conn) {
 	defer conn.Close()
+	stop := context.AfterFunc(h.ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	reader := bufio.NewReaderSize(conn, 64*1024)
 	line, err := readLineLimited(reader, maxIPCMessageBytes)
@@ -684,7 +686,7 @@ func (h *Hub) handleAttach(conn net.Conn, reader *bufio.Reader, req *AttachReque
 		return
 	}
 
-	mt, err := h.runtime.Workspace().AttachMount(workspace.Mount{
+	mt, err := h.runtime.AttachMount(h.ctx, workspace.Mount{
 		Alias:    req.Alias,
 		Root:     req.Root,
 		Env:      req.Env,
@@ -696,15 +698,11 @@ func (h *Hub) handleAttach(conn net.Conn, reader *bufio.Reader, req *AttachReque
 		return
 	}
 
-	// Ensure runtime subsystems (skills, checkpoints, search) track the newly attached active root.
-	h.runtime.OnWorkspaceSwitch(h.ctx, h.runtime.Workspace().ActiveRoot())
-
 	sub := h.registerAttacher()
 	defer func() {
 		h.unregisterAttacher(sub.id)
-		_ = h.runtime.Workspace().DetachMount(mt.ID)
-		if active := h.runtime.Workspace().ActiveRoot(); active != "" {
-			h.runtime.OnWorkspaceSwitch(h.ctx, active)
+		if err := h.runtime.DetachMount(h.ctx, mt.ID); err != nil {
+			h.logger.Warn().Err(err).Msg("failed to detach workspace mount")
 		}
 		h.broadcast(Event{
 			Time:        time.Now().UTC(),

@@ -142,7 +142,7 @@ func newTestHarness(t *testing.T, withGit bool) *testHarness {
 		Artifacts:   func() *artifact.Store { return h.artifacts },
 		Guard:       guard,
 		SnapCompact: snapEng,
-		SnapDir:     func() string { return h.snapDir },
+		SnapDir:     func(string) string { return h.snapDir },
 		Now:         func() time.Time { return fixedNow },
 	}
 
