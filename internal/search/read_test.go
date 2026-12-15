@@ -117,6 +117,102 @@ func TestReadFileRetryWithoutLeadingContextWhenBudgetExhausted(t *testing.T) {
 	}
 }
 
+func TestReadLargeUntaggedFileSelectors(t *testing.T) {
+	root, eng, _, _, _ := setupTestEngine(t)
+	handle, err := eng.workspace.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "lines.txt"
+	const header = "[lines.txt]\n"
+	read := func(t *testing.T, text, selector string, maxBytes int) ReadResult {
+		t.Helper()
+		full := writeTestFile(t, root, path, text)
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolved, err := eng.workspace.ResolvePathFor("", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, err := ParseSelector(path + selector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := eng.readLargeUntaggedFile(t.Context(), handle, resolved, info, sel, true, true, maxBytes, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	const text = "\ufeffone\r\ntwo\nthree\nfour\nfive\nsix\n끝"
+	for _, tc := range []struct {
+		name, selector, want string
+		bodyBytes            int
+		truncated            bool
+	}{
+		{name: "raw tail", selector: ":-2:raw", want: "6:six\n7:끝"},
+		{name: "tail context", selector: ":-2", want: "5:five\n6:six\n7:끝"},
+		{name: "disjoint", selector: ":5,1-2", want: "1:one\n2:two\n...\n5:five"},
+		{name: "merged tail", selector: ":raw:-2,4-6,1", want: "1:one\n...\n4:four\n5:five\n6:six\n7:끝"},
+		{name: "open overlap", selector: ":4-,1,6", want: "1:one\n...\n4:four\n5:five\n6:six\n7:끝"},
+		{name: "partial past EOF", selector: ":2,9-", want: "2:two"},
+		{name: "separator budget", selector: ":1,4", bodyBytes: len("1:one\n.."), want: "1:one", truncated: true},
+		{name: "partial rune", selector: ":raw:-1", bodyBytes: len("7:") + 2, want: "7:", truncated: true},
+		{name: "drop tail context", selector: ":-1", bodyBytes: len("7:끝"), want: "7:끝"},
+		{name: "drop single context", selector: ":7", bodyBytes: len("7:끝"), want: "7:끝"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			maxBytes := DefaultReadMaxBytes
+			if tc.bodyBytes > 0 {
+				maxBytes = len(header) + tc.bodyBytes
+			}
+			want := header + tc.want
+			if tc.truncated {
+				want += "\n" + readBudgetTruncatedMarker
+			}
+			for _, ending := range []string{"", "\r\n"} {
+				got := read(t, text+ending, tc.selector, maxBytes)
+				if got.Output != want || got.Truncated != tc.truncated {
+					t.Errorf("%s with ending %q: got %q, truncated=%v; want %q, truncated=%v", tc.selector, ending, got.Output, got.Truncated, want, tc.truncated)
+				}
+			}
+		})
+	}
+
+	t.Run("past EOF agrees with tagged reads", func(t *testing.T) {
+		for _, selector := range []string{":8", ":raw:8", ":8,10"} {
+			got := read(t, text, selector, DefaultReadMaxBytes)
+			tagged, err := eng.ReadFile(t.Context(), ReadRequest{Path: path + selector, Force: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, body, _ := strings.Cut(tagged.Output, "\n")
+			if got.Output != header+body || got.TotalLines != 7 || got.Truncated {
+				t.Errorf("%s: got %q (%d lines), want same notice as %q", selector, got.Output, got.TotalLines, tagged.Output)
+			}
+		}
+	})
+
+	t.Run("only CRLF terminates a line with CR", func(t *testing.T) {
+		got := read(t, "first\r\r\nlast\r", ":raw:1-2", DefaultReadMaxBytes)
+		if got.Output != header+"1:first\r\n2:last\r" || got.TotalLines != 2 {
+			t.Errorf("lost standalone CR: %q (%d lines)", got.Output, got.TotalLines)
+		}
+	})
+
+	t.Run("long physical line counts once", func(t *testing.T) {
+		long := strings.Repeat("가", 24000)
+		got := read(t, "first\n"+long+"\r\nlast", ":raw:-2", DefaultReadMaxBytes)
+		capped, _ := budget.TruncateLine(long, budget.DefaultMaxLineBytes)
+		if got.Output != header+"2:"+capped+"\n3:last" || got.TotalLines != 3 || got.Truncated {
+			t.Errorf("unexpected long-line tail: %q (%d lines, truncated=%v)", got.Output, got.TotalLines, got.Truncated)
+		}
+	})
+}
+
 func TestReadFileFoldingGoJSAndPythonAndNoProseFold(t *testing.T) {
 	t.Parallel()
 	root, eng, edits, _, _ := setupTestEngine(t)

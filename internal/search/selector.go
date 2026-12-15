@@ -143,7 +143,7 @@ func (s ParsedSelector) ResolveRanges(totalLines int) []ResolvedRange {
 			continue
 		}
 		last := &merged[len(merged)-1]
-		if cur.Start <= last.End+1 {
+		if cur.Start-1 <= last.End {
 			if cur.End > last.End {
 				last.End = cur.End
 			}
@@ -429,7 +429,7 @@ func mergeConcreteRanges(ranges []LineRange) []LineRange {
 			// Already open-ended to EOF; absorbs all later ranges.
 			continue
 		}
-		if cur.Start <= last.End+1 {
+		if cur.Start-1 <= last.End {
 			if cur.End == 0 || cur.End > last.End {
 				last.End = cur.End
 			}
