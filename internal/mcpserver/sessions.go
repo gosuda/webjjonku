@@ -104,14 +104,14 @@ func (s *SessionStore) TouchAndHydrate(chatID string, ws *workspace.Manager) {
 	s.touchLocked(chatID)
 	s.mu.Unlock()
 
-	if ws == nil || s.configDir == "" || ws.TouchChatRoot(chatID) {
+	if ws == nil || s.configDir == "" || ws.RefreshCachedChatRoot(chatID) {
 		return
 	}
 	_, filePath, lockPath := s.sessionPaths(chatID)
 	pm := s.pathMutex(lockPath)
 	pm.Lock()
 	defer pm.Unlock()
-	if ws.TouchChatRoot(chatID) {
+	if ws.RefreshCachedChatRoot(chatID) {
 		return
 	}
 	if root, ok := loadPersistedRoot(filePath); ok {

@@ -448,6 +448,7 @@ func TestSessionStoreRestoresChatWhenMountReturns(t *testing.T) {
 	}
 	check(selected, a.Root, true)
 	check(unsaved, a.Root, true)
+	ws.AckWorkspaceChangedFor(unsaved)
 	check(cold, a.Root, false)
 	check(switched, a.Root, false)
 	if _, err := ws.SetActiveRootFor(t.Context(), switched, a.Root, false); err != nil {
@@ -470,7 +471,7 @@ func TestSessionStoreCachesAbsentButNotUnreadableSelection(t *testing.T) {
 	store := NewSessionStore(t.TempDir(), nil, nil)
 	const absent, broken = "c_000000000001", "c_000000000002"
 	store.TouchAndHydrate(absent, ws)
-	if !ws.TouchChatRoot(absent) {
+	if !ws.RefreshCachedChatRoot(absent) {
 		t.Fatal("missing session record should cache the default")
 	}
 	roots := ws.Roots()
@@ -480,7 +481,7 @@ func TestSessionStoreCachesAbsentButNotUnreadableSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.TouchAndHydrate(broken, ws)
-	if got := ws.ActiveRootFor(broken); got != roots[0] || ws.TouchChatRoot(broken) {
+	if got := ws.ActiveRootFor(broken); got != roots[0] || ws.RefreshCachedChatRoot(broken) {
 		t.Fatalf("unreadable record was cached as a selection: root = %q", got)
 	}
 	store.SaveActiveRoot(broken, roots[1])
@@ -502,7 +503,7 @@ func TestSessionStoreRetriesMissingChatDirectory(t *testing.T) {
 	root := filepath.Join(ws.ActiveRoot(), "project")
 	store.SaveActiveRoot(chat, root)
 	store.TouchAndHydrate(chat, ws)
-	if got := ws.ActiveRootFor(chat); got != ws.ActiveRoot() || ws.TouchChatRoot(chat) {
+	if got := ws.ActiveRootFor(chat); got != ws.ActiveRoot() || ws.RefreshCachedChatRoot(chat) {
 		t.Fatalf("missing directory was cached as a selection: root = %q", got)
 	}
 	if err := os.Mkdir(root, 0o755); err != nil {

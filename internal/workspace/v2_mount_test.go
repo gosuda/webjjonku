@@ -21,11 +21,11 @@ func TestTouchChatRootRefreshesCachedDefault(t *testing.T) {
 	for i := range MaxChatSessions - 1 {
 		mgr.RestoreActiveRootFor("c_"+strconv.Itoa(100000000000+i), "")
 	}
-	if !mgr.TouchChatRoot(chat) {
+	if !mgr.RefreshCachedChatRoot(chat) {
 		t.Fatal("a chat with no persisted selection should cache the default")
 	}
 	mgr.RestoreActiveRootFor("c_000000000001", "")
-	if !mgr.TouchChatRoot(chat) || mgr.TouchChatRoot("c_100000000000") {
+	if !mgr.RefreshCachedChatRoot(chat) || mgr.RefreshCachedChatRoot("c_100000000000") {
 		t.Fatal("cache overflow should evict the oldest untouched chat")
 	}
 }
@@ -48,6 +48,49 @@ func TestRestoreActiveRootForKeepsNewerLiveSelection(t *testing.T) {
 			t.Fatalf("late restore: root = %q, changed=%v; want %q, changed=%v", got, mgr.WorkspaceChangedFor(chat), roots[1], changed)
 		}
 		mgr.AckWorkspaceChangedFor(chat)
+	}
+}
+
+func TestLateRestoreCannotReplaceNewerDetachedSelection(t *testing.T) {
+	t.Parallel()
+	m, err := NewManager([]string{t.TempDir()}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+	const chat = "c_000000000009"
+	fallback := m.ActiveRoot()
+	attach := func(dir string) Mount {
+		t.Helper()
+		mt, err := m.AttachMount(Mount{Root: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mt
+	}
+	selectThenDetach := func(mt Mount) {
+		t.Helper()
+		if _, err := m.SetActiveRootFor(t.Context(), chat, mt.Root, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.DetachMount(mt.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	older := attach(t.TempDir())
+	selectThenDetach(older)
+	attach(older.Root)
+	newer := attach(t.TempDir())
+	selectThenDetach(newer)
+	m.AckWorkspaceChangedFor(chat)
+	m.RestoreActiveRootFor(chat, older.Root)
+	if got := m.ActiveRootFor(chat); got != fallback {
+		t.Errorf("late restoration replaced the fallback with %q", got)
+	}
+	attach(newer.Root)
+	m.RefreshCachedChatRoot(chat)
+	if got := m.ActiveRootFor(chat); got != newer.Root || !m.WorkspaceChangedFor(chat) {
+		t.Fatalf("want the newer project and a change notice; got %q, changed=%t", got, m.WorkspaceChangedFor(chat))
 	}
 }
 

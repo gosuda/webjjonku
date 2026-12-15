@@ -96,10 +96,15 @@ func WithWorktreeCreator(fn WorktreeCreator) Option {
 	}
 }
 
+type pendingChatRoot struct {
+	path      string
+	wasActive bool
+}
+
 type chatRootState struct {
 	chatID      string
 	activeRoot  string
-	pendingRoot string
+	pendingRoot *pendingChatRoot
 	changed     bool
 	elem        *list.Element
 }
@@ -201,7 +206,7 @@ func (m *Manager) activeRootForLocked(chatID string) string {
 	return m.activeRoot
 }
 
-func (m *Manager) TouchChatRoot(chatID string) bool {
+func (m *Manager) RefreshCachedChatRoot(chatID string) bool {
 	m.mu.Lock()
 	st := m.sessions[chatID]
 	if st == nil {
@@ -210,17 +215,36 @@ func (m *Manager) TouchChatRoot(chatID string) bool {
 	}
 	m.sessionOrder.MoveToFront(st.elem)
 	pending := st.pendingRoot
-	if pending != "" {
-		if _, _, allowed := m.matchAllowedRootLocked(pending); !allowed {
-			pending = ""
-		}
+	if pending == nil {
+		m.mu.Unlock()
+		return true
 	}
+	_, _, mounted := m.matchAllowedRootLocked(pending.path)
 	m.mu.Unlock()
-
-	if pending != "" {
-		m.RestoreActiveRootFor(chatID, pending)
+	if mounted {
+		m.resumeChatRoot(chatID, pending)
 	}
 	return true
+}
+
+func (m *Manager) resumeChatRoot(chatID string, pending *pendingChatRoot) {
+	canon, err := m.validateExistingDir(pending.path)
+	if err != nil || !samePath(canon, pending.path, m.env.goos) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.sessions[chatID]
+	if m.closed || st == nil || st.pendingRoot != pending {
+		return
+	}
+	if _, _, allowed := m.matchAllowedRootLocked(canon); !allowed {
+		return
+	}
+	if pending.wasActive && !samePath(m.activeRoot, canon, m.env.goos) {
+		st.changed = true
+	}
+	st.activeRoot, st.pendingRoot = canon, nil
 }
 
 func (m *Manager) RestoreActiveRootFor(chatID, targetPath string) bool {
@@ -241,8 +265,7 @@ func (m *Manager) RestoreActiveRootFor(chatID, targetPath string) bool {
 		return false
 	}
 	st := m.touchChatLocked(chatID)
-	if canon == "" {
-		st.pendingRoot = ""
+	if canon == "" || st.pendingRoot != nil {
 		return false
 	}
 	_, _, allowed := m.matchAllowedRootLocked(canon)
@@ -250,10 +273,10 @@ func (m *Manager) RestoreActiveRootFor(chatID, targetPath string) bool {
 		return allowed
 	}
 	if !allowed {
-		st.pendingRoot = canon
+		st.pendingRoot = &pendingChatRoot{path: canon}
 		return false
 	}
-	st.activeRoot, st.pendingRoot = canon, ""
+	st.activeRoot = canon
 	return true
 }
 
@@ -288,7 +311,7 @@ func (m *Manager) switchChatRootLocked(chatID, root string) {
 	if !samePath(m.activeRootForLocked(chatID), root, m.env.goos) {
 		st.changed = true
 	}
-	st.activeRoot, st.pendingRoot = root, ""
+	st.activeRoot, st.pendingRoot = root, nil
 }
 
 func (m *Manager) pruneInvalidSessionRootsLocked() {
@@ -297,7 +320,8 @@ func (m *Manager) pruneInvalidSessionRootsLocked() {
 			continue
 		}
 		if _, _, ok := m.matchAllowedRootLocked(st.activeRoot); !ok {
-			st.pendingRoot, st.activeRoot = st.activeRoot, ""
+			st.pendingRoot = &pendingChatRoot{path: st.activeRoot, wasActive: true}
+			st.activeRoot = ""
 			st.changed = true
 		}
 	}
