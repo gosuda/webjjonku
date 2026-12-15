@@ -240,14 +240,7 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 }
 
 func (s *EditStore) checkSeenLines(chatID string, st *stagedSection, normalized string, ops []resolvedOp) []int {
-	var seenSet map[int]struct{}
-	if snap, ok := s.ByHashFor(chatID, st.canonical, st.oldTag); ok {
-		seenSet = snap.SeenLines
-	} else if retired, ok := s.seenLinesForContentFor(chatID, st.canonical, PayloadHash(normalized)); ok {
-		seenSet = retired
-	} else if s.hasAnyVersion(st.canonical, st.oldTag) {
-		seenSet = map[int]struct{}{0: {}}
-	}
+	seenSet := s.restrictedSeenLines(chatID, st, normalized)
 	if seenSet == nil {
 		return nil
 	}
@@ -259,33 +252,15 @@ func (s *EditStore) checkSeenLines(chatID string, st *stagedSection, normalized 
 		if !opUsesLineAnchor(r.op) {
 			continue
 		}
-		switch r.op.Kind {
-		case OpPutRange, OpPutBlock, OpCutRange, OpCutBlock, OpPasteRange, OpPasteBlock:
-			var opUnseen []int
-			for ln := r.start; ln <= r.end; ln++ {
-				if _, ok := seenSet[ln]; !ok {
-					opUnseen = append(opUnseen, ln)
-				}
-			}
-			if len(opUnseen) == 0 {
-				continue
-			}
-			if (r.op.Kind == OpPutRange || r.op.Kind == OpPutBlock) && rescueShiftedAnchors(st.beforeLines, r, opUnseen, retained) {
-				continue
-			}
-			for _, ln := range opUnseen {
-				unseenMap[ln] = struct{}{}
-			}
-		case OpPutAfterBlock, OpPasteAfterBlock:
-			for _, ln := range []int{r.start, r.end} {
-				if _, ok := seenSet[ln]; !ok {
-					unseenMap[ln] = struct{}{}
-				}
-			}
-		default:
-			if _, ok := seenSet[r.start]; !ok {
-				unseenMap[r.start] = struct{}{}
-			}
+		opUnseen := unseenAnchorLines(r, seenSet)
+		if len(opUnseen) == 0 {
+			continue
+		}
+		if (r.op.Kind == OpPutRange || r.op.Kind == OpPutBlock) && rescueShiftedAnchors(st.beforeLines, r, opUnseen, retained) {
+			continue
+		}
+		for _, ln := range opUnseen {
+			unseenMap[ln] = struct{}{}
 		}
 	}
 
@@ -297,6 +272,40 @@ func (s *EditStore) checkSeenLines(chatID string, st *stagedSection, normalized 
 		unseen = append(unseen, ln)
 	}
 	slices.Sort(unseen)
+	return unseen
+}
+
+func (s *EditStore) restrictedSeenLines(chatID string, st *stagedSection, normalized string) map[int]struct{} {
+	if snap, ok := s.ByHashFor(chatID, st.canonical, st.oldTag); ok {
+		return snap.SeenLines
+	}
+	if retired, ok := s.seenLinesForContentFor(chatID, st.canonical, PayloadHash(normalized)); ok {
+		return retired
+	}
+	if s.hasAnyVersion(st.canonical, st.oldTag) {
+		return map[int]struct{}{0: {}}
+	}
+	return nil
+}
+
+func unseenAnchorLines(r resolvedOp, seenSet map[int]struct{}) []int {
+	var unseen []int
+	if r.hasRange {
+		for ln := r.start; ln <= r.end; ln++ {
+			if _, ok := seenSet[ln]; !ok {
+				unseen = append(unseen, ln)
+			}
+		}
+		return unseen
+	}
+	if _, ok := seenSet[r.start]; !ok {
+		unseen = append(unseen, r.start)
+	}
+	if (r.op.Kind == OpPutAfterBlock || r.op.Kind == OpPasteAfterBlock) && r.end != r.start {
+		if _, ok := seenSet[r.end]; !ok {
+			unseen = append(unseen, r.end)
+		}
+	}
 	return unseen
 }
 

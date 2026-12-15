@@ -1,9 +1,9 @@
 package hashline
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
-	"sort"
 )
 
 func resolveSectionOps(canonical string, lines []string, ops []Operation) ([]resolvedOp, error) {
@@ -82,162 +82,100 @@ func checkResolvedSpans(spans []*resolvedOp) error {
 	return nil
 }
 
-// executeResolvedOpsWithEOL executes resolved operations while preserving each
-// surviving line's original LF/CRLF terminator and choosing local EOL for edits.
+type lineReplacement struct {
+	end   int
+	cells []lineCell
+}
+
+type lineEdits struct {
+	terminators   []string
+	fallback      string
+	replacements  map[int]lineReplacement
+	before, after map[int][]lineCell
+	eof           []lineCell
+}
+
 func executeResolvedOpsWithEOL(lines, lineEOLs []string, defaultEOL string, ops []resolvedOp, clip *Clipboard) ([]lineCell, error) {
-	if defaultEOL == "" {
-		defaultEOL = "\n"
+	edits := lineEdits{
+		terminators:  lineEOLs,
+		fallback:     cmp.Or(defaultEOL, "\n"),
+		replacements: make(map[int]lineReplacement),
+		before:       make(map[int][]lineCell),
+		after:        make(map[int][]lineCell),
 	}
-	eolAt := func(ln int) string {
-		if ln >= 1 && ln <= len(lineEOLs) && lineEOLs[ln-1] != "" {
-			return lineEOLs[ln-1]
-		}
-		return defaultEOL
-	}
-	rangeEOL := func(start, end int) string {
-		for ln := start; ln <= end; ln++ {
-			if ln >= 1 && ln <= len(lineEOLs) && lineEOLs[ln-1] != "" {
-				return lineEOLs[ln-1]
-			}
-		}
-		return defaultEOL
-	}
-	makeCells := func(texts []string, eol string) []lineCell {
-		out := make([]lineCell, len(texts))
-		for i, t := range texts {
-			out[i] = lineCell{text: t, eol: eol}
-		}
-		return out
-	}
-
-	type replacement struct {
-		start int
-		end   int
-		cells []lineCell
-	}
-	var replacements []replacement
-	insertsBefore := make(map[int][]lineCell) // 1-based line N (1 = BOF)
-	insertsAfter := make(map[int][]lineCell)  // 1-based line N
-	var insertsEOF []lineCell
-
-	eofEOL := defaultEOL
-	if len(lineEOLs) > 0 && lineEOLs[len(lineEOLs)-1] != "" {
-		eofEOL = lineEOLs[len(lineEOLs)-1]
-	}
-
 	for _, r := range ops {
+		text := r.op.Lines
 		switch r.op.Kind {
-		case OpPutRange, OpPutBlock:
-			replacements = append(replacements, replacement{
-				start: r.start,
-				end:   r.end,
-				cells: makeCells(r.op.Lines, rangeEOL(r.start, r.end)),
-			})
 		case OpCutRange, OpCutBlock:
-			captured := slices.Clone(lines[r.start-1 : r.end])
-			clip.Cut(r.op.Register, captured)
-			replacements = append(replacements, replacement{
-				start: r.start,
-				end:   r.end,
-				cells: nil,
-			})
-		case OpPasteRange, OpPasteBlock:
+			clip.Cut(r.op.Register, lines[r.start-1:r.end])
+			text = nil
+		case OpPasteRange, OpPasteBlock, OpPasteBefore, OpPasteAfter, OpPasteAfterBlock, OpPasteEOF:
 			pasted, err := clip.Paste(r.op.Register)
 			if err != nil {
 				return nil, err
 			}
-			replacements = append(replacements, replacement{
-				start: r.start,
-				end:   r.end,
-				cells: makeCells(pasted, rangeEOL(r.start, r.end)),
-			})
-		case OpPutBefore:
-			insertsBefore[r.start] = append(insertsBefore[r.start], makeCells(r.op.Lines, eolAt(r.start))...)
-		case OpPasteBefore:
-			pasted, err := clip.Paste(r.op.Register)
-			if err != nil {
-				return nil, err
-			}
-			insertsBefore[r.start] = append(insertsBefore[r.start], makeCells(pasted, eolAt(r.start))...)
-		case OpPutAfter:
-			insertsAfter[r.start] = append(insertsAfter[r.start], makeCells(r.op.Lines, eolAt(r.start))...)
-		case OpPasteAfter:
-			pasted, err := clip.Paste(r.op.Register)
-			if err != nil {
-				return nil, err
-			}
-			insertsAfter[r.start] = append(insertsAfter[r.start], makeCells(pasted, eolAt(r.start))...)
-		case OpPutAfterBlock:
-			insertsAfter[r.end] = append(insertsAfter[r.end], makeCells(r.op.Lines, eolAt(r.end))...)
-		case OpPasteAfterBlock:
-			pasted, err := clip.Paste(r.op.Register)
-			if err != nil {
-				return nil, err
-			}
-			insertsAfter[r.end] = append(insertsAfter[r.end], makeCells(pasted, eolAt(r.end))...)
-		case OpPutEOF:
-			insertsEOF = append(insertsEOF, makeCells(r.op.Lines, eofEOL)...)
-		case OpPasteEOF:
-			pasted, err := clip.Paste(r.op.Register)
-			if err != nil {
-				return nil, err
-			}
-			insertsEOF = append(insertsEOF, makeCells(pasted, eofEOL)...)
-		case OpRem, OpMove:
-			// Handled at section level after edits.
+			text = pasted
+		}
+		edits.add(r, text)
+	}
+	return edits.render(lines), nil
+}
+
+func (e *lineEdits) cells(dst []lineCell, text []string, start, end int) []lineCell {
+	if len(text) == 0 {
+		return dst
+	}
+	eol := e.fallback
+	for ln := max(1, start); ln <= min(len(e.terminators), end); ln++ {
+		if terminator := e.terminators[ln-1]; terminator != "" {
+			eol = terminator
+			break
 		}
 	}
-
-	sort.Slice(replacements, func(i, j int) bool {
-		return replacements[i].start < replacements[j].start
-	})
-
-	repByStart := make(map[int]replacement, len(replacements))
-	for _, rep := range replacements {
-		repByStart[rep.start] = rep
+	dst = slices.Grow(dst, len(text))
+	for _, line := range text {
+		dst = append(dst, lineCell{text: line, eol: eol})
 	}
+	return dst
+}
 
-	out := make([]lineCell, 0, len(lines)+len(insertsEOF))
-	n := len(lines)
-
-	// Handle BOF/EOF inserts even on empty or newly created files.
-	if n == 0 {
-		out = append(out, insertsBefore[1]...)
-		out = append(out, insertsEOF...)
-		return out, nil
+func (e *lineEdits) add(r resolvedOp, text []string) {
+	if r.hasRange {
+		e.replacements[r.start] = lineReplacement{end: r.end, cells: e.cells(nil, text, r.start, r.end)}
+		return
 	}
+	switch r.op.Kind {
+	case OpPutBefore, OpPasteBefore:
+		e.before[r.start] = e.cells(e.before[r.start], text, r.start, r.start)
+	case OpPutAfter, OpPasteAfter:
+		e.after[r.start] = e.cells(e.after[r.start], text, r.start, r.start)
+	case OpPutAfterBlock, OpPasteAfterBlock:
+		e.after[r.end] = e.cells(e.after[r.end], text, r.end, r.end)
+	case OpPutEOF, OpPasteEOF:
+		last := len(e.terminators)
+		e.eof = e.cells(e.eof, text, last, last)
+	}
+}
 
-	for ln := 1; ln <= n; {
-		if ins, ok := insertsBefore[ln]; ok {
-			out = append(out, ins...)
-		}
-		if rep, ok := repByStart[ln]; ok {
+func (e *lineEdits) render(lines []string) []lineCell {
+	out := make([]lineCell, 0, len(lines)+len(e.eof))
+	for ln := 1; ln <= len(lines); {
+		out = append(out, e.before[ln]...)
+		end := ln
+		if rep, ok := e.replacements[ln]; ok {
 			out = append(out, rep.cells...)
-			// Emit any insertsAfter attached to the end of this replaced range.
-			for k := rep.start; k <= rep.end; k++ {
-				if ins, ok := insertsAfter[k]; ok {
-					out = append(out, ins...)
-				}
-			}
-			ln = rep.end + 1
-			continue
-		}
-		origEOL := ""
-		if ln <= len(lineEOLs) {
-			origEOL = lineEOLs[ln-1]
+			end = rep.end
 		} else {
-			origEOL = defaultEOL
+			eol := e.fallback
+			if ln <= len(e.terminators) {
+				eol = e.terminators[ln-1]
+			}
+			out = append(out, lineCell{text: lines[ln-1], eol: eol})
 		}
-		out = append(out, lineCell{text: lines[ln-1], eol: origEOL})
-		if ins, ok := insertsAfter[ln]; ok {
-			out = append(out, ins...)
+		for ; ln <= end; ln++ {
+			out = append(out, e.after[ln]...)
 		}
-		ln++
 	}
-
-	if ins, ok := insertsBefore[n+1]; ok {
-		out = append(out, ins...)
-	}
-	out = append(out, insertsEOF...)
-	return out, nil
+	out = append(out, e.before[len(lines)+1]...)
+	return append(out, e.eof...)
 }

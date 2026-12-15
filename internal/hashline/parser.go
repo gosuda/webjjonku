@@ -275,45 +275,49 @@ func ParsePatch(input string) (*Patch, error) {
 	return patch, nil
 }
 
-func finalizeBody(op *Operation) ([]string, error) {
-	var warns []string
-	hasPlus := false
-	hasMinus := false
-	hasBare := false
-	allMinusAreBullets := true
+type bodyPrefixes struct {
+	plus        bool
+	minus       bool
+	bare        bool
+	bulletMinus bool
+}
 
-	for _, row := range op.Lines {
+func classifyBodyPrefixes(rows []string) bodyPrefixes {
+	p := bodyPrefixes{bulletMinus: true}
+	for _, row := range rows {
 		switch row[0] {
 		case '+':
-			hasPlus = true
+			p.plus = true
 		case '-':
-			hasMinus = true
+			p.minus = true
 			if row != "-" && !strings.HasPrefix(row, "- ") {
-				allMinusAreBullets = false
+				p.bulletMinus = false
 			}
 		default:
-			hasBare = true
+			p.bare = true
 		}
 	}
+	return p
+}
 
-	if hasBare {
-		warns = append(warns, fmt.Sprintf("line %d: auto-piped bare non-prefixed body lines", op.LineNo))
+func minusRowWarning(op *Operation, p bodyPrefixes) (string, error) {
+	if !p.minus {
+		return "", nil
 	}
-	if hasMinus {
-		switch {
-		case hasPlus:
-			warns = append(warns, fmt.Sprintf("line %d: dropped unified-diff '-' rows inside %s", op.LineNo, op.Kind))
-		case allMinusAreBullets:
-			warns = append(warns, fmt.Sprintf("line %d: auto-piped Markdown bullet '-' rows inside %s", op.LineNo, op.Kind))
-		default:
-			return nil, &ParseError{
-				Line:    op.LineNo,
-				Code:    "MINUS_ROW_REJECTED",
-				Message: "bare '-' rows are not allowed in Hashline v2; prefix literal '-' lines with '+' (e.g. '+- item')",
-			}
-		}
+	if p.plus {
+		return fmt.Sprintf("line %d: dropped unified-diff '-' rows inside %s", op.LineNo, op.Kind), nil
 	}
+	if p.bulletMinus {
+		return fmt.Sprintf("line %d: auto-piped Markdown bullet '-' rows inside %s", op.LineNo, op.Kind), nil
+	}
+	return "", &ParseError{
+		Line:    op.LineNo,
+		Code:    "MINUS_ROW_REJECTED",
+		Message: "bare '-' rows are not allowed in Hashline v2; prefix literal '-' lines with '+' (e.g. '+- item')",
+	}
+}
 
+func stripBodyPrefixes(op *Operation, hasPlus bool) {
 	out := op.Lines[:0]
 	for _, row := range op.Lines {
 		switch row[0] {
@@ -328,7 +332,23 @@ func finalizeBody(op *Operation) ([]string, error) {
 	}
 	clear(op.Lines[len(out):])
 	op.Lines = out
-	if len(out) == 0 {
+}
+
+func finalizeBody(op *Operation) ([]string, error) {
+	p := classifyBodyPrefixes(op.Lines)
+	var warns []string
+	if p.bare {
+		warns = append(warns, fmt.Sprintf("line %d: auto-piped bare non-prefixed body lines", op.LineNo))
+	}
+	warning, err := minusRowWarning(op, p)
+	if err != nil {
+		return nil, err
+	}
+	if warning != "" {
+		warns = append(warns, warning)
+	}
+	stripBodyPrefixes(op, p.plus)
+	if len(op.Lines) == 0 {
 		switch op.Kind {
 		case OpPutRange, OpPutBlock:
 			warns = append(warns, fmt.Sprintf("line %d: empty %s converted to delete", op.LineNo, op.Kind))
