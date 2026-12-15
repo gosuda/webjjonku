@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -28,7 +27,7 @@ func newFailuresCmd(flags *cliFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			w := c.OutOrStdout()
+			w := &cliOutput{w: c.OutOrStdout()}
 
 			if len(args) == 1 {
 				rec, err := failure.LoadByID(configDir, strings.TrimSpace(args[0]))
@@ -36,7 +35,7 @@ func newFailuresCmd(flags *cliFlags) *cobra.Command {
 					return err
 				}
 				if flags.json {
-					return printFailureJSON(w, rec)
+					return writeCLIJSON(w, rec)
 				}
 				return printFailureDetail(w, rec)
 			}
@@ -46,7 +45,7 @@ func newFailuresCmd(flags *cliFlags) *cobra.Command {
 				return err
 			}
 			if flags.json {
-				return printFailureJSON(w, records)
+				return writeCLIJSON(w, records)
 			}
 			return printFailureList(w, records)
 		},
@@ -63,12 +62,6 @@ func loadFailureList(configDir string, limit int, classStr string) ([]failure.Re
 		return nil, fmt.Errorf("invalid failure class %q (valid: panic, tool_internal, relay, auth, runtime)", classStr)
 	}
 	return failure.LoadRecords(configDir, limit, class)
-}
-
-func printFailureJSON(w io.Writer, value any) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(value)
 }
 
 func printFailureList(w io.Writer, records []failure.Record) error {

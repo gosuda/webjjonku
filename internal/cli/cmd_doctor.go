@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -71,7 +70,7 @@ func newDoctorCmd(flags *cliFlags) *cobra.Command {
 			recs, err := failure.LoadRecords(configDir, failure.MaxListLimit, "")
 			r.failureCount, r.failureErr = len(recs), err
 
-			w := c.OutOrStdout()
+			w := &cliOutput{w: c.OutOrStdout()}
 			if flags.json {
 				return r.printJSON(w)
 			}
@@ -128,9 +127,7 @@ func (r *doctorReport) printJSON(w io.Writer) error {
 	if r.failureErr == nil {
 		checks["recorded_failures"] = r.failureCount
 	}
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(checks)
+	return writeCLIJSON(w, checks)
 }
 
 func (r *doctorReport) printText(w io.Writer) {

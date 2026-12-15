@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -66,6 +68,29 @@ type hubStartFlags struct {
 	noPush         bool
 	noSecretShield bool
 	keepHub        bool
+}
+
+type cliOutput struct {
+	w   io.Writer
+	err error
+}
+
+func (out *cliOutput) Write(p []byte) (int, error) {
+	if out.err != nil {
+		return 0, out.err
+	}
+	n, err := out.w.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	out.err = err
+	return n, err
+}
+
+func writeCLIJSON(w io.Writer, value any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(value)
 }
 
 const endpointNotice = "Keep Magic Links, Bearer keys and OAuth approval keys private.\n'rotate-link' replaces generated keys, not pinned keys.\n'revoke' invalidates issued OAuth tokens."

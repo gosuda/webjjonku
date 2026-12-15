@@ -77,7 +77,6 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 				return err
 			}
 
-			// Capture the local terminal's environment (scrubbing WebJjonku internal secrets).
 			scrubbedEnv := security.ScrubEnv(os.Environ())
 			envCtx := gitops.ContextWithEnv(c.Context(), scrubbedEnv)
 			gitName, gitEmail := gitops.EffectiveIdentity(envCtx, absDir)
@@ -133,6 +132,7 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 			defer func() { _ = sess.Close() }()
 
 			out := c.OutOrStdout()
+			response := &cliOutput{w: out}
 			detectedEnvKeys := detectNotableEnvKeys(scrubbedEnv)
 			if flags.json {
 				payload := map[string]any{
@@ -146,35 +146,28 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 					"detectedEnv":   detectedEnvKeys,
 					"status":        sess.Status,
 				}
-				enc, _ := json.MarshalIndent(payload, "", "  ")
-				fmt.Fprintln(out, string(enc))
+				response.err = writeCLIJSON(response, payload)
 			} else {
-				printUpBanner(out, profile, profileSource, sess, gitName, gitEmail, detectedEnvKeys)
+				printUpBanner(response, profile, profileSource, sess, gitName, gitEmail, detectedEnvKeys)
+			}
+			if response.err != nil {
+				return response.err
 			}
 
-			// Stream live access logs and real-time diffs until Ctrl-C or Hub disconnects.
 			renderer := newLiveRenderer(out, launchCWD, verbose, nil)
+			onEvent := renderer.eventFunc(flags)
 			for {
 				select {
 				case <-c.Context().Done():
 					if !flags.json {
-						fmt.Fprintf(out, "\nDetached [%s] (%s).\n", sess.Alias, formatRelativePath(renderer.baseDir, sess.Root))
+						fmt.Fprintf(response, "\nDetached [%s] (%s).\n", sess.Alias, formatRelativePath(renderer.baseDir, sess.Root))
 					}
-					return nil
+					return response.err
 				case ev, ok := <-sess.Events:
 					if !ok {
 						return nil
 					}
-					if flags.json {
-						if ev.VerboseOnly && !verbose {
-							continue
-						}
-						if enc, err := json.Marshal(ev); err == nil {
-							fmt.Fprintln(out, string(enc))
-						}
-					} else {
-						renderer.Render(ev)
-					}
+					onEvent(ev)
 				case <-sess.Done:
 					return nil
 				}
@@ -218,20 +211,7 @@ func newServeCmd(flags *cliFlags) *cobra.Command {
 
 			out := c.OutOrStdout()
 			renderer := newLiveRenderer(out, cwd, verbose, nil)
-			onEvent := func(ev hub.Event) {
-				if flags.json {
-					if ev.VerboseOnly && !verbose {
-						return
-					}
-					if enc, mErr := json.Marshal(ev); mErr == nil {
-						renderer.mu.Lock()
-						fmt.Fprintln(out, string(enc))
-						renderer.mu.Unlock()
-					}
-					return
-				}
-				renderer.Render(ev)
-			}
+			onEvent := renderer.eventFunc(flags)
 
 			logger := newCLILogger(c.ErrOrStderr(), zerolog.InfoLevel)
 			h, err := hub.Start(c.Context(), hub.Options{
@@ -249,14 +229,17 @@ func newServeCmd(flags *cliFlags) *cobra.Command {
 			defer func() { _ = h.Close() }()
 
 			st := h.Status()
+			response := &cliOutput{w: out}
 			renderer.mu.Lock()
 			if flags.json {
-				enc, _ := json.MarshalIndent(st, "", "  ")
-				fmt.Fprintln(out, string(enc))
+				response.err = writeCLIJSON(response, st)
 			} else {
-				printServeBanner(out, profile, profileSource, st)
+				printServeBanner(response, profile, profileSource, st)
 			}
 			renderer.mu.Unlock()
+			if response.err != nil {
+				return response.err
+			}
 			return h.Wait()
 		},
 	}
@@ -266,6 +249,22 @@ func newServeCmd(flags *cliFlags) *cobra.Command {
 	cmd.Flags().StringSliceVar(&roots, "root", nil, "Workspace root directories to pre-mount")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show all raw HTTP access logs including 200 tool calls and health checks")
 	return cmd
+}
+
+func (r *liveRenderer) eventFunc(flags *cliFlags) func(hub.Event) {
+	if flags.json {
+		return func(ev hub.Event) {
+			if ev.VerboseOnly && !r.verbose {
+				return
+			}
+			if enc, err := json.Marshal(ev); err == nil {
+				r.mu.Lock()
+				fmt.Fprintln(r.out, string(enc))
+				r.mu.Unlock()
+			}
+		}
+	}
+	return r.Render
 }
 
 func newInternalHubCmd(flags *cliFlags) *cobra.Command {

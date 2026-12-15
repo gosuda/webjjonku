@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"encoding/json"
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -34,57 +34,38 @@ func newLicenseCmd(flags *cliFlags) *cobra.Command {
 				return fmt.Errorf("no embedded license entry matching %q (run 'webjjonku license --list' to see available components)", query)
 			}
 
-			w := c.OutOrStdout()
+			w := &cliOutput{w: c.OutOrStdout()}
 			if flags.json {
-				var payload any
+				payload := struct {
+					GoVersion string `json:"go_version"`
+					Count     int    `json:"count"`
+					Entries   any    `json:"entries"`
+				}{
+					GoVersion: bundle.GoVersion,
+					Count:     len(entries),
+					Entries:   entries,
+				}
 				if listOnly {
-					payload = struct {
-						GoVersion string             `json:"go_version"`
-						Count     int                `json:"count"`
-						Entries   []licenses.Summary `json:"entries"`
-					}{
-						GoVersion: bundle.GoVersion,
-						Count:     len(entries),
-						Entries:   licenses.Summaries(entries),
-					}
-				} else {
-					payload = struct {
-						GoVersion string           `json:"go_version"`
-						Count     int              `json:"count"`
-						Entries   []licenses.Entry `json:"entries"`
-					}{
-						GoVersion: bundle.GoVersion,
-						Count:     len(entries),
-						Entries:   entries,
-					}
+					payload.Entries = licenses.Summaries(entries)
 				}
-				enc, err := json.MarshalIndent(payload, "", "  ")
-				if err != nil {
-					return err
-				}
-				fmt.Fprintln(w, string(enc))
-				return nil
+				return writeCLIJSON(w, payload)
 			}
 
 			if listOnly {
 				fmt.Fprintf(w, "Embedded licenses (%s, %d components):\n", bundle.GoVersion, len(entries))
 				for _, s := range licenses.Summaries(entries) {
-					ver := s.Version
-					if ver == "" {
-						ver = "-"
-					}
 					fmt.Fprintf(w, "%-40s  %-10s  %-13s  %s\n",
 						s.Module,
-						ver,
+						cmp.Or(s.Version, "-"),
 						s.Kind,
 						strings.Join(s.Files, ", "),
 					)
 				}
-				return nil
+				return w.err
 			}
 
 			fmt.Fprint(w, licenses.RenderText(bundle.GoVersion, entries))
-			return nil
+			return w.err
 		},
 	}
 

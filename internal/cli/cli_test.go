@@ -260,6 +260,30 @@ func TestFailuresPropagatesOutputErrors(t *testing.T) {
 	}
 }
 
+func TestOfflineCommandsReturnClosedPipeErrors(t *testing.T) {
+	dir := t.TempDir()
+	reader, writer := io.Pipe()
+	_ = reader.Close()
+	defer writer.Close()
+
+	for _, command := range [][]string{{"config", "show"}, {"status"}, {"down"}, {"doctor"}, {"license", "--list"}, {"license", "webjjonku"}} {
+		for _, jsonMode := range []bool{false, true} {
+			args := []string{"--config-dir", dir, "--profile", "default"}
+			if jsonMode {
+				args = append(args, "--json")
+			}
+			args = append(args, command...)
+			cmd := NewRootCmd()
+			cmd.SetOut(writer)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(args)
+			if err := cmd.ExecuteContext(t.Context()); !errors.Is(err, io.ErrClosedPipe) {
+				t.Errorf("%v: expected closed pipe error, got %v", args, err)
+			}
+		}
+	}
+}
+
 func TestConfigAndAuthOfflineCommands(t *testing.T) {
 	tmpDir := t.TempDir()
 

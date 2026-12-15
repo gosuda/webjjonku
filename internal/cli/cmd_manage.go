@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,17 +25,15 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 				return err
 			}
 
-			out := c.OutOrStdout()
+			out := &cliOutput{w: c.OutOrStdout()}
 			st, err := hub.QueryStatus(c.Context(), configDir)
 			if err == nil && st != nil {
 				if flags.json {
-					enc, _ := json.MarshalIndent(map[string]any{
+					return writeCLIJSON(out, map[string]any{
 						"running":       true,
 						"profileSource": source,
 						"status":        st,
-					}, "", "  ")
-					fmt.Fprintln(out, string(enc))
-					return nil
+					})
 				}
 				fmt.Fprintf(out, "Profile:    %s (%s)\n", st.Profile, source)
 				fmt.Fprintf(out, "Status:     running (pid %d, port %d)\n", st.PID, st.Port)
@@ -49,7 +46,7 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 						fmt.Fprintf(out, "  - [%s] %s\n", m.Alias, m.Root)
 					}
 				}
-				return nil
+				return out.err
 			}
 			if !errors.Is(err, hub.ErrHubOffline) {
 				return err
@@ -115,9 +112,7 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 				if tunnelProvider != "" {
 					payload["tunnelProvider"] = tunnelProvider
 				}
-				enc, _ := json.MarshalIndent(payload, "", "  ")
-				fmt.Fprintln(out, string(enc))
-				return nil
+				return writeCLIJSON(out, payload)
 			}
 
 			fmt.Fprintf(out, "Profile:    %s (%s)\n", profile, source)
@@ -133,7 +128,7 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 			if u := authEng.MCPURL(); u != "" {
 				fmt.Fprintf(out, "MCP URL:    %s\n", u)
 			}
-			return nil
+			return out.err
 		},
 	}
 }
@@ -147,24 +142,25 @@ func newDownCmd(flags *cliFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			out := &cliOutput{w: c.OutOrStdout()}
 			err = hub.SendShutdown(c.Context(), configDir)
 			if errors.Is(err, hub.ErrHubOffline) {
 				if flags.json {
-					fmt.Fprintf(c.OutOrStdout(), "{\"ok\":true,\"profile\":%q,\"stopped\":false,\"message\":\"hub not running\"}\n", profile)
-					return nil
+					fmt.Fprintf(out, "{\"ok\":true,\"profile\":%q,\"stopped\":false,\"message\":\"hub not running\"}\n", profile)
+				} else {
+					fmt.Fprintf(out, "Profile %q hub is not running.\n", profile)
 				}
-				fmt.Fprintf(c.OutOrStdout(), "Profile %q hub is not running.\n", profile)
-				return nil
+				return out.err
 			}
 			if err != nil {
 				return err
 			}
 			if flags.json {
-				fmt.Fprintf(c.OutOrStdout(), "{\"ok\":true,\"profile\":%q,\"stopped\":true}\n", profile)
-				return nil
+				fmt.Fprintf(out, "{\"ok\":true,\"profile\":%q,\"stopped\":true}\n", profile)
+			} else {
+				fmt.Fprintf(out, "Stopped webjjonku hub for profile %q.\n", profile)
 			}
-			fmt.Fprintf(c.OutOrStdout(), "Stopped webjjonku hub for profile %q.\n", profile)
-			return nil
+			return out.err
 		},
 	}
 }
@@ -181,19 +177,17 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 				return err
 			}
 
-			out := c.OutOrStdout()
+			out := &cliOutput{w: c.OutOrStdout()}
 			st, err := hub.SendRotateKeys(c.Context(), configDir)
 			if err == nil && st != nil {
 				if flags.json {
-					enc, _ := json.MarshalIndent(map[string]any{
+					return writeCLIJSON(out, map[string]any{
 						"ok":       true,
 						"mode":     "live",
 						"profile":  profile,
 						"magicUrl": st.MagicURL,
 						"mcpUrl":   st.MCPURL,
-					}, "", "  ")
-					fmt.Fprintln(out, string(enc))
-					return nil
+					})
 				}
 				fmt.Fprintf(out, "Rotated keys for profile %q (live hub).\n", profile)
 				if st.MagicURL != "" {
@@ -202,7 +196,7 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 				if st.BearerKey != "" {
 					fmt.Fprintf(out, "  - New Bearer Key: %s\n", st.BearerKey)
 				}
-				return nil
+				return out.err
 			}
 			if !errors.Is(err, hub.ErrHubOffline) {
 				return err
@@ -227,19 +221,17 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 				return err
 			}
 			if flags.json {
-				enc, _ := json.MarshalIndent(map[string]any{
+				return writeCLIJSON(out, map[string]any{
 					"ok":       true,
 					"mode":     "offline",
 					"profile":  profile,
 					"magicKey": mk,
-				}, "", "  ")
-				fmt.Fprintln(out, string(enc))
-				return nil
+				})
 			}
 			fmt.Fprintf(out, "Rotated keys for profile %q (offline).\n", profile)
 			fmt.Fprintf(out, "  - New Magic Key:  %s\n", mk)
 			fmt.Fprintf(out, "  - New Bearer Key: %s\n", bk)
-			return nil
+			return out.err
 		},
 	}
 }
@@ -254,15 +246,15 @@ func newRevokeCmd(flags *cliFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			out := c.OutOrStdout()
+			out := &cliOutput{w: c.OutOrStdout()}
 			_, err = hub.SendRevokeAll(c.Context(), configDir)
 			if err == nil {
 				if flags.json {
 					fmt.Fprintf(out, "{\"ok\":true,\"mode\":\"live\",\"profile\":%q}\n", profile)
-					return nil
+				} else {
+					fmt.Fprintf(out, "Revoked all OAuth tokens for profile %q (live hub).\n", profile)
 				}
-				fmt.Fprintf(out, "Revoked all OAuth tokens for profile %q (live hub).\n", profile)
-				return nil
+				return out.err
 			}
 			if !errors.Is(err, hub.ErrHubOffline) {
 				return err
@@ -287,10 +279,10 @@ func newRevokeCmd(flags *cliFlags) *cobra.Command {
 			}
 			if flags.json {
 				fmt.Fprintf(out, "{\"ok\":true,\"mode\":\"offline\",\"profile\":%q}\n", profile)
-				return nil
+			} else {
+				fmt.Fprintf(out, "Revoked all OAuth tokens for profile %q (offline).\n", profile)
 			}
-			fmt.Fprintf(out, "Revoked all OAuth tokens for profile %q (offline).\n", profile)
-			return nil
+			return out.err
 		},
 	}
 }
