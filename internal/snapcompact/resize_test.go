@@ -15,8 +15,8 @@ import (
 
 func makeTestImage(w, h int) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			img.SetRGBA(x, y, color.RGBA{
 				R: uint8(x % 256),
 				G: uint8(y % 256),

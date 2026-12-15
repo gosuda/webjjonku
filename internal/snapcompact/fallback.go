@@ -98,10 +98,7 @@ func (ff *fallbackFont) Rasterize(r rune, units, cellW, cellH, ascent int) (*ima
 	}
 
 	boxW := units * cellW
-	px := boxW
-	if cellH < px {
-		px = cellH
-	}
+	px := min(cellH, boxW)
 	if px <= 0 {
 		return nil, false
 	}
@@ -236,7 +233,7 @@ func parseCollectionBestHangul(data []byte) (*sfnt.Font, error) {
 		bestScore = -1
 		firstFont *sfnt.Font
 	)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		f, err := col.Font(i)
 		if err != nil || f == nil {
 			continue

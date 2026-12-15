@@ -17,6 +17,50 @@ import (
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
+func TestBatchSeparatesLimitsAndPreservesOrder(t *testing.T) {
+	t.Parallel()
+	root, eng, _, _, _ := setupTestEngine(t)
+	writeTestFile(t, root, "first.txt", strings.Repeat("a line of text\n", 16)+"last row\n")
+	writeTestFile(t, root, "second.txt", "other\n")
+	got, err := eng.BatchRead(t.Context(), BatchReadRequest{Requests: []BatchItem{
+		{Kind: "read", Read: &ReadRequest{Path: "first.txt:raw", MaxBytes: 64}},
+		{Kind: "glob", Glob: &GlobRequest{Pattern: "*.txt", MaxResults: 1}},
+		{Kind: "read", Read: &ReadRequest{Path: "first.txt:raw", MaxBytes: 1024}},
+		{Kind: "glob", Glob: &GlobRequest{Pattern: "*.txt", MaxResults: 2}},
+		{Kind: "glob", Glob: &GlobRequest{Pattern: "*.txt", MaxResults: 1}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Items[0].Truncated || !strings.Contains(got.Items[2].Output, "last row") {
+		t.Fatalf("distinct read windows lost their budgets: %s", got.Output)
+	}
+	if len(got.Items[1].GlobMeta.Matches) != 1 || len(got.Items[3].GlobMeta.Matches) != 2 || got.Items[4].DuplicateOf != 2 {
+		t.Fatalf("glob results must retain the limit and first matching index: %s", got.Output)
+	}
+}
+
+func TestBatchGrepRespectsPerRequestBudgets(t *testing.T) {
+	t.Parallel()
+	root, eng, _, _, _ := setupTestEngine(t, WithForceGoGrep(true))
+	writeTestFile(t, root, "sample.txt", "match "+strings.Repeat("x", 120)+"\n")
+	small := GrepRequest{Pattern: "match", Path: "sample.txt", MaxBytes: 32}
+	full := small
+	full.MaxBytes = 512
+	repeat := full
+	got, err := eng.BatchRead(t.Context(), BatchReadRequest{Requests: []BatchItem{
+		{Kind: "grep", Grep: &small},
+		{Kind: "grep", Grep: &full},
+		{Kind: "grep", Grep: &repeat},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Items[0].Truncated || !strings.Contains(got.Items[1].Output, "match xxx") || got.Items[2].DuplicateOf != 2 {
+		t.Fatalf("only requests with the same budget should share results: %s", got.Output)
+	}
+}
+
 func TestGrepBothEnginesFeaturesAndEditStoreSeeding(t *testing.T) {
 	t.Parallel()
 
@@ -383,7 +427,6 @@ func TestBatchReadConcurrentDedupOrderAndLimits(t *testing.T) {
 	writeTestFile(t, root, "a.go", "package main\nconst A = 1\n")
 	writeTestFile(t, root, "b.go", "package main\nconst B = 2\n")
 
-	// Reject empty batch.
 	if _, err := eng.BatchRead(ctx, BatchReadRequest{}); !errors.Is(err, ErrEmptyBatch) {
 		t.Errorf("empty BatchRead error = %v, want ErrEmptyBatch", err)
 	}
@@ -517,9 +560,9 @@ func TestListDirectoryShowHiddenInvariant(t *testing.T) {
 	}
 }
 
-// Property: formatAndSeedGrep stats files before reading, skipping files larger
+// Property: formatAndSeedGrepFor stats files before reading, skipping files larger
 // than hashline.MaxTaggedFileBytes and non-regular files without tagging or snapshotting.
-// Seam: Engine.formatAndSeedGrep.
+// Seam: Engine.formatAndSeedGrepFor.
 // Fault: Unbounded os.ReadFile before Stat/Lstat causing OOM on >64 MiB files or reading non-regular entries.
 func TestFormatAndSeedGrepOversizedAndNonRegularGuard(t *testing.T) {
 	t.Parallel()
@@ -548,22 +591,25 @@ func TestFormatAndSeedGrepOversizedAndNonRegularGuard(t *testing.T) {
 	hits := []*grepFileHits{
 		{
 			displayPath: "huge.txt",
+			rootAbs:     root,
 			absPath:     hugePath,
 			lines:       []grepLine{{lineNum: 1, text: "MATCH_LINE", isMatch: true}},
 		},
 		{
 			displayPath: "not_a_file",
+			rootAbs:     root,
 			absPath:     dirPath,
 			lines:       []grepLine{{lineNum: 1, text: "MATCH_LINE", isMatch: true}},
 		},
 		{
 			displayPath: "small.txt",
+			rootAbs:     root,
 			absPath:     smallPath,
 			lines:       []grepLine{{lineNum: 1, text: "MATCH_LINE", isMatch: true}},
 		},
 	}
 
-	res := eng.formatAndSeedGrep(hits, 3, false, DefaultGrepMaxBytes, true)
+	res := eng.formatAndSeedGrepFor(context.Background(), hits, DefaultGrepMaxBytes, GrepResult{MatchCount: 3, UsedRipgrep: true})
 	if strings.Contains(res.Output, "# huge.txt#") {
 		t.Errorf("oversized file must remain untagged, got:\n%s", res.Output)
 	}
@@ -772,7 +818,6 @@ func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
 		"dirB/sub/ok.go",
 		"dirB/ok.go",
 		"dirB/drop.log",
-		// 3-level nesting: a/ -> a/b/ -> a/b/c/
 		"a/b/c/foo.txt",
 		"a/b/c/bar.log",
 		"a/b/c/drop.log",
@@ -886,7 +931,7 @@ func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
 		// Leaf files appear as bare filenames under the active directory header.
 		var stack []string
 		var files []string
-		for _, line := range strings.Split(output, "\n") {
+		for line := range strings.SplitSeq(output, "\n") {
 			if line == "" {
 				continue
 			}
@@ -1062,7 +1107,7 @@ func TestGrepRipgrepTempIgnoreCleanup(t *testing.T) {
 func extractFilesFromGroupedOutput(output string) []string {
 	var stack []string
 	var files []string
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		if line == "" {
 			continue
 		}
@@ -1977,7 +2022,7 @@ func TestGrepExcludeAndAnchoredGlobParity(t *testing.T) {
 // both outside-workspace and in-workspace symlinks during walks, and MUST reject
 // escaping .gitignore symlinks in Pure Go walks and ancestor .gitignore loading.
 // Seam: Engine.Grep (WithForceGoGrep false/true), Engine.Glob, Engine.ListDirectory,
-// Engine.Tree, EditStore.Latest, and Engine.formatAndSeedGrep.
+// Engine.Tree, EditStore.Latest, and Engine.formatAndSeedGrepFor.
 // Independent oracle: workspace boundary invariant (zero bytes from outsideDir may
 // appear in output or EditStore; only regular in-workspace files match; escaping
 // .gitignore files must not suppress in-workspace files) and ripgrep walk parity.
@@ -2142,11 +2187,12 @@ func TestGrepSymlinkConfinementAndParity(t *testing.T) {
 		hits := []*grepFileHits{
 			{
 				displayPath: "escape_link.txt",
+				rootAbs:     wsRoot,
 				absPath:     escapeLink,
 				lines:       []grepLine{{lineNum: 1, text: "SEED_EXFIL_SECRET", isMatch: true}},
 			},
 		}
-		res := eng.formatAndSeedGrep(hits, 1, false, DefaultGrepMaxBytes, false)
+		res := eng.formatAndSeedGrepFor(context.Background(), hits, DefaultGrepMaxBytes, GrepResult{MatchCount: 1})
 		if strings.Contains(res.Output, "# escape_link.txt#") {
 			t.Errorf("escaping symlink must not be read or tagged by readFileForGrepSeed:\n%s", res.Output)
 		}

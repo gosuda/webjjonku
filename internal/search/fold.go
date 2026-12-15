@@ -31,7 +31,6 @@ type foldSpan struct {
 	startLine int  // 1-based inclusive start line (opener / header)
 	endLine   int  // 1-based inclusive end line (closer / last elided line)
 	bracePair bool // true => merge startLine and endLine as "start-end:head … tail"
-	unfolded  bool
 }
 
 func (f foldSpan) savedLines() int {
@@ -89,48 +88,32 @@ func buildFoldedView(filename string, lines []string, byteSize int) ([]foldRende
 		spans = collectBraceFoldSpans(lines)
 	}
 
-	spans = normalizeFoldSpans(spans, total)
+	spans, rendered := normalizeFoldSpans(spans, total)
+	if rendered < FoldUnfoldUntil {
+		kept := spans[:0]
+		for i, sp := range spans {
+			if rendered >= FoldUnfoldUntil {
+				kept = append(kept, spans[i:]...)
+				break
+			}
+			if next := rendered + sp.savedLines(); next <= FoldUnfoldLimit {
+				rendered = next
+				continue
+			}
+			kept = append(kept, sp)
+		}
+		spans = kept
+	}
 	if len(spans) == 0 {
 		return nil, false
 	}
 
-	// Compute rendered line count when all spans are folded.
-	rendered := total
-	for _, sp := range spans {
-		rendered -= sp.savedLines()
-	}
-
-	// Progressively unfold from top down if rendered lines < FoldUnfoldUntil,
-	// without exceeding FoldUnfoldLimit.
-	if rendered < FoldUnfoldUntil {
-		for i := range spans {
-			if rendered >= FoldUnfoldUntil {
-				break
-			}
-			gain := spans[i].savedLines()
-			if rendered+gain <= FoldUnfoldLimit {
-				spans[i].unfolded = true
-				rendered += gain
-			}
-		}
-	}
-
-	active := make([]foldSpan, 0, len(spans))
-	for _, sp := range spans {
-		if !sp.unfolded {
-			active = append(active, sp)
-		}
-	}
-	if len(active) == 0 {
-		return nil, false
-	}
-
 	out := make([]foldRenderLine, 0, rendered)
-	spanIdx := 0
 	for ln := 1; ln <= total; {
-		if spanIdx < len(active) && ln == active[spanIdx].startLine {
-			sp := active[spanIdx]
-			spanIdx++
+		if len(spans) > 0 && ln == spans[0].startLine {
+			sp := spans[0]
+			spans = spans[1:]
+			ln = sp.endLine + 1
 			if sp.bracePair {
 				head := strings.TrimRight(lines[sp.startLine-1], " \t")
 				tail := strings.TrimSpace(lines[sp.endLine-1])
@@ -139,20 +122,13 @@ func buildFoldedView(filename string, lines []string, byteSize int) ([]foldRende
 					text:      row,
 					seenLines: []int{sp.startLine, sp.endLine},
 				})
-				ln = sp.endLine + 1
 				continue
 			}
 
-			// Non-brace fold: emit startLine then ellipsis for [startLine+1..endLine].
 			out = append(out, foldRenderLine{
 				text:      fmt.Sprintf("%d:%s", sp.startLine, lines[sp.startLine-1]),
 				seenLines: []int{sp.startLine},
-			})
-			out = append(out, foldRenderLine{
-				text:      "\u2026",
-				seenLines: nil,
-			})
-			ln = sp.endLine + 1
+			}, foldRenderLine{text: "\u2026"})
 			continue
 		}
 
@@ -221,33 +197,26 @@ func collectGoFoldSpans(filename string, lines []string) []foldSpan {
 	return spans
 }
 
+func appendCommentFold(spans []foldSpan, start, end int) []foldSpan {
+	if end-start < FoldMinCommentLines {
+		return spans
+	}
+	return append(spans, foldSpan{startLine: start + 1, endLine: end})
+}
+
 func collectPythonFoldSpans(lines []string) []foldSpan {
 	total := len(lines)
 	var spans []foldSpan
-
-	// Collect long # comment runs.
-	for i := 0; i < total; {
-		if strings.HasPrefix(strings.TrimLeft(lines[i], " \t"), "#") {
-			j := i + 1
-			for j < total && strings.HasPrefix(strings.TrimLeft(lines[j], " \t"), "#") {
-				j++
-			}
-			if j-i >= FoldMinCommentLines {
-				spans = append(spans, foldSpan{
-					startLine: i + 1,
-					endLine:   j,
-					bracePair: false,
-				})
-			}
-			i = j
-			continue
-		}
-		i++
-	}
-
-	// Collect def / async def blocks by indentation.
 	for i := 0; i < total; i++ {
 		trimmed := strings.TrimLeft(lines[i], " \t")
+		if strings.HasPrefix(trimmed, "#") {
+			start := i
+			for i+1 < total && strings.HasPrefix(strings.TrimLeft(lines[i+1], " \t"), "#") {
+				i++
+			}
+			spans = appendCommentFold(spans, start, i+1)
+			continue
+		}
 		if !strings.HasPrefix(trimmed, "def ") && !strings.HasPrefix(trimmed, "async def ") {
 			continue
 		}
@@ -292,44 +261,26 @@ func collectBraceFoldSpans(lines []string) []foldSpan {
 	total := len(lines)
 	var spans []foldSpan
 
-	// Collect long // comment runs and /* ... */ block comments.
-	inBlockComment := false
-	blockCommentStart := 0
 	for i := 0; i < total; i++ {
+		start := i
 		trimmed := strings.TrimSpace(lines[i])
-		if inBlockComment {
-			if strings.Contains(trimmed, "*/") {
-				endLine := i + 1
-				if endLine-blockCommentStart+1 >= FoldMinCommentLines {
-					spans = append(spans, foldSpan{
-						startLine: blockCommentStart,
-						endLine:   endLine,
-						bracePair: false,
-					})
-				}
-				inBlockComment = false
+		switch {
+		case strings.HasPrefix(trimmed, "//"):
+			for i+1 < total && strings.HasPrefix(strings.TrimSpace(lines[i+1]), "//") {
+				i++
 			}
+		case strings.HasPrefix(trimmed, "/*") && !strings.Contains(trimmed[2:], "*/"):
+			i++
+			for i < total && !strings.Contains(lines[i], "*/") {
+				i++
+			}
+			if i == total {
+				continue
+			}
+		default:
 			continue
 		}
-		if strings.HasPrefix(trimmed, "/*") && !strings.Contains(trimmed[2:], "*/") {
-			inBlockComment = true
-			blockCommentStart = i + 1
-			continue
-		}
-		if strings.HasPrefix(trimmed, "//") {
-			j := i + 1
-			for j < total && strings.HasPrefix(strings.TrimSpace(lines[j]), "//") {
-				j++
-			}
-			if j-i >= FoldMinCommentLines {
-				spans = append(spans, foldSpan{
-					startLine: i + 1,
-					endLine:   j,
-					bracePair: false,
-				})
-			}
-			i = j - 1
-		}
+		spans = appendCommentFold(spans, start, i+1)
 	}
 
 	// Lexical brace scanner skipping strings and comments.
@@ -480,8 +431,8 @@ func isBracePairLines(lines []string, startLine, endLine int) bool {
 	return true
 }
 
-func normalizeFoldSpans(spans []foldSpan, total int) []foldSpan {
-	valid := make([]foldSpan, 0, len(spans))
+func normalizeFoldSpans(spans []foldSpan, total int) ([]foldSpan, int) {
+	valid := spans[:0]
 	for _, sp := range spans {
 		if sp.startLine < 1 || sp.endLine > total || sp.endLine <= sp.startLine {
 			continue
@@ -491,9 +442,6 @@ func normalizeFoldSpans(spans []foldSpan, total int) []foldSpan {
 		}
 		valid = append(valid, sp)
 	}
-	if len(valid) == 0 {
-		return nil
-	}
 
 	sort.Slice(valid, func(i, j int) bool {
 		if valid[i].startLine != valid[j].startLine {
@@ -502,20 +450,16 @@ func normalizeFoldSpans(spans []foldSpan, total int) []foldSpan {
 		return valid[i].endLine > valid[j].endLine
 	})
 
-	// Drop overlapping/nested spans; outer spans take precedence.
-	out := make([]foldSpan, 0, len(valid))
+	out := valid[:0]
+	rendered := total
 	for _, sp := range valid {
-		if len(out) == 0 {
-			out = append(out, sp)
-			continue
-		}
-		last := out[len(out)-1]
-		if sp.startLine <= last.endLine {
+		if len(out) > 0 && sp.startLine <= out[len(out)-1].endLine {
 			continue
 		}
 		out = append(out, sp)
+		rendered -= sp.savedLines()
 	}
-	return out
+	return out, rendered
 }
 
 func leadingIndentWidth(line string) int {

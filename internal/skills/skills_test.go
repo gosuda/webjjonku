@@ -346,7 +346,6 @@ func TestResourceReaderConfinement(t *testing.T) {
 		}
 	}
 
-	// Missing resource returns ErrResourceNotFound.
 	if _, err := ReadFromCatalog(cat, "confined", "refs/missing.md", 0, 0); !errors.Is(err, ErrResourceNotFound) {
 		t.Errorf("missing resource err = %v, want ErrResourceNotFound", err)
 	}
@@ -391,7 +390,7 @@ func TestLineSlicingAndBundledFileCap(t *testing.T) {
 	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < MaxSkillPackageFiles+5; i++ {
+	for i := range MaxSkillPackageFiles + 5 {
 		p := filepath.Join(assetsDir, fmt.Sprintf("f%03d.txt", i))
 		if err := os.WriteFile(p, []byte("ok\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -477,7 +476,7 @@ func TestRegistryConcurrentAccess(t *testing.T) {
 	reg := NewRegistry(opts)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -600,7 +599,6 @@ func TestRepoSymlinkConfinementAndUserSymlinkSupport(t *testing.T) {
 		t.Parallel()
 
 		opts := isolatedOpts(t)
-		// Place shared_skill directly inside WorkspaceRoot.
 		sharedDir := writeSkillFile(t, opts.WorkspaceRoot, "shared_skill",
 			"---\nname: internal-linked\ndescription: in-workspace linked skill\n---\nshared body\n")
 		if err := os.WriteFile(filepath.Join(sharedDir, "note.txt"), []byte("INSIDE_OK"), 0o600); err != nil {

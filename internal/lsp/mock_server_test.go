@@ -77,8 +77,8 @@ func runMockLSPServer() {
 		var diags []wireDiagnostic
 		lines := splitLines(text)
 		for idx, line := range lines {
-			if pos := strings.Index(line, "// DIAG_ERR:"); pos >= 0 {
-				msg := strings.TrimSpace(line[pos+len("// DIAG_ERR:"):])
+			if _, after, ok := strings.Cut(line, "// DIAG_ERR:"); ok {
+				msg := strings.TrimSpace(after)
 				diags = append(diags, wireDiagnostic{
 					Range: Range{
 						Start: Position{Line: idx, Character: 0},
@@ -90,8 +90,8 @@ func runMockLSPServer() {
 					Message:  msg,
 				})
 			}
-			if pos := strings.Index(line, "// DIAG_WARN:"); pos >= 0 {
-				msg := strings.TrimSpace(line[pos+len("// DIAG_WARN:"):])
+			if _, after, ok := strings.Cut(line, "// DIAG_WARN:"); ok {
+				msg := strings.TrimSpace(after)
 				diags = append(diags, wireDiagnostic{
 					Range: Range{
 						Start: Position{Line: idx, Character: 2},
@@ -103,10 +103,10 @@ func runMockLSPServer() {
 					Message:  msg,
 				})
 			}
-			if pos := strings.Index(line, "// DIAG_BULK:"); pos >= 0 {
-				countStr := strings.TrimSpace(line[pos+len("// DIAG_BULK:"):])
+			if _, after, ok := strings.Cut(line, "// DIAG_BULK:"); ok {
+				countStr := strings.TrimSpace(after)
 				n, _ := strconv.Atoi(countStr)
-				for i := 0; i < n; i++ {
+				for i := range n {
 					diags = append(diags, wireDiagnostic{
 						Range: Range{
 							Start: Position{Line: idx, Character: i},
@@ -455,7 +455,7 @@ func runMockLSPServer() {
 						Message:  fmt.Sprintf("burst diagnostic %02d", j),
 					}
 				}
-				for i := 0; i < 64; i++ {
+				for range 64 {
 					send(map[string]any{
 						"jsonrpc": "2.0",
 						"method":  "textDocument/publishDiagnostics",

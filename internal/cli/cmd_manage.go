@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,25 +15,25 @@ import (
 
 func newStatusCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
-		Use:   "status",
-		Short: "Show live profile Hub status, mounted directories, and MCP endpoints",
+		Use:     "status",
+		Short:   "Show hub status, attached workspaces and MCP endpoints",
+		Long:    "Show this profile's workspaces and MCP endpoints, or saved endpoints if offline.\n" + endpointNotice,
+		Example: "  webjjonku status --profile work",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, source, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
 				return err
 			}
 
-			out := c.OutOrStdout()
+			out := &cliOutput{w: c.OutOrStdout()}
 			st, err := hub.QueryStatus(c.Context(), configDir)
 			if err == nil && st != nil {
 				if flags.json {
-					enc, _ := json.MarshalIndent(map[string]any{
+					return writeCLIJSON(out, map[string]any{
 						"running":       true,
 						"profileSource": source,
 						"status":        st,
-					}, "", "  ")
-					fmt.Fprintln(out, string(enc))
-					return nil
+					})
 				}
 				fmt.Fprintf(out, "Profile:    %s (%s)\n", st.Profile, source)
 				fmt.Fprintf(out, "Status:     running (pid %d, port %d)\n", st.PID, st.Port)
@@ -47,7 +46,7 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 						fmt.Fprintf(out, "  - [%s] %s\n", m.Alias, m.Root)
 					}
 				}
-				return nil
+				return out.err
 			}
 			if !errors.Is(err, hub.ErrHubOffline) {
 				return err
@@ -113,9 +112,7 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 				if tunnelProvider != "" {
 					payload["tunnelProvider"] = tunnelProvider
 				}
-				enc, _ := json.MarshalIndent(payload, "", "  ")
-				fmt.Fprintln(out, string(enc))
-				return nil
+				return writeCLIJSON(out, payload)
 			}
 
 			fmt.Fprintf(out, "Profile:    %s (%s)\n", profile, source)
@@ -124,13 +121,14 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 			if tunnelProvider != "" {
 				fmt.Fprintf(out, "Tunnel:     %s (offline)\n", tunnelProvider)
 			}
+			fmt.Fprintln(out, endpointNotice)
 			if u := authEng.MagicURL(); u != "" {
 				fmt.Fprintf(out, "Magic Link: %s\n", u)
 			}
 			if u := authEng.MCPURL(); u != "" {
 				fmt.Fprintf(out, "MCP URL:    %s\n", u)
 			}
-			return nil
+			return out.err
 		},
 	}
 }
@@ -138,30 +136,31 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 func newDownCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "down",
-		Short: "Stop the running profile Hub gracefully",
+		Short: "Stop the profile hub and detach its workspaces",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, _, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
 				return err
 			}
+			out := &cliOutput{w: c.OutOrStdout()}
 			err = hub.SendShutdown(c.Context(), configDir)
 			if errors.Is(err, hub.ErrHubOffline) {
 				if flags.json {
-					fmt.Fprintf(c.OutOrStdout(), "{\"ok\":true,\"profile\":%q,\"stopped\":false,\"message\":\"hub not running\"}\n", profile)
-					return nil
+					fmt.Fprintf(out, "{\"ok\":true,\"profile\":%q,\"stopped\":false,\"message\":\"hub not running\"}\n", profile)
+				} else {
+					fmt.Fprintf(out, "Profile %q hub is not running.\n", profile)
 				}
-				fmt.Fprintf(c.OutOrStdout(), "Profile %q hub is not running.\n", profile)
-				return nil
+				return out.err
 			}
 			if err != nil {
 				return err
 			}
 			if flags.json {
-				fmt.Fprintf(c.OutOrStdout(), "{\"ok\":true,\"profile\":%q,\"stopped\":true}\n", profile)
-				return nil
+				fmt.Fprintf(out, "{\"ok\":true,\"profile\":%q,\"stopped\":true}\n", profile)
+			} else {
+				fmt.Fprintf(out, "Stopped webjjonku hub for profile %q.\n", profile)
 			}
-			fmt.Fprintf(c.OutOrStdout(), "Stopped webjjonku hub for profile %q.\n", profile)
-			return nil
+			return out.err
 		},
 	}
 }
@@ -170,26 +169,25 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:     "rotate-link",
 		Aliases: []string{"rotate"},
-		Short:   "Rotate persistent Magic Link, Bearer, and OAuth approval keys",
+		Short:   "Replace generated Magic Link, Bearer and OAuth approval keys",
+		Long:    "Replace this profile's generated Magic Link, Bearer and OAuth approval keys.\nA pinned key blocks rotation. Run 'webjjonku config set-key \"\"',\nremove --key and WEBJJONKU_KEY, then restart the hub.\nUse 'webjjonku revoke' to invalidate issued OAuth tokens.",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, _, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
 				return err
 			}
 
-			out := c.OutOrStdout()
+			out := &cliOutput{w: c.OutOrStdout()}
 			st, err := hub.SendRotateKeys(c.Context(), configDir)
 			if err == nil && st != nil {
 				if flags.json {
-					enc, _ := json.MarshalIndent(map[string]any{
+					return writeCLIJSON(out, map[string]any{
 						"ok":       true,
 						"mode":     "live",
 						"profile":  profile,
 						"magicUrl": st.MagicURL,
 						"mcpUrl":   st.MCPURL,
-					}, "", "  ")
-					fmt.Fprintln(out, string(enc))
-					return nil
+					})
 				}
 				fmt.Fprintf(out, "Rotated keys for profile %q (live hub).\n", profile)
 				if st.MagicURL != "" {
@@ -198,7 +196,7 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 				if st.BearerKey != "" {
 					fmt.Fprintf(out, "  - New Bearer Key: %s\n", st.BearerKey)
 				}
-				return nil
+				return out.err
 			}
 			if !errors.Is(err, hub.ErrHubOffline) {
 				return err
@@ -223,19 +221,17 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 				return err
 			}
 			if flags.json {
-				enc, _ := json.MarshalIndent(map[string]any{
+				return writeCLIJSON(out, map[string]any{
 					"ok":       true,
 					"mode":     "offline",
 					"profile":  profile,
 					"magicKey": mk,
-				}, "", "  ")
-				fmt.Fprintln(out, string(enc))
-				return nil
+				})
 			}
 			fmt.Fprintf(out, "Rotated keys for profile %q (offline).\n", profile)
 			fmt.Fprintf(out, "  - New Magic Key:  %s\n", mk)
 			fmt.Fprintf(out, "  - New Bearer Key: %s\n", bk)
-			return nil
+			return out.err
 		},
 	}
 }
@@ -243,21 +239,22 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 func newRevokeCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "revoke",
-		Short: "Revoke all issued OAuth 2.1 access and refresh tokens",
+		Short: "Revoke all OAuth access and refresh tokens",
+		Long:  "Revoke this profile's OAuth access and refresh tokens.\nTo replace generated keys, use 'webjjonku rotate-link'.",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, _, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
 				return err
 			}
-			out := c.OutOrStdout()
+			out := &cliOutput{w: c.OutOrStdout()}
 			_, err = hub.SendRevokeAll(c.Context(), configDir)
 			if err == nil {
 				if flags.json {
 					fmt.Fprintf(out, "{\"ok\":true,\"mode\":\"live\",\"profile\":%q}\n", profile)
-					return nil
+				} else {
+					fmt.Fprintf(out, "Revoked all OAuth tokens for profile %q (live hub).\n", profile)
 				}
-				fmt.Fprintf(out, "Revoked all OAuth tokens for profile %q (live hub).\n", profile)
-				return nil
+				return out.err
 			}
 			if !errors.Is(err, hub.ErrHubOffline) {
 				return err
@@ -282,10 +279,10 @@ func newRevokeCmd(flags *cliFlags) *cobra.Command {
 			}
 			if flags.json {
 				fmt.Fprintf(out, "{\"ok\":true,\"mode\":\"offline\",\"profile\":%q}\n", profile)
-				return nil
+			} else {
+				fmt.Fprintf(out, "Revoked all OAuth tokens for profile %q (offline).\n", profile)
 			}
-			fmt.Fprintf(out, "Revoked all OAuth tokens for profile %q (offline).\n", profile)
-			return nil
+			return out.err
 		},
 	}
 }

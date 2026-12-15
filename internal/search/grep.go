@@ -1,28 +1,20 @@
 package search
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/bmatcuk/doublestar/v4"
 
 	"gosuda.org/webjjonku/internal/artifact"
 	"gosuda.org/webjjonku/internal/chatctx"
-	"gosuda.org/webjjonku/internal/hashline"
-	"gosuda.org/webjjonku/internal/security"
 )
 
 // GrepRequest specifies parameters for Engine.Grep.
@@ -35,7 +27,7 @@ type GrepRequest struct {
 	FilesOnly   bool   `json:"files_only,omitempty"`
 	Skip        int    `json:"skip,omitempty"`
 	MaxResults  int    `json:"max_results,omitempty"`
-	MaxBytes    int    `json:"max_bytes,omitempty"`
+	MaxBytes    int    `json:"-"`
 }
 
 // GrepMatchPreview captures a single matched line for live terminal logging.
@@ -94,13 +86,7 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 		return GrepResult{}, fmt.Errorf("grep pattern exceeds maximum length of %d bytes", MaxGrepPatternBytes)
 	}
 
-	ctxLines := req.Context
-	if ctxLines < 0 {
-		ctxLines = 0
-	}
-	if ctxLines > MaxGrepContext {
-		ctxLines = MaxGrepContext
-	}
+	req.Context = min(max(req.Context, 0), MaxGrepContext)
 
 	maxResults := req.MaxResults
 	if maxResults <= 0 {
@@ -115,12 +101,8 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 		maxBytes = e.defaultGrepBytes
 	}
 
-	skip := req.Skip
-	if skip < 0 {
-		skip = 0
-	}
+	skip := max(req.Skip, 0)
 
-	includeGlobs, excludeGlobs := parseIncludeExcludeGlobs(req.IncludeGlob)
 	targets := splitMultiPaths(req.Path)
 
 	var wsTargets []string
@@ -140,20 +122,17 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 	var allHits []*grepFileHits
 	usedRG := false
 
-	// Search workspace targets.
 	if len(wsTargets) > 0 {
 		if e.workspace == nil {
 			return GrepResult{}, ErrNoWorkspace
 		}
-		wsHits, rgUsed, err := e.grepWorkspaceTargets(ctx, req.Pattern, wsTargets, includeGlobs, excludeGlobs, ctxLines, req.IgnoreCase, req.FilesOnly)
+		var err error
+		allHits, usedRG, err = e.grepWorkspaceTargets(ctx, wsTargets, req)
 		if err != nil {
 			return GrepResult{}, err
 		}
-		usedRG = rgUsed
-		allHits = append(allHits, wsHits...)
 	}
 
-	// Search artifact://N targets via Pure Go RE2.
 	if len(artIDs) > 0 {
 		if e.artifacts == nil {
 			return GrepResult{}, artifact.ErrStoreUnavailable
@@ -173,7 +152,7 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 			if isBinaryBytes(data) {
 				continue
 			}
-			hits := grepBytesRE2(fmt.Sprintf("artifact://%d", id), "", "", true, data, re, ctxLines, req.FilesOnly)
+			hits := grepBytesRE2(grepFileHits{displayPath: fmt.Sprintf("artifact://%d", id), isArtifact: true}, data, re, &grepQuery{ctxLines: req.Context, filesOnly: req.FilesOnly})
 			if hits != nil {
 				allHits = append(allHits, hits)
 			}
@@ -184,70 +163,100 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 		return GrepResult{Output: "", UsedRipgrep: usedRG}, nil
 	}
 
-	// Deduplicate by displayPath (preserving deterministic sorted order).
 	merged := mergeGrepFileHits(allHits)
 
 	if req.FilesOnly {
 		return e.formatGrepFilesOnly(merged, skip, maxResults, maxBytes, usedRG), nil
 	}
 
-	// Apply per-file round-robin fairness cap with Skip and MaxResults.
-	selected, totalMatches, fairnessTruncated := applyRoundRobinFairness(merged, skip, maxResults, ctxLines)
+	selected, totalMatches, fairnessTruncated := applyRoundRobinFairness(merged, skip, maxResults, req.Context)
 	if len(selected) == 0 {
 		return GrepResult{Output: "", UsedRipgrep: usedRG}, nil
 	}
 
-	return e.formatAndSeedGrepFor(ctx, selected, totalMatches, fairnessTruncated, maxBytes, usedRG), nil
+	return e.formatAndSeedGrepFor(ctx, selected, maxBytes, GrepResult{
+		MatchCount:  totalMatches,
+		Truncated:   fairnessTruncated,
+		UsedRipgrep: usedRG,
+	}), nil
 }
 
-func (e *Engine) grepWorkspaceTargets(
-	ctx context.Context,
-	pattern string,
-	rawTargets []string,
-	includeGlobs, excludeGlobs []string,
-	ctxLines int,
-	ignoreCase, filesOnly bool,
-) ([]*grepFileHits, bool, error) {
-	type rootGroup struct {
-		rootAbs string
-		rels    []string
+type grepQuery struct {
+	pattern      string
+	includeGlobs []string
+	excludeGlobs []string
+	excludeRules []gitignoreRule
+	ctxLines     int
+	ignoreCase   bool
+	filesOnly    bool
+}
+
+type grepGroup struct {
+	root          *os.Root
+	rootAbs       string
+	rels          []string
+	allowDefaults map[string]bool
+	baseEnv       []string
+	isSensitive   func(string) bool
+}
+
+func existingGrepTarget(root *os.Root, rootAbs, clean string) (string, os.FileInfo) {
+	abs := rootAbs
+	var info os.FileInfo
+	var err error
+	if clean == "" {
+		info, err = os.Stat(rootAbs)
+	} else {
+		rel := filepath.FromSlash(clean)
+		abs = filepath.Join(rootAbs, rel)
+		info, err = root.Stat(rel)
 	}
-	groupsByRoot := make(map[string]*rootGroup)
+	if err != nil {
+		return "", nil
+	}
+	return abs, info
+}
+
+func (e *Engine) resolveGrepTargets(ctx context.Context, rawTargets []string) (map[string][]string, []string, error) {
+	groupsByRoot := make(map[string][]string)
 	var rootOrder []string
 
 	chatID := chatctx.FromContext(ctx)
 	for _, raw := range rawTargets {
 		resolved, err := e.workspace.ResolvePathFor(chatID, raw)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		if !resolved.Exists {
-			return nil, false, fmt.Errorf("grep path %q: %w", raw, os.ErrNotExist)
+			return nil, nil, fmt.Errorf("grep path %q: %w", raw, os.ErrNotExist)
 		}
 		linfo, err := os.Lstat(resolved.AbsPath)
 		if err != nil {
-			return nil, false, fmt.Errorf("lstat %q: %w", resolved.RelPath, err)
+			return nil, nil, fmt.Errorf("lstat %q: %w", resolved.RelPath, err)
 		}
 		if isSpecialFile(linfo.Mode()) {
-			return nil, false, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
+			return nil, nil, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
 		}
 		info, err := os.Stat(resolved.AbsPath)
 		if err != nil {
-			return nil, false, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
+			return nil, nil, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
 		}
 		if isSpecialFile(info.Mode()) {
-			return nil, false, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
+			return nil, nil, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
 		}
-
-		grp, ok := groupsByRoot[resolved.Root]
-		if !ok {
-			grp = &rootGroup{rootAbs: resolved.Root}
-			groupsByRoot[resolved.Root] = grp
+		if _, ok := groupsByRoot[resolved.Root]; !ok {
 			rootOrder = append(rootOrder, resolved.Root)
 		}
-		grp.rels = append(grp.rels, resolved.RelPath)
+		groupsByRoot[resolved.Root] = append(groupsByRoot[resolved.Root], resolved.RelPath)
 	}
+	return groupsByRoot, rootOrder, nil
+}
 
+func (e *Engine) grepWorkspaceTargets(ctx context.Context, rawTargets []string, req GrepRequest) ([]*grepFileHits, bool, error) {
+	groupsByRoot, rootOrder, err := e.resolveGrepTargets(ctx, rawTargets)
+	if err != nil {
+		return nil, false, err
+	}
 	rgPath := ""
 	if !e.forceGoGrep {
 		if p, err := exec.LookPath("rg"); err == nil {
@@ -255,45 +264,50 @@ func (e *Engine) grepWorkspaceTargets(
 		}
 	}
 
+	query := grepQuery{
+		pattern:    req.Pattern,
+		ctxLines:   req.Context,
+		ignoreCase: req.IgnoreCase,
+		filesOnly:  req.FilesOnly,
+	}
+	query.includeGlobs, query.excludeGlobs = parseIncludeExcludeGlobs(req.IncludeGlob)
+	query.excludeRules = compileExcludeGlobRules(query.excludeGlobs)
 	var all []*grepFileHits
 	usedRG := false
 	for _, rootAbs := range rootOrder {
-		grp := groupsByRoot[rootAbs]
-		rootHandle, cleanupRoot, err := e.openRootHandle(grp.rootAbs)
+		root, cleanupRoot, err := e.openRootHandle(rootAbs)
 		if err != nil {
-			return nil, false, fmt.Errorf("open workspace root %q: %w", grp.rootAbs, err)
+			return nil, false, fmt.Errorf("open workspace root %q: %w", rootAbs, err)
 		}
-		var baseEnv []string
-		var isSensitive func(string) bool
-		if e.workspace != nil {
-			baseEnv = e.workspace.EnvForPath(grp.rootAbs)
-			isSensitive = e.workspace.IsSensitivePath
+		rels := groupsByRoot[rootAbs]
+		group := grepGroup{
+			root:          root,
+			rootAbs:       rootAbs,
+			rels:          rels,
+			allowDefaults: explicitDefaultsInPattern(append(rels, query.includeGlobs...)...),
+			baseEnv:       e.workspace.EnvForPath(rootAbs),
+			isSensitive:   e.workspace.IsSensitivePath,
 		}
-		if rgPath != "" {
-			hits, err := runRipgrepGroup(ctx, rgPath, rootHandle, grp.rootAbs, grp.rels, pattern, includeGlobs, excludeGlobs, ctxLines, ignoreCase, filesOnly, baseEnv, isSensitive)
+		var hits []*grepFileHits
+		if rgPath == "" {
+			hits, err = runGoGrepGroup(ctx, &group, &query)
+		} else {
+			hits, err = runRipgrepGroup(ctx, rgPath, &group, &query)
 			if err == nil {
-				cleanupRoot()
 				usedRG = true
-				all = append(all, hits...)
-				continue
+			} else {
+				_, invalidRegex := errors.AsType[*grepRegexError](err)
+				if !invalidRegex {
+					hits, err = runGoGrepGroup(ctx, &group, &query)
+				}
 			}
-			// If rg rejected an invalid regex pattern, surface the error directly.
-			var regexErr *grepRegexError
-			if errors.As(err, &regexErr) {
-				cleanupRoot()
-				return nil, false, err
-			}
-			// Otherwise fall back to Pure Go RE2 cleanly.
 		}
-
-		hits, err := runGoGrepGroup(ctx, rootHandle, grp.rootAbs, grp.rels, pattern, includeGlobs, excludeGlobs, ctxLines, ignoreCase, filesOnly, isSensitive)
 		cleanupRoot()
 		if err != nil {
 			return nil, false, err
 		}
 		all = append(all, hits...)
 	}
-
 	return all, usedRG, nil
 }
 
@@ -321,902 +335,6 @@ type grepRegexError struct {
 
 func (e *grepRegexError) Error() string {
 	return "invalid grep regex: " + e.msg
-}
-
-type rgJSONEnvelope struct {
-	Type string          `json:"type"`
-	Data json.RawMessage `json:"data"`
-}
-
-type rgTextField struct {
-	Text  string `json:"text"`
-	Bytes string `json:"bytes"`
-}
-
-type rgSubmatch struct {
-	Start int `json:"start"`
-	End   int `json:"end"`
-}
-
-type rgLineData struct {
-	Path       rgTextField  `json:"path"`
-	Lines      rgTextField  `json:"lines"`
-	LineNumber int          `json:"line_number"`
-	Submatches []rgSubmatch `json:"submatches"`
-}
-
-type confinedGitignore struct {
-	relDir    string // "" for workspace root, or slash-separated relative dir e.g. "dirA" or "a/b"
-	relIgnore string // slash-separated path relative to rootAbs e.g. ".gitignore" or "dirA/.gitignore"
-	absPath   string // absolute path to the .gitignore file
-}
-
-func runRipgrepGroup(
-	ctx context.Context,
-	rgPath string,
-	root *os.Root,
-	rootAbs string,
-	relTargets []string,
-	pattern string,
-	includeGlobs, excludeGlobs []string,
-	ctxLines int,
-	ignoreCase, filesOnly bool,
-	baseEnv []string,
-	isSensitive func(string) bool,
-) ([]*grepFileHits, error) {
-	allowDefaults := explicitDefaultsInPattern(append(append([]string{}, relTargets...), includeGlobs...)...)
-	excludeRules := compileExcludeGlobRules(excludeGlobs)
-	ignoreFiles, err := collectConfinedGitignores(ctx, root, rootAbs, relTargets, allowDefaults, excludeRules)
-	if err != nil {
-		return nil, err
-	}
-	return runRipgrepBatch(ctx, rgPath, root, rootAbs, relTargets, ignoreFiles, allowDefaults, excludeRules, pattern, includeGlobs, excludeGlobs, ctxLines, ignoreCase, filesOnly, baseEnv, isSensitive)
-}
-
-func gitignoreDirDepth(relDir string) int {
-	if relDir == "" {
-		return -1
-	}
-	return strings.Count(relDir, "/")
-}
-
-// collectConfinedGitignores collects all regular .gitignore files strictly
-// confined inside rootAbs that apply to relTargets: strict ancestors from root
-// down to each target's parent directory, plus each directory target and its
-// non-symlink, non-ignored, non-excluded descendant directories. Results are
-// sorted deterministically from root to leaf so nested rules override ancestors.
-func collectConfinedGitignores(
-	ctx context.Context,
-	root *os.Root,
-	rootAbs string,
-	relTargets []string,
-	allowDefaults map[string]bool,
-	excludeRules []gitignoreRule,
-) ([]confinedGitignore, error) {
-	if root == nil {
-		localRoot, err := os.OpenRoot(rootAbs)
-		if err != nil {
-			return nil, fmt.Errorf("open workspace root %q: %w", rootAbs, err)
-		}
-		defer localRoot.Close()
-		root = localRoot
-	}
-
-	matcher := newGitignoreMatcher(rootAbs, allowDefaults)
-	var ignoreFiles []confinedGitignore
-	seenIgnoreDirs := make(map[string]bool)
-
-	addDirIgnore := func(relDir, dirAbs string) {
-		relDir = cleanRelSlash(relDir)
-		if seenIgnoreDirs[relDir] {
-			return
-		}
-		seenIgnoreDirs[relDir] = true
-		relIgnore := ".gitignore"
-		if relDir != "" {
-			relIgnore = relDir + "/.gitignore"
-		}
-		p := filepath.Join(dirAbs, ".gitignore")
-		if isReadableIgnoreFile(root, rootAbs, relIgnore, p) {
-			ignoreFiles = append(ignoreFiles, confinedGitignore{
-				relDir:    relDir,
-				relIgnore: relIgnore,
-				absPath:   p,
-			})
-		}
-	}
-
-	type walkKey struct {
-		dirRel          string
-		explicitRootRel string
-	}
-	walked := make(map[walkKey]bool)
-
-	var walkDir func(dirAbs, dirRel, explicitRootRel string) error
-	walkDir = func(dirAbs, dirRel, explicitRootRel string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		wk := walkKey{dirRel: dirRel, explicitRootRel: explicitRootRel}
-		if walked[wk] {
-			return nil
-		}
-		walked[wk] = true
-
-		addDirIgnore(dirRel, dirAbs)
-		matcher.loadDir(dirRel)
-
-		entries, err := os.ReadDir(dirAbs)
-		if err != nil {
-			return nil
-		}
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if isSpecialFile(entry.Type()) || entry.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			if !entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			var childRel string
-			if dirRel == "" {
-				childRel = name
-			} else {
-				childRel = dirRel + "/" + name
-			}
-			if matcher.IsIgnoredUnderRoot(childRel, explicitRootRel, true) {
-				continue
-			}
-			if isExcludedByGlobRules(childRel, true, excludeRules) {
-				continue
-			}
-			if err := walkDir(filepath.Join(dirAbs, name), childRel, explicitRootRel); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	// Always check root .gitignore once.
-	addDirIgnore("", rootAbs)
-
-	for _, rel := range relTargets {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		clean := cleanRelSlash(rel)
-
-		// Collect strict ancestors from root down to path.Dir(clean).
-		if clean != "" {
-			parent := path.Dir(clean)
-			if parent != "." && parent != "" {
-				curAbs := rootAbs
-				curRel := ""
-				for _, seg := range strings.Split(parent, "/") {
-					if seg == "" || seg == "." {
-						continue
-					}
-					curAbs = filepath.Join(curAbs, seg)
-					if curRel == "" {
-						curRel = seg
-					} else {
-						curRel += "/" + seg
-					}
-					addDirIgnore(curRel, curAbs)
-					matcher.loadDir(curRel)
-				}
-			}
-		}
-
-		// For directory targets, walk non-symlink, non-ignored, non-excluded
-		// descendant directories to discover nested .gitignore files.
-		targetAbs := rootAbs
-		var info os.FileInfo
-		var err error
-		if clean != "" {
-			targetAbs = filepath.Join(rootAbs, filepath.FromSlash(clean))
-			info, err = root.Stat(filepath.FromSlash(clean))
-		} else {
-			info, err = os.Stat(rootAbs)
-		}
-		if err != nil || !info.IsDir() {
-			continue
-		}
-		if clean != "" && isExcludedByGlobRules(clean, true, excludeRules) {
-			continue
-		}
-		if err := walkDir(targetAbs, clean, clean); err != nil {
-			return nil, err
-		}
-	}
-
-	sort.Slice(ignoreFiles, func(i, j int) bool {
-		di := gitignoreDirDepth(ignoreFiles[i].relDir)
-		dj := gitignoreDirDepth(ignoreFiles[j].relDir)
-		if di != dj {
-			return di < dj
-		}
-		return ignoreFiles[i].relDir < ignoreFiles[j].relDir
-	})
-	return ignoreFiles, nil
-}
-
-// escapeIgnoreGlobMeta escapes glob and brace metacharacters in a literal
-// relative directory path so ripgrep matches the ancestor directory literally.
-func escapeIgnoreGlobMeta(rel string) string {
-	var b strings.Builder
-	b.Grow(len(rel))
-	for i := 0; i < len(rel); i++ {
-		switch rel[i] {
-		case '*', '?', '[', ']', '{', '}', '\\':
-			b.WriteByte('\\')
-		}
-		b.WriteByte(rel[i])
-	}
-	return b.String()
-}
-
-// trimTrailingUnescapedSpacesRaw trims unescaped trailing ASCII spaces while
-// keeping escaped trailing spaces ("\ ") intact so ripgrep parses them identically.
-func trimTrailingUnescapedSpacesRaw(s string) string {
-	end := len(s)
-	for end > 0 && s[end-1] == ' ' {
-		bs := 0
-		for i := end - 2; i >= 0 && s[i] == '\\'; i-- {
-			bs++
-		}
-		if bs%2 == 1 {
-			break
-		}
-		end--
-	}
-	return s[:end]
-}
-
-// rewriteAncestorGitignoreLine translates a single line from <ancestorRel>/.gitignore
-// into one or two root-anchored patterns for ripgrep --ignore-file (which evaluates
-// patterns relative to CWD = rootAbs, not filepath.Dir(ignorePath)).
-func rewriteAncestorGitignoreLine(raw, escapedAnc string) []string {
-	line := strings.TrimRight(raw, "\r")
-	line = trimTrailingUnescapedSpacesRaw(line)
-	if line == "" || strings.HasPrefix(line, "#") {
-		return nil
-	}
-
-	negated := false
-	if strings.HasPrefix(line, "!") {
-		negated = true
-		line = line[1:]
-	} else if strings.HasPrefix(line, `\#`) || strings.HasPrefix(line, `\!`) {
-		// Once prefixed with "/<ancestorRel>/", leading '#' or '!' is no longer at column 0.
-		line = line[1:]
-	}
-	if line == "" {
-		return nil
-	}
-
-	dirOnly := strings.HasSuffix(line, "/")
-	trimmed := strings.TrimRight(line, "/")
-	if trimmed == "" {
-		return nil
-	}
-
-	hasSlash := strings.Contains(trimmed, "/")
-	rest := strings.TrimLeft(trimmed, "/")
-	if rest == "" {
-		return nil
-	}
-
-	prefix := "/" + escapedAnc + "/"
-	if negated {
-		prefix = "!" + prefix
-	}
-	suffix := ""
-	if dirOnly {
-		suffix = "/"
-	}
-
-	if hasSlash {
-		return []string{prefix + rest + suffix}
-	}
-
-	// Basename-only pattern applies directly under ancestorRel and at any deeper
-	// depth within ancestorRel without leaking into sibling directories.
-	deepPrefix := "/" + escapedAnc + "/**/"
-	if negated {
-		deepPrefix = "!" + deepPrefix
-	}
-	return []string{
-		prefix + rest + suffix,
-		deepPrefix + rest + suffix,
-	}
-}
-
-// appendConfinedGitignoreRules reads a single .gitignore file through *os.Root
-// kernel confinement and appends its rules (verbatim for root, or anchored
-// relative to rootAbs for nested directories) to buf.
-func appendConfinedGitignoreRules(buf *strings.Builder, root *os.Root, ig confinedGitignore) error {
-	linfo, err := os.Lstat(ig.absPath)
-	if err != nil || isSpecialFile(linfo.Mode()) || linfo.IsDir() {
-		return nil
-	}
-	relClean := cleanRelSlash(ig.relIgnore)
-	if relClean == "" {
-		return nil
-	}
-	relOS := filepath.FromSlash(relClean)
-	rlinfo, err := root.Lstat(relOS)
-	if err != nil || isSpecialFile(rlinfo.Mode()) || rlinfo.IsDir() {
-		return nil
-	}
-	sinfo, err := root.Stat(relOS)
-	if err != nil || isSpecialFile(sinfo.Mode()) || !sinfo.Mode().IsRegular() {
-		return nil
-	}
-
-	f, err := root.Open(relOS)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-
-	finfo, err := f.Stat()
-	if err != nil || isSpecialFile(finfo.Mode()) || !finfo.Mode().IsRegular() {
-		return nil
-	}
-
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
-	if ig.relDir == "" {
-		for sc.Scan() {
-			buf.WriteString(strings.TrimRight(sc.Text(), "\r"))
-			buf.WriteByte('\n')
-		}
-	} else {
-		escapedAnc := escapeIgnoreGlobMeta(ig.relDir)
-		for sc.Scan() {
-			for _, rewritten := range rewriteAncestorGitignoreLine(sc.Text(), escapedAnc) {
-				buf.WriteString(rewritten)
-				buf.WriteByte('\n')
-			}
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return fmt.Errorf("scan confined gitignore %q: %w", relClean, err)
-	}
-	return nil
-}
-
-// writeMergedConfinedGitignores reads all collected .gitignore files strictly
-// through *os.Root kernel confinement, rewrites nested rules relative to
-// rootAbs, and writes them into one temporary ignore file for ripgrep
-// --ignore-file. Returns ("", nil) when no active rules exist.
-func writeMergedConfinedGitignores(root *os.Root, rootAbs string, ignoreFiles []confinedGitignore) (string, error) {
-	if len(ignoreFiles) == 0 {
-		return "", nil
-	}
-	if root == nil {
-		localRoot, err := os.OpenRoot(rootAbs)
-		if err != nil {
-			return "", fmt.Errorf("open workspace root %q: %w", rootAbs, err)
-		}
-		defer localRoot.Close()
-		root = localRoot
-	}
-
-	var buf strings.Builder
-	for _, ig := range ignoreFiles {
-		if err := appendConfinedGitignoreRules(&buf, root, ig); err != nil {
-			return "", err
-		}
-	}
-	if buf.Len() == 0 {
-		return "", nil
-	}
-
-	tmp, err := os.CreateTemp("", "webjjonku-rgignore-*")
-	if err != nil {
-		return "", fmt.Errorf("create temp ignore file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	if _, err := io.WriteString(tmp, buf.String()); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("write temp ignore file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("close temp ignore file: %w", err)
-	}
-	return tmpPath, nil
-}
-
-func isReadableIgnoreFile(root *os.Root, rootAbs, relIgnore, absPath string) bool {
-	linfo, err := os.Lstat(absPath)
-	if err != nil || isSpecialFile(linfo.Mode()) || linfo.IsDir() {
-		return false
-	}
-	relClean := cleanRelSlash(relIgnore)
-	if relClean == "" {
-		return false
-	}
-	if root == nil {
-		localRoot, err := os.OpenRoot(rootAbs)
-		if err != nil {
-			return false
-		}
-		defer localRoot.Close()
-		root = localRoot
-	}
-	relOS := filepath.FromSlash(relClean)
-	rlinfo, err := root.Lstat(relOS)
-	if err != nil || isSpecialFile(rlinfo.Mode()) || rlinfo.IsDir() {
-		return false
-	}
-	info, err := root.Stat(relOS)
-	if err != nil || isSpecialFile(info.Mode()) || !info.Mode().IsRegular() {
-		return false
-	}
-	return true
-}
-
-func runRipgrepBatch(
-	ctx context.Context,
-	rgPath string,
-	root *os.Root,
-	rootAbs string,
-	relTargets []string,
-	ignoreFiles []confinedGitignore,
-	allowDefaults map[string]bool,
-	excludeRules []gitignoreRule,
-	pattern string,
-	includeGlobs, excludeGlobs []string,
-	ctxLines int,
-	ignoreCase, filesOnly bool,
-	baseEnv []string,
-	isSensitive func(string) bool,
-) ([]*grepFileHits, error) {
-	mergedIgnorePath, err := writeMergedConfinedGitignores(root, rootAbs, ignoreFiles)
-	if err != nil {
-		return nil, err
-	}
-	if mergedIgnorePath != "" {
-		defer func() {
-			_ = os.Remove(mergedIgnorePath)
-		}()
-	}
-
-	// Pass --no-ignore so rg never opens unconfined .gitignore, .ignore,
-	// .rgignore, parent, or global ignore files directly from disk; all
-	// *os.Root-confined .gitignore rules are supplied via --ignore-file below.
-	args := []string{
-		"--json",
-		"--no-heading",
-		"--color", "never",
-		"--hidden",
-		"--no-ignore",
-	}
-	if ignoreCase {
-		args = append(args, "-i")
-	}
-	if ctxLines > 0 && !filesOnly {
-		args = append(args, "-C", fmt.Sprintf("%d", ctxLines))
-	}
-	if mergedIgnorePath != "" {
-		args = append(args, "--ignore-file", mergedIgnorePath)
-	}
-
-	defaultNames := make([]string, 0, len(defaultIgnoredNames))
-	for name := range defaultIgnoredNames {
-		defaultNames = append(defaultNames, name)
-	}
-	sort.Strings(defaultNames)
-	for _, name := range defaultNames {
-		if !allowDefaults[name] {
-			args = append(args, "--glob", "!"+name, "--glob", "!**/"+name+"/**")
-		}
-	}
-	// Do not pass positive includeGlobs as ripgrep --glob flags: in ripgrep,
-	// positive --glob overrides --ignore-file and earlier `!` default-ignore
-	// globs. Keep only negative exclusions on the rg command line (expanding
-	// nested brace alternations that ripgrep rejects) and apply includeGlobs
-	// via Go-side matchesGlobFiltersWithRules below.
-	for _, g := range excludeGlobs {
-		for _, expanded := range expandNestedBraceGlob(g, maxNestedBraceGlobExpansions) {
-			if expanded == "" {
-				continue
-			}
-			args = append(args, "--glob", "!"+expanded)
-		}
-	}
-
-	args = append(args, "-e", pattern, "--")
-	for _, rel := range relTargets {
-		if rel == "" {
-			rel = "."
-		}
-		args = append(args, filepath.FromSlash(rel))
-	}
-
-	cmd := exec.CommandContext(ctx, rgPath, args...)
-	cmd.Dir = rootAbs
-	if len(baseEnv) == 0 {
-		baseEnv = os.Environ()
-	}
-	cmd.Env = security.ScrubEnv(baseEnv)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err = cmd.Run()
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			if exitErr.ExitCode() == 1 {
-				// Exit code 1 means zero matches in ripgrep.
-				return nil, nil
-			}
-			errMsg := strings.TrimSpace(stderr.String())
-			if strings.Contains(strings.ToLower(errMsg), "regex parse error") {
-				return nil, &grepRegexError{msg: errMsg}
-			}
-			return nil, fmt.Errorf("ripgrep failed (exit %d): %s", exitErr.ExitCode(), errMsg)
-		}
-		return nil, err
-	}
-
-	byPath := make(map[string]*grepFileHits)
-	var order []string
-
-	sc := bufio.NewScanner(&stdout)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		var env rgJSONEnvelope
-		if json.Unmarshal(sc.Bytes(), &env) != nil {
-			continue
-		}
-		if env.Type != "match" && env.Type != "context" {
-			continue
-		}
-		var d rgLineData
-		if json.Unmarshal(env.Data, &d) != nil {
-			continue
-		}
-		if d.Lines.Text == "" && d.Lines.Bytes != "" {
-			continue
-		}
-		rel := cleanRelSlash(d.Path.Text)
-		if rel == "" {
-			continue
-		}
-		if !matchesGlobFiltersWithRules(rel, includeGlobs, excludeRules) {
-			continue
-		}
-		absPath := filepath.Clean(filepath.Join(rootAbs, filepath.FromSlash(rel)))
-		if isSensitive != nil && isSensitive(absPath) {
-			continue
-		}
-		fh, ok := byPath[rel]
-		if !ok {
-			fh = &grepFileHits{
-				displayPath: rel,
-				rootAbs:     rootAbs,
-				absPath:     absPath,
-			}
-			byPath[rel] = fh
-			order = append(order, rel)
-		}
-		text := strings.TrimRight(d.Lines.Text, "\r\n")
-		col := 0
-		if len(d.Submatches) > 0 {
-			col = d.Submatches[0].Start
-		}
-		fh.lines = append(fh.lines, grepLine{
-			lineNum:      d.LineNumber,
-			text:         text,
-			isMatch:      env.Type == "match",
-			matchByteCol: col,
-		})
-	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("scan ripgrep output: %w", err)
-	}
-
-	out := make([]*grepFileHits, 0, len(order))
-	for _, k := range order {
-		out = append(out, byPath[k])
-	}
-	return out, nil
-}
-
-func runGoGrepGroup(
-	ctx context.Context,
-	root *os.Root,
-	rootAbs string,
-	relTargets []string,
-	pattern string,
-	includeGlobs, excludeGlobs []string,
-	ctxLines int,
-	ignoreCase, filesOnly bool,
-	isSensitive func(string) bool,
-) ([]*grepFileHits, error) {
-	re, err := compileGrepRegex(pattern, ignoreCase)
-	if err != nil {
-		return nil, err
-	}
-
-	if root == nil {
-		localRoot, err := os.OpenRoot(rootAbs)
-		if err != nil {
-			return nil, fmt.Errorf("open workspace root %q: %w", rootAbs, err)
-		}
-		defer localRoot.Close()
-		root = localRoot
-	}
-
-	allowDefaults := explicitDefaultsInPattern(append(append([]string{}, relTargets...), includeGlobs...)...)
-	matcher := newGitignoreMatcher(rootAbs, allowDefaults)
-	excludeRules := compileExcludeGlobRules(excludeGlobs)
-
-	var results []*grepFileHits
-	visited := make(map[string]bool)
-
-	scanFile := func(absPath, relSlash string) error {
-		if visited[absPath] {
-			return nil
-		}
-		visited[absPath] = true
-		if isSensitive != nil && isSensitive(absPath) {
-			return nil
-		}
-
-		if !matchesGlobFiltersWithRules(relSlash, includeGlobs, excludeRules) {
-			return nil
-		}
-
-		// Guard against FIFOs, devices, and sockets before opening.
-		linfo, err := os.Lstat(absPath)
-		if err != nil || isSpecialFile(linfo.Mode()) || linfo.IsDir() {
-			return nil
-		}
-
-		relClean := cleanRelSlash(relSlash)
-		if relClean == "" {
-			return nil
-		}
-		relOS := filepath.FromSlash(relClean)
-
-		// Kernel-confined stat checks before opening reject escaping symlinks
-		// and symlinks-to-FIFOs without ever blocking on open.
-		rlinfo, err := root.Lstat(relOS)
-		if err != nil || isSpecialFile(rlinfo.Mode()) || rlinfo.IsDir() {
-			return nil
-		}
-		sinfo, err := root.Stat(relOS)
-		if err != nil || isSpecialFile(sinfo.Mode()) || !sinfo.Mode().IsRegular() {
-			return nil
-		}
-		// Skip huge files > MaxTaggedFileBytes in pure-Go fallback to avoid OOM.
-		if sinfo.Size() > hashline.MaxTaggedFileBytes {
-			return nil
-		}
-
-		f, err := root.Open(relOS)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-
-		// Re-check opened descriptor to guard against TOCTOU swaps.
-		finfo, err := f.Stat()
-		if err != nil || isSpecialFile(finfo.Mode()) || !finfo.Mode().IsRegular() || finfo.Size() > hashline.MaxTaggedFileBytes {
-			return nil
-		}
-
-		probe := make([]byte, binaryProbeBytes)
-		n, perr := io.ReadFull(f, probe)
-		if perr != nil && !errors.Is(perr, io.EOF) && !errors.Is(perr, io.ErrUnexpectedEOF) {
-			return nil
-		}
-		probe = probe[:n]
-		if isBinaryBytes(probe) {
-			return nil
-		}
-		var data []byte
-		if errors.Is(perr, io.EOF) || errors.Is(perr, io.ErrUnexpectedEOF) {
-			data = probe
-		} else {
-			maxRest := hashline.MaxTaggedFileBytes - int64(len(probe))
-			rest, rerr := io.ReadAll(io.LimitReader(f, maxRest+1))
-			if rerr != nil || int64(len(rest)) > maxRest {
-				return nil
-			}
-			data = make([]byte, len(probe)+len(rest))
-			copy(data, probe)
-			copy(data[len(probe):], rest)
-		}
-
-		hits := grepBytesRE2(relClean, rootAbs, absPath, false, data, re, ctxLines, filesOnly)
-		if hits != nil {
-			results = append(results, hits)
-		}
-		return nil
-	}
-
-	var walkDir func(dirAbs, dirRel, explicitRootRel string) error
-	walkDir = func(dirAbs, dirRel, explicitRootRel string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(dirAbs)
-		if err != nil {
-			return nil
-		}
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			name := entry.Name()
-			// Skip special files and all symlinks during directory traversal
-			// (matching ripgrep default non-symlink-following walk semantics).
-			if isSpecialFile(entry.Type()) || entry.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			var rel string
-			if dirRel == "" {
-				rel = name
-			} else {
-				rel = dirRel + "/" + name
-			}
-			isDir := entry.IsDir()
-			if matcher.IsIgnoredUnderRoot(rel, explicitRootRel, isDir) {
-				continue
-			}
-			if isDir && isExcludedByGlobRules(rel, true, excludeRules) {
-				continue
-			}
-			full := filepath.Join(dirAbs, name)
-			if isDir {
-				if err := walkDir(full, rel, explicitRootRel); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := scanFile(full, rel); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	for _, rel := range relTargets {
-		clean := cleanRelSlash(rel)
-		targetAbs := rootAbs
-		var info os.FileInfo
-		if clean != "" {
-			targetAbs = filepath.Join(rootAbs, filepath.FromSlash(clean))
-			info, err = root.Stat(filepath.FromSlash(clean))
-		} else {
-			info, err = os.Stat(rootAbs)
-		}
-		if err != nil {
-			continue
-		}
-		if info.IsDir() {
-			if clean != "" && isExcludedByGlobRules(clean, true, excludeRules) {
-				continue
-			}
-			if err := walkDir(targetAbs, clean, clean); err != nil {
-				return nil, err
-			}
-		} else {
-			if err := scanFile(targetAbs, clean); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	return results, nil
-}
-
-func compileGrepRegex(pattern string, ignoreCase bool) (*regexp.Regexp, error) {
-	expr := pattern
-	if ignoreCase {
-		expr = "(?i)" + expr
-	}
-	re, err := regexp.Compile(expr)
-	if err != nil {
-		return nil, &grepRegexError{msg: err.Error()}
-	}
-	return re, nil
-}
-
-func grepBytesRE2(displayPath, rootAbs, absPath string, isArtifact bool, data []byte, re *regexp.Regexp, ctxLines int, filesOnly bool) *grepFileHits {
-	lines := splitNormalizedLines(string(data))
-	if len(lines) == 0 {
-		return nil
-	}
-
-	type matchPos struct {
-		idx int
-		col int
-	}
-	var matches []matchPos
-	for i, line := range lines {
-		loc := re.FindStringIndex(line)
-		if loc != nil {
-			matches = append(matches, matchPos{idx: i, col: loc[0]})
-			if filesOnly {
-				return &grepFileHits{
-					displayPath: displayPath,
-					rootAbs:     rootAbs,
-					absPath:     absPath,
-					isArtifact:  isArtifact,
-					lines: []grepLine{{
-						lineNum:      i + 1,
-						text:         line,
-						isMatch:      true,
-						matchByteCol: loc[0],
-					}},
-				}
-			}
-		}
-	}
-	if len(matches) == 0 {
-		return nil
-	}
-
-	included := make(map[int]grepLine, len(matches)*(1+2*ctxLines))
-	for _, m := range matches {
-		included[m.idx] = grepLine{
-			lineNum:      m.idx + 1,
-			text:         lines[m.idx],
-			isMatch:      true,
-			matchByteCol: m.col,
-		}
-		lo := m.idx - ctxLines
-		if lo < 0 {
-			lo = 0
-		}
-		hi := m.idx + ctxLines
-		if hi >= len(lines) {
-			hi = len(lines) - 1
-		}
-		for j := lo; j <= hi; j++ {
-			if existing, ok := included[j]; !ok || !existing.isMatch {
-				if j != m.idx {
-					included[j] = grepLine{
-						lineNum: j + 1,
-						text:    lines[j],
-						isMatch: false,
-					}
-				}
-			}
-		}
-	}
-
-	outLines := make([]grepLine, 0, len(included))
-	for _, gl := range included {
-		outLines = append(outLines, gl)
-	}
-	sort.Slice(outLines, func(i, j int) bool {
-		return outLines[i].lineNum < outLines[j].lineNum
-	})
-
-	return &grepFileHits{
-		displayPath: displayPath,
-		rootAbs:     rootAbs,
-		absPath:     absPath,
-		isArtifact:  isArtifact,
-		lines:       outLines,
-	}
 }
 
 func mergeGrepFileHits(hits []*grepFileHits) []*grepFileHits {
@@ -1377,389 +495,6 @@ func applyRoundRobinFairness(files []*grepFileHits, skip, maxResults, ctxLines i
 	return out, emitted, truncated
 }
 
-func (e *Engine) formatGrepFilesOnly(files []*grepFileHits, skip, maxResults, maxBytes int, usedRG bool) GrepResult {
-	if skip >= len(files) {
-		return GrepResult{Output: "", UsedRipgrep: usedRG}
-	}
-	sliced := files[skip:]
-	truncated := false
-	if len(sliced) > maxResults {
-		sliced = sliced[:maxResults]
-		truncated = true
-	}
-
-	paths := make([]string, 0, len(sliced))
-	summaries := make([]GrepFileSummary, 0, len(sliced))
-	for _, fh := range sliced {
-		paths = append(paths, fh.displayPath)
-		hits := 0
-		for _, gl := range fh.lines {
-			if gl.isMatch {
-				hits++
-			}
-		}
-		if hits == 0 {
-			hits = 1
-		}
-		summaries = append(summaries, GrepFileSummary{
-			DisplayPath: fh.displayPath,
-			AbsPath:     fh.absPath,
-			IsArtifact:  fh.isArtifact,
-			MatchCount:  hits,
-		})
-	}
-	out := FormatGroupedPaths(paths)
-	if maxBytes > 0 && len(out) > maxBytes {
-		cut := floorUTF8Bytes(out, maxBytes)
-		out = out[:cut] + "\n[...output truncated by byte budget...]"
-		truncated = true
-	} else if truncated {
-		out += fmt.Sprintf("\n[...%d more matching files omitted...]", len(files)-skip-len(sliced))
-	}
-
-	return GrepResult{
-		Output:      out,
-		MatchCount:  len(sliced),
-		FileCount:   len(sliced),
-		Files:       summaries,
-		Truncated:   truncated,
-		UsedRipgrep: usedRG,
-	}
-}
-
-type grepRenderFile struct {
-	hits        *grepFileHits
-	tag         string
-	canSnapshot bool
-	fullText    string
-}
-
-func readFileForGrepSeed(root *os.Root, rootAbs, relSlash, absPath string) (tag string, canSnap bool, fullText string) {
-	relClean := cleanRelSlash(relSlash)
-	if relClean == "" {
-		return "", false, ""
-	}
-	// Guard against FIFOs, devices, and sockets before opening.
-	if absPath != "" {
-		linfo, err := os.Lstat(absPath)
-		if err != nil || isSpecialFile(linfo.Mode()) || linfo.IsDir() {
-			return "", false, ""
-		}
-	}
-	if root == nil {
-		if rootAbs == "" {
-			return "", false, ""
-		}
-		localRoot, err := os.OpenRoot(rootAbs)
-		if err != nil {
-			return "", false, ""
-		}
-		defer localRoot.Close()
-		root = localRoot
-	}
-
-	relOS := filepath.FromSlash(relClean)
-	rlinfo, err := root.Lstat(relOS)
-	if err != nil || isSpecialFile(rlinfo.Mode()) || rlinfo.IsDir() {
-		return "", false, ""
-	}
-	sinfo, err := root.Stat(relOS)
-	if err != nil || isSpecialFile(sinfo.Mode()) || !sinfo.Mode().IsRegular() || sinfo.Size() > hashline.MaxTaggedFileBytes {
-		return "", false, ""
-	}
-
-	f, err := root.Open(relOS)
-	if err != nil {
-		return "", false, ""
-	}
-	defer f.Close()
-
-	finfo, err := f.Stat()
-	if err != nil || isSpecialFile(finfo.Mode()) || !finfo.Mode().IsRegular() || finfo.Size() > hashline.MaxTaggedFileBytes {
-		return "", false, ""
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, hashline.MaxTaggedFileBytes+1))
-	if err != nil || int64(len(data)) > hashline.MaxTaggedFileBytes {
-		return "", false, ""
-	}
-	tag, canSnap = hashline.FileHashWithCutoff(data)
-	if canSnap {
-		fullText = string(data)
-	}
-	return tag, canSnap, fullText
-}
-
-func (e *Engine) formatAndSeedGrep(
-	files []*grepFileHits,
-	matchCount int,
-	fairnessTruncated bool,
-	maxBytes int,
-	usedRG bool,
-) GrepResult {
-	return e.formatAndSeedGrepFor(context.Background(), files, matchCount, fairnessTruncated, maxBytes, usedRG)
-}
-
-func (e *Engine) formatAndSeedGrepFor(
-	ctx context.Context,
-	files []*grepFileHits,
-	matchCount int,
-	fairnessTruncated bool,
-	maxBytes int,
-	usedRG bool,
-) GrepResult {
-	chatID := chatctx.FromContext(ctx)
-	rootsByAbs := make(map[string]*os.Root)
-	var rootClosers []func()
-	defer func() {
-		for _, fn := range rootClosers {
-			fn()
-		}
-	}()
-
-	entries := make([]PathEntry[*grepRenderFile], 0, len(files))
-	for _, fh := range files {
-		rf := &grepRenderFile{hits: fh}
-		if !fh.isArtifact && fh.absPath != "" {
-			rootAbs := fh.rootAbs
-			if rootAbs == "" && e != nil && e.workspace != nil {
-				rootAbs = e.workspace.ActiveRootFor(chatID)
-			}
-			if rootAbs != "" {
-				rootHandle, ok := rootsByAbs[rootAbs]
-				if !ok {
-					if rh, cleanup, err := e.openRootHandle(rootAbs); err == nil {
-						rootHandle = rh
-						rootsByAbs[rootAbs] = rh
-						rootClosers = append(rootClosers, cleanup)
-					}
-				}
-				if rootHandle != nil {
-					rf.tag, rf.canSnapshot, rf.fullText = readFileForGrepSeed(rootHandle, rootAbs, fh.displayPath, fh.absPath)
-				}
-			}
-		}
-		entries = append(entries, PathEntry[*grepRenderFile]{
-			Path:  fh.displayPath,
-			Value: rf,
-		})
-	}
-
-	tree := BuildPathTree(entries)
-
-	type seedRecord struct {
-		rf            *grepRenderFile
-		headerEmitted bool
-		fullLines     []int
-	}
-	var seedRecords []*seedRecord
-
-	var b strings.Builder
-	truncated := fairnessTruncated
-	byteTruncated := false
-
-	appendLine := func(s string) bool {
-		addLen := len(s)
-		if b.Len() > 0 {
-			addLen++
-		}
-		if maxBytes > 0 && b.Len()+addLen > maxBytes {
-			byteTruncated = true
-			truncated = true
-			return false
-		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(s)
-		return true
-	}
-
-	WalkPathTree(tree,
-		func(headerDepth int, chainName string) {
-			if byteTruncated {
-				return
-			}
-			if b.Len() > 0 {
-				if !appendLine("") {
-					return
-				}
-			}
-			appendLine(fmt.Sprintf("%s %s/", strings.Repeat("#", headerDepth), chainName))
-		},
-		func(enclosingDepth int, file PathTreeFile[*grepRenderFile]) {
-			if byteTruncated {
-				return
-			}
-			rf := file.Value
-			if enclosingDepth == 0 && b.Len() > 0 {
-				if !appendLine("") {
-					return
-				}
-			}
-			fileHeader := fmt.Sprintf("%s %s", strings.Repeat("#", enclosingDepth+1), file.Name)
-			if rf.tag != "" {
-				fileHeader += "#" + rf.tag
-			}
-			if !appendLine(fileHeader) {
-				return
-			}
-
-			rec := &seedRecord{
-				rf:            rf,
-				headerEmitted: true,
-			}
-			seedRecords = append(seedRecords, rec)
-
-			prevLine := 0
-			for _, gl := range rf.hits.lines {
-				if prevLine > 0 && gl.lineNum > prevLine+1 {
-					if !appendLine("...") {
-						break
-					}
-				}
-				displayText, colTrunc := truncateMatchCentered(gl.text, gl.matchByteCol, GrepMaxLineBytes)
-				row := fmt.Sprintf("%d:%s", gl.lineNum, displayText)
-				if !appendLine(row) {
-					break
-				}
-				if !colTrunc {
-					rec.fullLines = append(rec.fullLines, gl.lineNum)
-				}
-				prevLine = gl.lineNum
-			}
-		},
-	)
-
-	if byteTruncated {
-		b.WriteString("\n[...output truncated by byte budget...]")
-	} else if fairnessTruncated {
-		b.WriteString("\n[...additional matches omitted; refine pattern or increase max_results...]")
-	}
-
-	// Seed EditStore strictly AFTER byte truncation so only surviving non-truncated
-	// lines are marked seen; header-only files receive sentinel [0] so the tag is
-	// registered without marking unseen lines editable.
-	if e.edits != nil {
-		for _, rec := range seedRecords {
-			if !rec.headerEmitted || rec.rf.hits.isArtifact || !rec.rf.canSnapshot {
-				continue
-			}
-			seen := rec.fullLines
-			if len(seen) == 0 {
-				seen = []int{0}
-			}
-			e.edits.RecordSnapshotFor(chatID, rec.rf.hits.absPath, rec.rf.fullText, seen)
-			e.edits.RecordSeenLinesFor(chatID, rec.rf.hits.absPath, rec.rf.tag, seen)
-		}
-	}
-
-	summaries := make([]GrepFileSummary, 0, len(seedRecords))
-	for _, rec := range seedRecords {
-		if !rec.headerEmitted || rec.rf == nil || rec.rf.hits == nil {
-			continue
-		}
-		fh := rec.rf.hits
-		fs := GrepFileSummary{
-			DisplayPath: fh.displayPath,
-			AbsPath:     fh.absPath,
-			IsArtifact:  fh.isArtifact,
-		}
-		for _, gl := range fh.lines {
-			if !gl.isMatch {
-				continue
-			}
-			fs.MatchCount++
-			displayText, _ := truncateMatchCentered(gl.text, gl.matchByteCol, GrepMaxLineBytes)
-			fs.Matches = append(fs.Matches, GrepMatchPreview{
-				Line: gl.lineNum,
-				Text: displayText,
-			})
-		}
-		if fs.MatchCount == 0 {
-			fs.MatchCount = len(fh.lines)
-		}
-		summaries = append(summaries, fs)
-	}
-
-	return GrepResult{
-		Output:      b.String(),
-		MatchCount:  matchCount,
-		FileCount:   len(seedRecords),
-		Files:       summaries,
-		Truncated:   truncated,
-		UsedRipgrep: usedRG,
-	}
-}
-
-// truncateMatchCentered truncates a grep line to at most maxBytes strictly on
-// UTF-8 rune boundaries, centering the kept window around matchByteIdx and
-// appending " [col C]" (1-based rune column) when truncated.
-func truncateMatchCentered(line string, matchByteIdx int, maxBytes int) (string, bool) {
-	if maxBytes <= 0 || len(line) <= maxBytes {
-		return line, false
-	}
-	if matchByteIdx < 0 {
-		matchByteIdx = 0
-	}
-	if matchByteIdx > len(line) {
-		matchByteIdx = len(line)
-	}
-	matchByteIdx = floorUTF8Bytes(line, matchByteIdx)
-
-	// Compute 1-based rune column of matchByteIdx.
-	runeCol := utf8.RuneCountInString(line[:matchByteIdx]) + 1
-	colSuffix := fmt.Sprintf(" [col %d]", runeCol)
-
-	const ellipsis = "..."
-	if maxBytes <= len(colSuffix)+2*len(ellipsis) {
-		cut := floorUTF8Bytes(line, maxBytes)
-		return line[:cut], true
-	}
-
-	// Reserve worst-case space for leading "...", trailing "...", and " [col C]".
-	avail := maxBytes - len(colSuffix) - 2*len(ellipsis)
-	if avail < 8 {
-		avail = 8
-	}
-
-	half := avail / 2
-	start := matchByteIdx - half
-	if start < 0 {
-		start = 0
-	}
-	end := start + avail
-	if end > len(line) {
-		end = len(line)
-		start = end - avail
-		if start < 0 {
-			start = 0
-		}
-	}
-
-	// Snap window boundaries onto valid UTF-8 rune boundaries without exceeding avail.
-	if start > 0 {
-		start = ceilUTF8Bytes(line, start)
-	}
-	if end < len(line) {
-		end = floorUTF8Bytes(line, end)
-	}
-	if end < start {
-		end = start
-	}
-
-	var out strings.Builder
-	if start > 0 {
-		out.WriteString(ellipsis)
-	}
-	out.WriteString(line[start:end])
-	if end < len(line) {
-		out.WriteString(ellipsis)
-	}
-	out.WriteString(colSuffix)
-	return out.String(), true
-}
-
 func splitMultiPaths(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return []string{"."}
@@ -1838,8 +573,8 @@ func parseIncludeExcludeGlobs(raw string) (include, exclude []string) {
 		if tok == "" {
 			continue
 		}
-		if strings.HasPrefix(tok, "!") {
-			if g := strings.TrimPrefix(tok, "!"); g != "" {
+		if after, ok := strings.CutPrefix(tok, "!"); ok {
+			if g := after; g != "" {
 				exclude = append(exclude, g)
 			}
 		} else {
@@ -2018,7 +753,6 @@ func expandBracePatterns(pattern string, maxExpansions int) ([]string, bool) {
 
 func splitFirstBraceGroup(pattern string) (openIdx, closeIdx int, alts []string, ok bool) {
 	openIdx = -1
-	closeIdx = -1
 	depth := 0
 	inClass := false
 	classStart := false

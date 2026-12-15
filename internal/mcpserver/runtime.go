@@ -90,7 +90,6 @@ type Runtime struct {
 	snapCompactEngine *snapcompact.Engine
 
 	lastAuditErrMsg string
-	activeRoot      string
 	forceReadOnly   bool
 	schemaCache     *mcp.SchemaCache
 	server          atomic.Pointer[mcp.Server]
@@ -266,7 +265,6 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		auditLogger:       auditLogger,
 		failureStore:      failureStore,
 		snapCompactEngine: snapCompactEngine,
-		activeRoot:        activeRoot,
 		forceReadOnly:     cfg.ForceReadOnlyAnnotations,
 		schemaCache:       mcp.NewSchemaCache(),
 	}
@@ -400,24 +398,12 @@ func (r *Runtime) SetForceReadOnlyAnnotations(enabled bool) error {
 }
 
 func (r *Runtime) ActiveRoot() string {
-	if r.workspace != nil {
-		if root := r.workspace.ActiveRoot(); root != "" {
-			return root
-		}
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.activeRoot
+	return r.workspace.ActiveRoot()
 }
 
 // ActiveRootFor returns the effective active workspace root for chatID.
 func (r *Runtime) ActiveRootFor(chatID string) string {
-	if r.workspace != nil {
-		if root := r.workspace.ActiveRootFor(chatID); root != "" {
-			return root
-		}
-	}
-	return r.ActiveRoot()
+	return r.workspace.ActiveRootFor(chatID)
 }
 
 // GuardFor returns the isolated loopguard.Guard for ctx's chat_id.
@@ -488,15 +474,11 @@ func (r *Runtime) recordAuditErrorOnce(err error) {
 	})
 }
 
-func (r *Runtime) SnapDir() string {
-	active := r.ActiveRoot()
-	if active != "" {
-		return filepath.Join(active, ".webjjonku", "snap-frames")
+func (r *Runtime) SnapDir(activeRoot string) string {
+	if activeRoot != "" {
+		return filepath.Join(activeRoot, ".webjjonku", "snap-frames")
 	}
-	r.mu.RLock()
-	dir := r.configDir
-	r.mu.RUnlock()
-	return filepath.Join(dir, "snap-frames")
+	return filepath.Join(r.ConfigDir(), "snap-frames")
 }
 
 func (r *Runtime) SetOnServerRebuilt(fn func(*mcp.Server)) {
@@ -520,6 +502,30 @@ func (r *Runtime) emitSSE(eventType string, payload any) {
 	}
 }
 
+func (r *Runtime) AttachMount(ctx context.Context, mount workspace.Mount) (workspace.Mount, error) {
+	r.mu.Lock()
+	before := r.workspace.ActiveRoot()
+	attached, err := r.workspace.AttachMount(mount)
+	after := r.workspace.ActiveRoot()
+	r.mu.Unlock()
+	if after != before {
+		r.OnWorkspaceSwitch(ctx, after)
+	}
+	return attached, err
+}
+
+func (r *Runtime) DetachMount(ctx context.Context, id string) error {
+	r.mu.Lock()
+	before := r.workspace.ActiveRoot()
+	err := r.workspace.DetachMount(id)
+	after := r.workspace.ActiveRoot()
+	r.mu.Unlock()
+	if after != before {
+		r.OnWorkspaceSwitch(ctx, after)
+	}
+	return err
+}
+
 // OnWorkspaceSwitch updates per-root stores (search, skills, checkpoints)
 // after workspace.Manager.SetActiveRoot has switched the active root while
 // preserving the shared singleton ArtifactStore held by execMgr and checkpoints.
@@ -529,30 +535,31 @@ func (r *Runtime) OnWorkspaceSwitch(ctx context.Context, newRoot string) {
 	}
 
 	r.mu.Lock()
-	r.activeRoot = newRoot
+	if r.workspace.ActiveRoot() != newRoot {
+		r.mu.Unlock()
+		return
+	}
 	r.searchEngine = search.NewEngine(
 		r.workspace,
 		r.edits,
 		r.artifactStore,
 		r.guard,
-		search.WithGuardResolver(func(ctx context.Context) *loopguard.Guard {
-			return r.GuardFor(ctx)
-		}),
+		search.WithGuardResolver(r.GuardFor),
 	)
-	configDir := r.configDir
+	r.skillsReg.SetOptions(skills.DiscoverOptions{
+		WorkspaceRoot: newRoot,
+		ConfigDir:     r.configDir,
+	})
 	r.mu.Unlock()
 
-	if r.skillsReg != nil {
-		r.skillsReg.SetOptions(skills.DiscoverOptions{
-			WorkspaceRoot: newRoot,
-			ConfigDir:     configDir,
-		})
+	if newRoot != "" {
+		if err := r.checkpoints.EnsureProjectOpen(ctx, newRoot); err != nil && ctx.Err() == nil {
+			r.logger.Debug().Err(err).Msg("workspace checkpoint unavailable")
+		}
 	}
-	if r.checkpoints != nil && newRoot != "" {
-		_ = r.checkpoints.EnsureProjectOpen(ctx, newRoot)
+	if r.workspace.ActiveRoot() == newRoot {
+		r.emitSSE("workspace", map[string]any{"root": newRoot})
 	}
-
-	r.emitSSE("workspace", map[string]any{"root": newRoot})
 }
 
 // OnChatWorkspaceSwitch persists an explicit chat's active root and ensures its

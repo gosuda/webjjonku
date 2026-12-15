@@ -8,7 +8,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -174,7 +174,7 @@ func TestDimModeTrustedVsUntrustedAndPitchBlackNewline(t *testing.T) {
 	// Cell layout: "lead" (cells 0..3), █ (cell 4), "dimline1" (cells 5..12, dim), █ (cell 13, pitch black!), "dimline2" (cells 14..21, dim).
 	// Check cell 13 (the newline marker inside the dim segment) is 100% pitch black across all 8x22 pixels.
 	nlCellX := 13 * CellWidth
-	for y := 0; y < CellHeight; y++ {
+	for y := range CellHeight {
 		for x := nlCellX; x < nlCellX+CellWidth; x++ {
 			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
 			if c != paletteBlack {
@@ -185,7 +185,7 @@ func TestDimModeTrustedVsUntrustedAndPitchBlackNewline(t *testing.T) {
 
 	// Verify at least one DimGray pixel exists in cell 5 ("d" in "dimline1").
 	foundDim := false
-	for y := 0; y < CellHeight; y++ {
+	for y := range CellHeight {
 		for x := 5 * CellWidth; x < 6*CellWidth; x++ {
 			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
 			if c == paletteDimGray {
@@ -312,7 +312,7 @@ func TestHangulWideAlignmentNoSplitAndOpenTypeFallbacks(t *testing.T) {
 	}
 
 	// Column 255 of row 0 must be completely white (padded cell).
-	for y := 0; y < CellHeight; y++ {
+	for y := range CellHeight {
 		for x := 255 * CellWidth; x < 256*CellWidth; x++ {
 			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
 			if c != paletteWhite {
@@ -324,7 +324,7 @@ func TestHangulWideAlignmentNoSplitAndOpenTypeFallbacks(t *testing.T) {
 	// Row 1 cols 0..1 (x in [0, 16), y in [22, 44)) must contain ink pixels for '한'.
 	inkPixels := 0
 	for y := CellHeight; y < 2*CellHeight; y++ {
-		for x := 0; x < 2*CellWidth; x++ {
+		for x := range 2 * CellWidth {
 			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
 			if c != paletteWhite {
 				inkPixels++
@@ -371,8 +371,8 @@ func TestHangulWideAlignmentNoSplitAndOpenTypeFallbacks(t *testing.T) {
 				t.Fatalf("png.Decode() error: %v", err)
 			}
 			nonWhite := 0
-			for y := 0; y < CellHeight; y++ {
-				for x := 0; x < 2*CellWidth; x++ {
+			for y := range CellHeight {
+				for x := range 2 * CellWidth {
 					if color.RGBAModel.Convert(decoded.At(x, y)).(color.RGBA) != paletteWhite {
 						nonWhite++
 					}
@@ -474,7 +474,7 @@ func TestEngineConcurrentPackRaceSafe(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
 
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -517,7 +517,7 @@ func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 			codes = append(codes, c)
 		}
 	}
-	sort.Slice(codes, func(i, j int) bool { return codes[i] < codes[j] })
+	slices.Sort(codes)
 
 	// glyf: glyph 0 (.notdef) empty; glyph 1 = 1 clockwise square contour (100,100)-(900,900).
 	var glyfBuf bytes.Buffer
@@ -585,7 +585,7 @@ func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 		_ = binary.Write(&cmapBuf, binary.BigEndian, uint16(1-int(c))) // idDelta -> glyph 1
 	}
 	_ = binary.Write(&cmapBuf, binary.BigEndian, uint16(1))
-	for i := 0; i < segCount; i++ {
+	for range segCount {
 		_ = binary.Write(&cmapBuf, binary.BigEndian, uint16(0)) // idRangeOffset
 	}
 	cmap := cmapBuf.Bytes()

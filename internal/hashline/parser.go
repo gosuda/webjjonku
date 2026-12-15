@@ -2,7 +2,6 @@ package hashline
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -122,13 +121,6 @@ func (e *ParseError) Error() string {
 	return fmt.Sprintf("hashline parse error (%s): %s", e.Code, e.Message)
 }
 
-type rawBodyRow struct {
-	prefix byte // '+', '-', or 0 for bare
-	text   string
-	raw    string
-	lineNo int
-}
-
 // ParsePatch tokenizes and parses a Hashline v2 patch string.
 func ParsePatch(input string) (*Patch, error) {
 	if strings.IndexByte(input, 0) >= 0 {
@@ -152,23 +144,17 @@ func ParsePatch(input string) (*Patch, error) {
 	patch := &Patch{}
 	var curSec *Section
 	var curOp *Operation
-	var curBody []rawBodyRow
-
 	flushOp := func() error {
 		if curOp == nil {
 			return nil
 		}
-		if curOp.Kind.TakesBody() {
-			lines, warns, err := finalizeBody(curOp, curBody)
-			if err != nil {
-				return err
-			}
-			curOp.Lines = lines
-			patch.Warnings = append(patch.Warnings, warns...)
+		warns, err := finalizeBody(curOp)
+		if err != nil {
+			return err
 		}
+		patch.Warnings = append(patch.Warnings, warns...)
 		curSec.Ops = append(curSec.Ops, *curOp)
 		curOp = nil
-		curBody = nil
 		return nil
 	}
 
@@ -194,14 +180,8 @@ func ParsePatch(input string) (*Patch, error) {
 		line := strings.TrimSuffix(raw, "\r")
 		trimmed := strings.TrimSpace(line)
 
-		// Payload rows starting with '+' are always verbatim body lines when inside a body op.
-		if curOp != nil && curOp.Kind.TakesBody() && strings.HasPrefix(line, "+") {
-			curBody = append(curBody, rawBodyRow{
-				prefix: '+',
-				text:   line[1:],
-				raw:    line,
-				lineNo: lineNo,
-			})
+		if curOp != nil && len(line) > 0 && (line[0] == '+' || line[0] == '-') {
+			curOp.Lines = append(curOp.Lines, line)
 			continue
 		}
 
@@ -229,104 +209,64 @@ func ParsePatch(input string) (*Patch, error) {
 			continue
 		}
 
-		// Bare '-' rows inside a body op.
-		if curOp != nil && curOp.Kind.TakesBody() && strings.HasPrefix(line, "-") {
-			curBody = append(curBody, rawBodyRow{
-				prefix: '-',
-				text:   line[1:],
-				raw:    line,
-				lineNo: lineNo,
-			})
-			continue
-		}
-
 		// Inside an active body op, lines with leading space/tab are bare body rows
 		// and must never be interpreted as section/op directives.
-		if curOp != nil && curOp.Kind.TakesBody() && len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
-			if isHeaderShaped(trimmed) {
-				return nil, &ParseError{
-					Line:    lineNo,
-					Code:    "HEADER_SHAPED_BODY",
-					Message: fmt.Sprintf("malformed header-shaped line inside active %s body: %q", curOp.Kind, trimmed),
-				}
-			}
-			curBody = append(curBody, rawBodyRow{
-				prefix: 0,
-				text:   line,
-				raw:    line,
-				lineNo: lineNo,
-			})
-			continue
-		}
-
-		// Check if line is a valid section header [PATH#4HEX] or [PATH#NEW].
-		if path, tag, ok, headerErr := tryParseSectionHeader(trimmed, lineNo); ok {
-			if err := flushSection(); err != nil {
+		indentedBody := curOp != nil && (line[0] == ' ' || line[0] == '\t')
+		if !indentedBody {
+			path, tag, header, err := tryParseSectionHeader(trimmed, lineNo)
+			if err != nil {
 				return nil, err
 			}
-			curSec = &Section{
-				Path:   path,
-				Tag:    tag,
-				IsNew:  tag == NewFileTag,
-				LineNo: lineNo,
-			}
-			continue
-		} else if headerErr != nil {
-			return nil, headerErr
-		}
-
-		// If we have an active section, check if line is a valid operation header.
-		if curSec != nil {
-			op, warns, ok, opErr := tryParseOpHeader(trimmed, lineNo)
-			if ok {
-				if err := flushOp(); err != nil {
+			if header {
+				if err := flushSection(); err != nil {
 					return nil, err
 				}
-				patch.Warnings = append(patch.Warnings, warns...)
-				if op.Kind.TakesBody() {
-					opCopy := op
-					curOp = &opCopy
-					curBody = nil
-				} else {
-					curSec.Ops = append(curSec.Ops, op)
-				}
+				curSec = &Section{Path: path, Tag: tag, IsNew: tag == NewFileTag, LineNo: lineNo}
 				continue
 			}
-			if opErr != nil {
-				return nil, opErr
-			}
-
-			// Inside an active ':' op, bare non-prefixed lines are auto-piped with a warning
-			// UNLESS they are header-shaped, which hard-fails.
-			if curOp != nil && curOp.Kind.TakesBody() {
-				if isHeaderShaped(trimmed) {
-					return nil, &ParseError{
-						Line:    lineNo,
-						Code:    "HEADER_SHAPED_BODY",
-						Message: fmt.Sprintf("malformed header-shaped line inside active %s body: %q", curOp.Kind, trimmed),
-					}
+			if curSec == nil {
+				return nil, &ParseError{
+					Line:    lineNo,
+					Code:    "EXPECTED_SECTION_HEADER",
+					Message: fmt.Sprintf("expected [PATH#4HEX] section header, got %q", trimmed),
 				}
-				curBody = append(curBody, rawBodyRow{
-					prefix: 0,
-					text:   line,
-					raw:    line,
-					lineNo: lineNo,
-				})
-				continue
 			}
+		}
 
+		verb, suffix := splitOpHeader(trimmed)
+		if !indentedBody && verb != "" {
+			op, warns, err := parseOpHeader(verb, suffix, lineNo)
+			if err != nil {
+				return nil, err
+			}
+			if err := flushOp(); err != nil {
+				return nil, err
+			}
+			patch.Warnings = append(patch.Warnings, warns...)
+			if op.Kind.TakesBody() {
+				opCopy := op
+				opCopy.Lines = []string{}
+				curOp = &opCopy
+			} else {
+				curSec.Ops = append(curSec.Ops, op)
+			}
+			continue
+		}
+		if curOp == nil {
 			return nil, &ParseError{
 				Line:    lineNo,
 				Code:    "UNEXPECTED_LINE",
 				Message: fmt.Sprintf("expected operation directive or section header, got %q", trimmed),
 			}
 		}
-
-		return nil, &ParseError{
-			Line:    lineNo,
-			Code:    "EXPECTED_SECTION_HEADER",
-			Message: fmt.Sprintf("expected [PATH#4HEX] section header, got %q", trimmed),
+		if verb != "" || strings.HasPrefix(trimmed, "[") && (strings.Contains(trimmed, "#") || strings.HasSuffix(trimmed, "]")) {
+			return nil, &ParseError{
+				Line:    lineNo,
+				Code:    "HEADER_SHAPED_BODY",
+				Message: fmt.Sprintf("malformed header-shaped line inside active %s body: %q", curOp.Kind, trimmed),
+			}
 		}
+		curOp.Lines = append(curOp.Lines, line)
 	}
 
 	if err := flushSection(); err != nil {
@@ -335,77 +275,92 @@ func ParsePatch(input string) (*Patch, error) {
 	return patch, nil
 }
 
-func finalizeBody(op *Operation, rows []rawBodyRow) ([]string, []string, error) {
-	var warns []string
-	hasPlus := false
-	hasMinus := false
-	hasBare := false
-	allMinusAreBullets := true
+type bodyPrefixes struct {
+	plus        bool
+	minus       bool
+	bare        bool
+	bulletMinus bool
+}
 
-	for _, r := range rows {
-		switch r.prefix {
+func classifyBodyPrefixes(rows []string) bodyPrefixes {
+	p := bodyPrefixes{bulletMinus: true}
+	for _, row := range rows {
+		switch row[0] {
 		case '+':
-			hasPlus = true
+			p.plus = true
 		case '-':
-			hasMinus = true
-			if r.raw != "-" && !strings.HasPrefix(r.raw, "- ") {
-				allMinusAreBullets = false
-			}
-		case 0:
-			hasBare = true
-		}
-	}
-
-	if hasBare {
-		warns = append(warns, fmt.Sprintf("line %d: auto-piped bare non-prefixed body lines", op.LineNo))
-	}
-
-	out := make([]string, 0, len(rows))
-	if hasMinus {
-		switch {
-		case hasPlus:
-			warns = append(warns, fmt.Sprintf("line %d: dropped unified-diff '-' rows inside %s", op.LineNo, op.Kind))
-			for _, r := range rows {
-				if r.prefix == '-' {
-					continue
-				}
-				out = append(out, r.text)
-			}
-		case allMinusAreBullets:
-			warns = append(warns, fmt.Sprintf("line %d: auto-piped Markdown bullet '-' rows inside %s", op.LineNo, op.Kind))
-			for _, r := range rows {
-				if r.prefix == '-' {
-					out = append(out, r.raw)
-				} else {
-					out = append(out, r.text)
-				}
+			p.minus = true
+			if row != "-" && !strings.HasPrefix(row, "- ") {
+				p.bulletMinus = false
 			}
 		default:
-			return nil, nil, &ParseError{
-				Line:    op.LineNo,
-				Code:    "MINUS_ROW_REJECTED",
-				Message: "bare '-' rows are not allowed in Hashline v2; prefix literal '-' lines with '+' (e.g. '+- item')",
-			}
-		}
-	} else {
-		for _, r := range rows {
-			out = append(out, r.text)
+			p.bare = true
 		}
 	}
+	return p
+}
 
-	if len(out) == 0 {
+func minusRowWarning(op *Operation, p bodyPrefixes) (string, error) {
+	if !p.minus {
+		return "", nil
+	}
+	if p.plus {
+		return fmt.Sprintf("line %d: dropped unified-diff '-' rows inside %s", op.LineNo, op.Kind), nil
+	}
+	if p.bulletMinus {
+		return fmt.Sprintf("line %d: auto-piped Markdown bullet '-' rows inside %s", op.LineNo, op.Kind), nil
+	}
+	return "", &ParseError{
+		Line:    op.LineNo,
+		Code:    "MINUS_ROW_REJECTED",
+		Message: "bare '-' rows are not allowed in Hashline v2; prefix literal '-' lines with '+' (e.g. '+- item')",
+	}
+}
+
+func stripBodyPrefixes(op *Operation, hasPlus bool) {
+	out := op.Lines[:0]
+	for _, row := range op.Lines {
+		switch row[0] {
+		case '+':
+			row = row[1:]
+		case '-':
+			if hasPlus {
+				continue
+			}
+		}
+		out = append(out, row)
+	}
+	clear(op.Lines[len(out):])
+	op.Lines = out
+}
+
+func finalizeBody(op *Operation) ([]string, error) {
+	p := classifyBodyPrefixes(op.Lines)
+	var warns []string
+	if p.bare {
+		warns = append(warns, fmt.Sprintf("line %d: auto-piped bare non-prefixed body lines", op.LineNo))
+	}
+	warning, err := minusRowWarning(op, p)
+	if err != nil {
+		return nil, err
+	}
+	if warning != "" {
+		warns = append(warns, warning)
+	}
+	stripBodyPrefixes(op, p.plus)
+	if len(op.Lines) == 0 {
 		switch op.Kind {
 		case OpPutRange, OpPutBlock:
 			warns = append(warns, fmt.Sprintf("line %d: empty %s converted to delete", op.LineNo, op.Kind))
 		default:
-			return nil, nil, &ParseError{
+			return nil, &ParseError{
 				Line:    op.LineNo,
 				Code:    "EMPTY_INSERT",
 				Message: fmt.Sprintf("%s requires at least one payload row", op.Kind),
 			}
 		}
 	}
-	return out, warns, nil
+	return warns, nil
 }
 
 // tryParseSectionHeader parses [PATH#4HEX] or [PATH#NEW].
@@ -479,7 +434,7 @@ func isFourHexDigits(s string) bool {
 	if len(s) != 4 {
 		return false
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if !isHexDigit(s[i]) {
 			return false
 		}
@@ -499,423 +454,6 @@ func isHexish(s string) bool {
 
 func isHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
-func isHeaderShaped(trimmed string) bool {
-	if strings.HasPrefix(trimmed, "[") && (strings.Contains(trimmed, "#") || strings.HasSuffix(trimmed, "]")) {
-		return true
-	}
-	for _, verb := range []string{"PUT", "CUT", "REM", "MV"} {
-		if trimmed == verb {
-			return true
-		}
-		if strings.HasPrefix(trimmed, verb) {
-			next := trimmed[len(verb)]
-			if next == ' ' || next == '\t' || next == ':' {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// tryParseOpHeader parses PUT, CUT, REM, and MV directives.
-func tryParseOpHeader(trimmed string, lineNo int) (Operation, []string, bool, error) {
-	if trimmed == "REM" {
-		return Operation{Kind: OpRem, LineNo: lineNo}, nil, true, nil
-	}
-	if strings.HasPrefix(trimmed, "REM ") || strings.HasPrefix(trimmed, "REM\t") || strings.HasPrefix(trimmed, "REM:") {
-		return Operation{}, nil, false, &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_REM",
-			Message: "REM takes no arguments and no colon",
-		}
-	}
-
-	if strings.HasPrefix(trimmed, "MV ") || strings.HasPrefix(trimmed, "MV\t") {
-		dest, err := parseMoveDest(strings.TrimSpace(trimmed[2:]), lineNo)
-		if err != nil {
-			return Operation{}, nil, false, err
-		}
-		return Operation{Kind: OpMove, MoveDest: dest, LineNo: lineNo}, nil, true, nil
-	}
-	if trimmed == "MV" || strings.HasPrefix(trimmed, "MV:") {
-		return Operation{}, nil, false, &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_MV",
-			Message: "MV requires a destination path",
-		}
-	}
-
-	if strings.HasPrefix(trimmed, "CUT ") || strings.HasPrefix(trimmed, "CUT\t") {
-		op, warns, err := parseCutHeader(strings.TrimSpace(trimmed[3:]), lineNo)
-		if err != nil {
-			return Operation{}, nil, false, err
-		}
-		return op, warns, true, nil
-	}
-	if trimmed == "CUT" || strings.HasPrefix(trimmed, "CUT:") {
-		return Operation{}, nil, false, &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_CUT",
-			Message: "CUT requires a line range or block anchor",
-		}
-	}
-
-	if strings.HasPrefix(trimmed, "PUT ") || strings.HasPrefix(trimmed, "PUT\t") {
-		op, err := parsePutHeader(strings.TrimSpace(trimmed[3:]), lineNo)
-		if err != nil {
-			return Operation{}, nil, false, err
-		}
-		return op, nil, true, nil
-	}
-	if trimmed == "PUT" || strings.HasPrefix(trimmed, "PUT:") {
-		return Operation{}, nil, false, &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_PUT",
-			Message: "PUT requires a target range, block, or gap cursor",
-		}
-	}
-
-	return Operation{}, nil, false, nil
-}
-
-func parseMoveDest(rest string, lineNo int) (string, error) {
-	if rest == "" {
-		return "", &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_MV",
-			Message: "MV destination path cannot be empty",
-		}
-	}
-	if rest[0] == '"' || rest[0] == '\'' {
-		quote := rest[0]
-		var b strings.Builder
-		escaped := false
-		closed := false
-		var endIdx int
-		for i := 1; i < len(rest); i++ {
-			c := rest[i]
-			if escaped {
-				b.WriteByte(c)
-				escaped = false
-				continue
-			}
-			if c == '\\' && quote == '"' {
-				escaped = true
-				continue
-			}
-			if c == quote {
-				closed = true
-				endIdx = i
-				break
-			}
-			b.WriteByte(c)
-		}
-		if !closed || strings.TrimSpace(rest[endIdx+1:]) != "" {
-			return "", &ParseError{
-				Line:    lineNo,
-				Code:    "INVALID_MV",
-				Message: fmt.Sprintf("malformed quoted MV destination: %q", rest),
-			}
-		}
-		dest := b.String()
-		if dest == "" {
-			return "", &ParseError{
-				Line:    lineNo,
-				Code:    "INVALID_MV",
-				Message: "MV destination path cannot be empty",
-			}
-		}
-		return dest, nil
-	}
-	if strings.ContainsAny(rest, " \t") {
-		return "", &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_MV",
-			Message: fmt.Sprintf("unquoted MV destination cannot contain spaces (wrap in quotes): %q", rest),
-		}
-	}
-	return rest, nil
-}
-
-func parseCutHeader(rest string, lineNo int) (Operation, []string, error) {
-	var warns []string
-	if strings.HasSuffix(rest, ":") {
-		rest = strings.TrimSpace(strings.TrimSuffix(rest, ":"))
-		warns = append(warns, fmt.Sprintf("line %d: trailing ':' on CUT ignored (CUT is bodyless)", lineNo))
-	}
-	fields := strings.Fields(rest)
-	if len(fields) == 0 || len(fields) > 2 {
-		return Operation{}, nil, &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_CUT",
-			Message: fmt.Sprintf("invalid CUT syntax: %q", rest),
-		}
-	}
-
-	target := fields[0]
-	var reg string
-	if len(fields) == 2 {
-		var err error
-		reg, err = parseRegisterName(fields[1], lineNo)
-		if err != nil {
-			return Operation{}, nil, err
-		}
-	}
-
-	if strings.HasSuffix(target, "*") {
-		n, err := parsePositiveLine(strings.TrimSuffix(target, "*"), lineNo)
-		if err != nil {
-			return Operation{}, nil, err
-		}
-		return Operation{
-			Kind:     OpCutBlock,
-			Start:    n,
-			End:      n,
-			Register: reg,
-			LineNo:   lineNo,
-		}, warns, nil
-	}
-
-	start, end, err := parseLineRange(target, lineNo)
-	if err != nil {
-		return Operation{}, nil, err
-	}
-	return Operation{
-		Kind:     OpCutRange,
-		Start:    start,
-		End:      end,
-		Register: reg,
-		LineNo:   lineNo,
-	}, warns, nil
-}
-
-func parsePutHeader(rest string, lineNo int) (Operation, error) {
-	if rest == "" {
-		return Operation{}, &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_PUT",
-			Message: "PUT requires a target",
-		}
-	}
-
-	hasColon := strings.HasSuffix(rest, ":")
-	if hasColon {
-		target := strings.TrimSpace(strings.TrimSuffix(rest, ":"))
-		if strings.ContainsAny(target, " \t") {
-			return Operation{}, &ParseError{
-				Line:    lineNo,
-				Code:    "INVALID_PUT",
-				Message: fmt.Sprintf("body-taking PUT cannot take extra arguments before ':': %q", rest),
-			}
-		}
-		return parsePutBodyTarget(target, lineNo)
-	}
-
-	// Paste form (no colon, no body).
-	fields := strings.Fields(rest)
-	if len(fields) == 0 || len(fields) > 2 {
-		return Operation{}, &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_PUT",
-			Message: fmt.Sprintf("invalid PUT paste syntax: %q", rest),
-		}
-	}
-
-	target := fields[0]
-	var reg string
-	if len(fields) == 2 {
-		var err error
-		reg, err = parseRegisterName(fields[1], lineNo)
-		if err != nil {
-			return Operation{}, err
-		}
-	}
-
-	// Gap pastes: <N, >N, >N*, >$ (register optional).
-	if target == ">$" {
-		return Operation{Kind: OpPasteEOF, Register: reg, LineNo: lineNo}, nil
-	}
-	if strings.HasPrefix(target, "<") {
-		n, err := parsePositiveLine(target[1:], lineNo)
-		if err != nil {
-			return Operation{}, err
-		}
-		return Operation{Kind: OpPasteBefore, Start: n, End: n, Register: reg, LineNo: lineNo}, nil
-	}
-	if strings.HasPrefix(target, ">") {
-		after := target[1:]
-		if strings.HasSuffix(after, "*") {
-			n, err := parsePositiveLine(strings.TrimSuffix(after, "*"), lineNo)
-			if err != nil {
-				return Operation{}, err
-			}
-			return Operation{Kind: OpPasteAfterBlock, Start: n, End: n, Register: reg, LineNo: lineNo}, nil
-		}
-		n, err := parsePositiveLine(after, lineNo)
-		if err != nil {
-			return Operation{}, err
-		}
-		return Operation{Kind: OpPasteAfter, Start: n, End: n, Register: reg, LineNo: lineNo}, nil
-	}
-
-	// Range or block paste: @name is REQUIRED when there is no colon.
-	if reg == "" {
-		return Operation{}, &ParseError{
-			Line:    lineNo,
-			Code:    "MISSING_COLON_OR_REGISTER",
-			Message: fmt.Sprintf("PUT %s requires trailing ':' for inline body or @name register for paste", target),
-		}
-	}
-	if strings.HasSuffix(target, "*") {
-		n, err := parsePositiveLine(strings.TrimSuffix(target, "*"), lineNo)
-		if err != nil {
-			return Operation{}, err
-		}
-		return Operation{Kind: OpPasteBlock, Start: n, End: n, Register: reg, LineNo: lineNo}, nil
-	}
-	start, end, err := parseLineRange(target, lineNo)
-	if err != nil {
-		return Operation{}, err
-	}
-	return Operation{Kind: OpPasteRange, Start: start, End: end, Register: reg, LineNo: lineNo}, nil
-}
-
-func parsePutBodyTarget(target string, lineNo int) (Operation, error) {
-	if target == ">$" {
-		return Operation{Kind: OpPutEOF, LineNo: lineNo}, nil
-	}
-	if strings.HasPrefix(target, "<") {
-		n, err := parsePositiveLine(target[1:], lineNo)
-		if err != nil {
-			return Operation{}, err
-		}
-		return Operation{Kind: OpPutBefore, Start: n, End: n, LineNo: lineNo}, nil
-	}
-	if strings.HasPrefix(target, ">") {
-		after := target[1:]
-		if strings.HasSuffix(after, "*") {
-			n, err := parsePositiveLine(strings.TrimSuffix(after, "*"), lineNo)
-			if err != nil {
-				return Operation{}, err
-			}
-			return Operation{Kind: OpPutAfterBlock, Start: n, End: n, LineNo: lineNo}, nil
-		}
-		n, err := parsePositiveLine(after, lineNo)
-		if err != nil {
-			return Operation{}, err
-		}
-		return Operation{Kind: OpPutAfter, Start: n, End: n, LineNo: lineNo}, nil
-	}
-	if strings.HasSuffix(target, "*") {
-		n, err := parsePositiveLine(strings.TrimSuffix(target, "*"), lineNo)
-		if err != nil {
-			return Operation{}, err
-		}
-		return Operation{Kind: OpPutBlock, Start: n, End: n, LineNo: lineNo}, nil
-	}
-	start, end, err := parseLineRange(target, lineNo)
-	if err != nil {
-		return Operation{}, err
-	}
-	return Operation{Kind: OpPutRange, Start: start, End: end, LineNo: lineNo}, nil
-}
-
-func parseRegisterName(tok string, lineNo int) (string, error) {
-	if !strings.HasPrefix(tok, "@") {
-		return "", &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_REGISTER",
-			Message: fmt.Sprintf("register %q must start with '@'", tok),
-		}
-	}
-	name := tok[1:]
-	if len(name) == 0 || len(name) > 64 {
-		return "", &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_REGISTER",
-			Message: fmt.Sprintf("register name %q must be 1..64 characters", tok),
-		}
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
-		if !ok {
-			return "", &ParseError{
-				Line:    lineNo,
-				Code:    "INVALID_REGISTER",
-				Message: fmt.Sprintf("register name %q contains invalid character %q", tok, c),
-			}
-		}
-	}
-	return name, nil
-}
-
-func parsePositiveLine(s string, lineNo int) (int, error) {
-	if s == "" {
-		return 0, &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_LINE_NUMBER",
-			Message: "missing line number",
-		}
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, &ParseError{
-				Line:    lineNo,
-				Code:    "INVALID_LINE_NUMBER",
-				Message: fmt.Sprintf("invalid line number %q", s),
-			}
-		}
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n < 1 {
-		return 0, &ParseError{
-			Line:    lineNo,
-			Code:    "INVALID_LINE_NUMBER",
-			Message: fmt.Sprintf("line number %q must be >= 1", s),
-		}
-	}
-	return n, nil
-}
-
-// parseLineRange parses N, N.=M, or lenient N-M, N..M, N…M.
-func parseLineRange(s string, lineNo int) (int, int, error) {
-	for _, sep := range []string{".=", "..", "\u2026", "-"} {
-		if idx := strings.Index(s, sep); idx >= 0 {
-			left := s[:idx]
-			right := s[idx+len(sep):]
-			start, err := parsePositiveLine(left, lineNo)
-			if err != nil {
-				return 0, 0, err
-			}
-			end, err := parsePositiveLine(right, lineNo)
-			if err != nil {
-				return 0, 0, err
-			}
-			if end < start {
-				return 0, 0, &ParseError{
-					Line:    lineNo,
-					Code:    "InvalidAbsoluteRange",
-					Message: fmt.Sprintf("range end %d is less than start %d", end, start),
-				}
-			}
-			if end-start+1 > MaxExpandedRangeLines {
-				return 0, 0, &ParseError{
-					Line:    lineNo,
-					Code:    "RANGE_TOO_LARGE",
-					Message: fmt.Sprintf("range span %d exceeds maximum %d lines", end-start+1, MaxExpandedRangeLines),
-				}
-			}
-			return start, end, nil
-		}
-	}
-	n, err := parsePositiveLine(s, lineNo)
-	if err != nil {
-		return 0, 0, err
-	}
-	return n, n, nil
 }
 
 func validateAndNormalizeSection(sec *Section) ([]string, error) {

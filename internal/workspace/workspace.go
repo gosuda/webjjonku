@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -95,19 +96,13 @@ func WithWorktreeCreator(fn WorktreeCreator) Option {
 	}
 }
 
-type chatRootState struct {
-	chatID     string
-	activeRoot string
-	changed    bool
-	elem       *list.Element
-}
-
 // Manager enforces multi-root workspace confinement, cached *os.Root handle pooling,
 // symlink hop limits, per-chat active root isolation, and sensitive path filtering.
 type Manager struct {
 	mu               sync.RWMutex // guards roots, mounts, activeRoot, openRoots, workspaceChanged, sessions, closed
 	roots            []string
 	mounts           []*Mount
+	mountSeq         uint64
 	activeRoot       string
 	openRoots        map[string]*os.Root
 	workspaceChanged bool
@@ -171,96 +166,6 @@ func NewManager(roots []string, activeRoot string, opts ...Option) (*Manager, er
 	return m, nil
 }
 
-// ActiveRoot returns the canonical default active workspace root, or empty if unbound.
-func (m *Manager) ActiveRoot() string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.activeRoot
-}
-
-// ActiveRootFor returns the canonical active workspace root for chatID, falling
-// back to the default active root when chatID has no valid per-chat override.
-func (m *Manager) ActiveRootFor(chatID string) string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.activeRootForLocked(chatID)
-}
-
-func (m *Manager) activeRootForLocked(chatID string) string {
-	if !chatctx.IsExplicitID(chatID) {
-		return m.activeRoot
-	}
-	if st, ok := m.sessions[chatID]; ok && st.activeRoot != "" {
-		if _, _, allowed := m.matchAllowedRootLocked(st.activeRoot); allowed {
-			return st.activeRoot
-		}
-	}
-	return m.activeRoot
-}
-
-// RestoreActiveRootFor binds a previously persisted activeRoot for an explicit chatID
-// if targetPath still exists inside allowed roots, without flipping workspaceChanged.
-func (m *Manager) RestoreActiveRootFor(chatID, targetPath string) bool {
-	if !chatctx.IsExplicitID(chatID) || strings.TrimSpace(targetPath) == "" {
-		return false
-	}
-	canon, err := m.validateExistingDir(targetPath)
-	if err != nil {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return false
-	}
-	if _, _, allowed := m.matchAllowedRootLocked(canon); !allowed {
-		return false
-	}
-	st := m.touchChatLocked(chatID)
-	if st.activeRoot == "" {
-		st.activeRoot = canon
-	}
-	return true
-}
-
-func (m *Manager) touchChatLocked(chatID string) *chatRootState {
-	if m.sessions == nil {
-		m.sessions = make(map[string]*chatRootState)
-	}
-	if m.sessionOrder == nil {
-		m.sessionOrder = list.New()
-	}
-	if st, ok := m.sessions[chatID]; ok {
-		m.sessionOrder.MoveToFront(st.elem)
-		return st
-	}
-	st := &chatRootState{chatID: chatID}
-	st.elem = m.sessionOrder.PushFront(st)
-	m.sessions[chatID] = st
-	for len(m.sessions) > MaxChatSessions {
-		back := m.sessionOrder.Back()
-		if back == nil {
-			break
-		}
-		old := back.Value.(*chatRootState)
-		m.sessionOrder.Remove(back)
-		delete(m.sessions, old.chatID)
-	}
-	return st
-}
-
-func (m *Manager) pruneInvalidSessionRootsLocked() {
-	for _, st := range m.sessions {
-		if st.activeRoot == "" {
-			continue
-		}
-		if _, _, ok := m.matchAllowedRootLocked(st.activeRoot); !ok {
-			st.activeRoot = ""
-			st.changed = true
-		}
-	}
-}
-
 // Roots returns a snapshot copy of all allowed canonical workspace roots.
 func (m *Manager) Roots() []string {
 	m.mu.RLock()
@@ -293,333 +198,6 @@ func (m *Manager) AddRoot(dir string) (string, error) {
 	return canon, nil
 }
 
-// AttachMount validates and attaches a live workspace directory along with its
-// captured in-memory shell environment snapshot. Multiple concurrent mounts are
-// assigned unique short aliases for stateless multi-directory access.
-func (m *Manager) AttachMount(in Mount) (Mount, error) {
-	canon, err := m.validateExistingDir(in.Root)
-	if err != nil {
-		return Mount{}, err
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return Mount{}, ErrClosed
-	}
-
-	id := strings.TrimSpace(in.ID)
-	if id == "" {
-		id = fmt.Sprintf("mount-%d", len(m.mounts)+1)
-	}
-	// Replace existing mount with same ID if re-attaching.
-	for i, existing := range m.mounts {
-		if existing.ID == id {
-			m.mounts = append(m.mounts[:i], m.mounts[i+1:]...)
-			break
-		}
-	}
-
-	aliasBase := sanitizeMountAlias(in.Alias)
-	if aliasBase == "" {
-		aliasBase = sanitizeMountAlias(filepath.Base(canon))
-	}
-	if aliasBase == "" {
-		aliasBase = "workspace"
-	}
-	alias := m.uniqueAliasLocked(aliasBase)
-
-	var envCopy []string
-	if len(in.Env) > 0 {
-		envCopy = make([]string, len(in.Env))
-		copy(envCopy, in.Env)
-	}
-	mt := &Mount{
-		ID:       id,
-		Alias:    alias,
-		Root:     canon,
-		Env:      envCopy,
-		GitName:  strings.TrimSpace(in.GitName),
-		GitEmail: strings.TrimSpace(in.GitEmail),
-	}
-	m.mounts = append(m.mounts, mt)
-	if !m.hasRootLocked(canon) {
-		m.roots = append(m.roots, canon)
-	}
-	if m.activeRoot == "" {
-		m.activeRoot = canon
-		m.workspaceChanged = true
-	}
-
-	return Mount{
-		ID:       mt.ID,
-		Alias:    mt.Alias,
-		Root:     mt.Root,
-		GitName:  mt.GitName,
-		GitEmail: mt.GitEmail,
-	}, nil
-}
-
-// DetachMount removes an attached mount by ID, wipes its in-memory shell environment,
-// and closes any *os.Root handle no longer referenced by remaining mounts.
-func (m *Manager) DetachMount(id string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return ErrClosed
-	}
-
-	idx := -1
-	for i, mt := range m.mounts {
-		if mt.ID == id {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return fmt.Errorf("mount %q: %w", id, ErrRootNotFound)
-	}
-
-	removed := m.mounts[idx]
-	// Wipe in-memory environment snapshot immediately on detach.
-	clear(removed.Env)
-	removed.Env = nil
-	m.mounts = append(m.mounts[:idx], m.mounts[idx+1:]...)
-
-	stillUsed := false
-	for _, mt := range m.mounts {
-		if mt.Root == removed.Root {
-			stillUsed = true
-			break
-		}
-	}
-	if !stillUsed {
-		if rIdx := m.findRootIndexLocked(removed.Root); rIdx >= 0 {
-			m.roots = append(m.roots[:rIdx], m.roots[rIdx+1:]...)
-		}
-	}
-
-	var closeErrs []error
-	for cachedPath, handle := range m.openRoots {
-		if _, _, ok := m.matchAllowedRootLocked(cachedPath); !ok {
-			if err := handle.Close(); err != nil {
-				closeErrs = append(closeErrs, err)
-			}
-			delete(m.openRoots, cachedPath)
-		}
-	}
-
-	if m.activeRoot != "" {
-		if _, _, ok := m.matchAllowedRootLocked(m.activeRoot); !ok {
-			if len(m.roots) > 0 {
-				m.activeRoot = m.roots[0]
-			} else {
-				m.activeRoot = ""
-			}
-			m.workspaceChanged = true
-		}
-	}
-	m.pruneInvalidSessionRootsLocked()
-	return errors.Join(closeErrs...)
-}
-
-// UpdateMountEnv replaces the in-memory shell environment snapshot for mount id.
-func (m *Manager) UpdateMountEnv(id string, env []string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, mt := range m.mounts {
-		if mt.ID == id {
-			clear(mt.Env)
-			if len(env) > 0 {
-				mt.Env = make([]string, len(env))
-				copy(mt.Env, env)
-			} else {
-				mt.Env = nil
-			}
-			return true
-		}
-	}
-	return false
-}
-
-// Mounts returns a safe snapshot copy of all registered workspace mounts (excluding raw Env).
-func (m *Manager) Mounts() []Mount {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]Mount, 0, len(m.mounts))
-	for _, mt := range m.mounts {
-		out = append(out, Mount{
-			ID:       mt.ID,
-			Alias:    mt.Alias,
-			Root:     mt.Root,
-			GitName:  mt.GitName,
-			GitEmail: mt.GitEmail,
-		})
-	}
-	return out
-}
-
-// EnvForPath returns a copy of the captured shell environment for the most-specific
-// attached mount covering absOrRoot, or nil if that mount uses the default process environment.
-func (m *Manager) EnvForPath(absOrRoot string) []string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	target := filepath.Clean(strings.TrimSpace(absOrRoot))
-	if target == "" {
-		target = m.activeRoot
-	}
-	if target == "" {
-		return nil
-	}
-	var best *Mount
-	bestLen := -1
-	caseInsensitive := isCaseInsensitiveOS(m.env.goos)
-	for _, mt := range m.mounts {
-		if len(mt.Env) == 0 {
-			continue
-		}
-		if _, ok := withinRoot(mt.Root, target, caseInsensitive); ok && len(mt.Root) > bestLen {
-			best = mt
-			bestLen = len(mt.Root)
-		}
-	}
-	if best == nil {
-		return nil
-	}
-	out := make([]string, len(best.Env))
-	copy(out, best.Env)
-	return out
-}
-
-// RootForWorkspace resolves a mount alias or allowed canonical path to its root path.
-func (m *Manager) RootForWorkspace(workspaceRef string) (string, error) {
-	return m.RootForWorkspaceHint(workspaceRef, "")
-}
-
-// RootForWorkspaceHint behaves like RootForWorkspace and enriches ErrRootNotFound
-// with available mount aliases and a nested-subdirectory/git-repo parameter hint
-// (subParam such as "path" or "workdir") when workspaceRef matches a subdirectory
-// under the active workspace root.
-func (m *Manager) RootForWorkspaceHint(workspaceRef, subParam string) (string, error) {
-	return m.RootForWorkspaceHintFor(chatctx.DefaultID, workspaceRef, subParam)
-}
-
-// RootForWorkspaceHintFor resolves workspaceRef using chatID's active workspace root.
-func (m *Manager) RootForWorkspaceHintFor(chatID, workspaceRef, subParam string) (string, error) {
-	ref := strings.TrimSpace(workspaceRef)
-	if ref == "" {
-		active := m.ActiveRootFor(chatID)
-		if active == "" {
-			return "", ErrNoActiveRoot
-		}
-		return active, nil
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if m.closed {
-		return "", ErrClosed
-	}
-	for _, mt := range m.mounts {
-		if mt.Alias == ref {
-			return mt.Root, nil
-		}
-	}
-	for _, mt := range m.mounts {
-		if strings.EqualFold(mt.Alias, ref) {
-			return mt.Root, nil
-		}
-	}
-	cleaned := filepath.Clean(ref)
-	for _, r := range m.roots {
-		if r == cleaned {
-			return r, nil
-		}
-	}
-
-	aliases := make([]string, 0, len(m.mounts))
-	for _, mt := range m.mounts {
-		if mt.Alias != "" {
-			aliases = append(aliases, mt.Alias)
-		}
-	}
-
-	var hints []string
-	if len(aliases) > 0 {
-		hints = append(hints, fmt.Sprintf("available workspaces: %s", strings.Join(aliases, ", ")))
-	}
-	activeRoot := m.activeRootForLocked(chatID)
-	if activeRoot != "" && !filepath.IsAbs(ref) && !strings.Contains(ref, "..") {
-		cand := filepath.Clean(filepath.Join(activeRoot, ref))
-		if _, ok := withinRoot(activeRoot, cand, isCaseInsensitiveOS(m.env.goos)); ok {
-			if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
-				kind := "subdirectory"
-				if _, gitErr := os.Stat(filepath.Join(cand, ".git")); gitErr == nil {
-					kind = "nested git repository"
-				}
-				paramHint := fmt.Sprintf("path=%q or workdir=%q", ref, ref)
-				if strings.TrimSpace(subParam) != "" {
-					paramHint = fmt.Sprintf("%s=%q", strings.TrimSpace(subParam), ref)
-				}
-				hints = append(hints, fmt.Sprintf("%q is a %s under active root; omit workspace and pass %s instead", ref, kind, paramHint))
-			}
-		}
-	}
-	if len(hints) > 0 {
-		return "", fmt.Errorf("workspace %q: %w (%s)", workspaceRef, ErrRootNotFound, strings.Join(hints, "; "))
-	}
-	return "", fmt.Errorf("workspace %q: %w", workspaceRef, ErrRootNotFound)
-}
-
-// ResolvePathInWorkspace resolves relOrAbs relative to workspaceRef (a mount alias or root path)
-// without mutating global activeRoot. If workspaceRef is empty, it delegates to ResolvePath.
-func (m *Manager) ResolvePathInWorkspace(workspaceRef, relOrAbs string) (ResolvedPath, error) {
-	return m.ResolvePathInWorkspaceFor(chatctx.DefaultID, workspaceRef, relOrAbs)
-}
-
-// ResolvePathInWorkspaceFor resolves relOrAbs relative to workspaceRef using chatID's active root.
-func (m *Manager) ResolvePathInWorkspaceFor(chatID, workspaceRef, relOrAbs string) (ResolvedPath, error) {
-	if strings.TrimSpace(workspaceRef) == "" {
-		return m.ResolvePathFor(chatID, relOrAbs)
-	}
-	baseRoot, err := m.RootForWorkspaceHintFor(chatID, workspaceRef, "")
-	if err != nil {
-		return ResolvedPath{}, err
-	}
-	if strings.TrimSpace(relOrAbs) == "" || strings.TrimSpace(relOrAbs) == "." {
-		return m.ResolvePathFor(chatID, baseRoot)
-	}
-	if filepath.IsAbs(relOrAbs) {
-		return m.ResolvePathFor(chatID, relOrAbs)
-	}
-	return m.resolveRelativeToFor(chatID, baseRoot, relOrAbs)
-}
-
-func (m *Manager) uniqueAliasLocked(base string) string {
-	used := make(map[string]struct{}, len(m.mounts))
-	for _, mt := range m.mounts {
-		used[strings.ToLower(mt.Alias)] = struct{}{}
-	}
-	if _, exists := used[strings.ToLower(base)]; !exists {
-		return base
-	}
-	for i := 2; ; i++ {
-		cand := fmt.Sprintf("%s-%d", base, i)
-		if _, exists := used[strings.ToLower(cand)]; !exists {
-			return cand
-		}
-	}
-}
-
-func sanitizeMountAlias(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "." || s == ".." || s == string(filepath.Separator) {
-		return ""
-	}
-	s = strings.ReplaceAll(s, "/", "-")
-	s = strings.ReplaceAll(s, `\`, "-")
-	return strings.Trim(s, "- ")
-}
-
 // RemoveRoot unregisters an allowed root, closes cached *os.Root handles no longer
 // covered by remaining roots, and updates activeRoot if it is no longer covered.
 func (m *Manager) RemoveRoot(dir string) error {
@@ -646,7 +224,11 @@ func (m *Manager) RemoveRoot(dir string) error {
 		return fmt.Errorf("%q: %w", dir, ErrRootNotFound)
 	}
 
-	m.roots = append(m.roots[:idx], m.roots[idx+1:]...)
+	return m.removeRootLocked(idx)
+}
+
+func (m *Manager) removeRootLocked(idx int) error {
+	m.roots = slices.Delete(m.roots, idx, idx+1)
 
 	var closeErrs []error
 	for cachedPath, handle := range m.openRoots {
@@ -671,114 +253,6 @@ func (m *Manager) RemoveRoot(dir string) error {
 	m.pruneInvalidSessionRootsLocked()
 
 	return errors.Join(closeErrs...)
-}
-
-// SetActiveRoot switches the default active workspace root to targetPath, which must be
-// an allowed root or a subdirectory inside one. When createWorktree is true, the
-// configured WorktreeCreator is invoked outside the manager lock and the created
-// worktree directory is registered and bound as the active root.
-func (m *Manager) SetActiveRoot(ctx context.Context, targetPath string, createWorktree bool) (RootInfo, error) {
-	return m.SetActiveRootFor(ctx, chatctx.DefaultID, targetPath, createWorktree)
-}
-
-// SetActiveRootFor switches the active workspace root strictly for chatID (without
-// affecting other chats or the default root when chatID is explicit).
-func (m *Manager) SetActiveRootFor(ctx context.Context, chatID, targetPath string, createWorktree bool) (RootInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return RootInfo{}, err
-	}
-	if err := checkBasicPath(targetPath); err != nil {
-		return RootInfo{}, err
-	}
-
-	explicit := chatctx.IsExplicitID(chatID)
-
-	m.mu.RLock()
-	if m.closed {
-		m.mu.RUnlock()
-		return RootInfo{}, ErrClosed
-	}
-	curActive := m.activeRootForLocked(chatID)
-	creator := m.worktreeCreator
-	m.mu.RUnlock()
-
-	candidate := targetPath
-	if !filepath.IsAbs(candidate) && curActive != "" {
-		candidate = filepath.Join(curActive, candidate)
-	}
-
-	canon, err := m.validateExistingDir(candidate)
-	if err != nil {
-		return RootInfo{}, err
-	}
-
-	m.mu.RLock()
-	if m.closed {
-		m.mu.RUnlock()
-		return RootInfo{}, ErrClosed
-	}
-	_, _, allowed := m.matchAllowedRootLocked(canon)
-	m.mu.RUnlock()
-	if !allowed {
-		return RootInfo{}, fmt.Errorf("%q: %w", canon, ErrOutsideWorkspace)
-	}
-
-	if !createWorktree {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if m.closed {
-			return RootInfo{}, ErrClosed
-		}
-		if _, _, stillAllowed := m.matchAllowedRootLocked(canon); !stillAllowed {
-			return RootInfo{}, fmt.Errorf("%q: %w", canon, ErrOutsideWorkspace)
-		}
-		if explicit {
-			st := m.touchChatLocked(chatID)
-			prev := m.activeRootForLocked(chatID)
-			if !samePath(prev, canon, m.env.goos) {
-				st.changed = true
-			}
-			st.activeRoot = canon
-		} else if !samePath(m.activeRoot, canon, m.env.goos) {
-			m.activeRoot = canon
-			m.workspaceChanged = true
-		}
-		return RootInfo{Path: canon, Worktree: false}, nil
-	}
-
-	if creator == nil {
-		return RootInfo{}, errors.New("worktree creation is not configured")
-	}
-
-	wtRaw, err := creator(ctx, canon)
-	if err != nil {
-		return RootInfo{}, fmt.Errorf("create worktree for %q: %w", canon, err)
-	}
-	wtCanon, err := m.validateExistingDir(wtRaw)
-	if err != nil {
-		return RootInfo{}, fmt.Errorf("validate worktree %q: %w", wtRaw, err)
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return RootInfo{}, ErrClosed
-	}
-	if !m.hasRootLocked(wtCanon) {
-		m.roots = append(m.roots, wtCanon)
-	}
-	if explicit {
-		st := m.touchChatLocked(chatID)
-		prev := m.activeRootForLocked(chatID)
-		if !samePath(prev, wtCanon, m.env.goos) {
-			st.changed = true
-		}
-		st.activeRoot = wtCanon
-	} else if !samePath(m.activeRoot, wtCanon, m.env.goos) {
-		m.activeRoot = wtCanon
-		m.workspaceChanged = true
-	}
-	return RootInfo{Path: wtCanon, Worktree: true}, nil
 }
 
 // OpenRoot returns a cached kernel-confined *os.Root handle for rootPath (or the
@@ -857,42 +331,6 @@ func (m *Manager) Close() error {
 		delete(m.openRoots, k)
 	}
 	return errors.Join(errs...)
-}
-
-// WorkspaceChanged reports whether the default active workspace root has changed since the last ack.
-func (m *Manager) WorkspaceChanged() bool {
-	return m.WorkspaceChangedFor(chatctx.DefaultID)
-}
-
-// WorkspaceChangedFor reports whether chatID's active workspace root has changed since the last ack.
-func (m *Manager) WorkspaceChangedFor(chatID string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if chatctx.IsExplicitID(chatID) {
-		if st, ok := m.sessions[chatID]; ok {
-			return st.changed
-		}
-		return false
-	}
-	return m.workspaceChanged
-}
-
-// AckWorkspaceChanged clears the default workspace-changed indicator.
-func (m *Manager) AckWorkspaceChanged() {
-	m.AckWorkspaceChangedFor(chatctx.DefaultID)
-}
-
-// AckWorkspaceChangedFor clears chatID's workspace-changed indicator.
-func (m *Manager) AckWorkspaceChangedFor(chatID string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if chatctx.IsExplicitID(chatID) {
-		if st, ok := m.sessions[chatID]; ok {
-			st.changed = false
-		}
-		return
-	}
-	m.workspaceChanged = false
 }
 
 // IsSensitivePath reports whether path matches this manager's OS sensitive path denylist.
@@ -1068,8 +506,8 @@ func CheckWriteAllowed(relPath string, allowShell bool) error {
 
 	for i, seg := range segs {
 		lower := strings.ToLower(seg)
-		if colon := strings.IndexByte(lower, ':'); colon >= 0 {
-			if normalizeGitSegment(lower[:colon]) == ".git" {
+		if before, _, ok := strings.Cut(lower, ":"); ok {
+			if normalizeGitSegment(before) == ".git" {
 				return fmt.Errorf("%q: %w (NTFS stream on .git)", relPath, ErrWriteDenied)
 			}
 		}

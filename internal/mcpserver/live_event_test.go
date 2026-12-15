@@ -4,9 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -62,9 +64,9 @@ func TestToolLiveEventsCaptureFilesContentAndMaskSecrets(t *testing.T) {
 		t.Helper()
 		mu.Lock()
 		defer mu.Unlock()
-		for i := len(events) - 1; i >= 0; i-- {
-			if events[i].Tool == toolName {
-				return events[i]
+		for _, event := range slices.Backward(events) {
+			if event.Tool == toolName {
+				return event
 			}
 		}
 		t.Fatalf("no tool_live event captured for %q", toolName)
@@ -268,6 +270,107 @@ func TestToolLiveEventsCaptureFilesContentAndMaskSecrets(t *testing.T) {
 	}
 }
 
+func checkProjectListResponse(t *testing.T, res *mcp.CallToolResult, root string) {
+	t.Helper()
+	text := firstTextContent(t, res)
+	if res.IsError || res.StructuredContent != nil || !strings.Contains(text, "1 shown of 2") || strings.Contains(text, filepath.Join(root, "omega")) {
+		t.Fatalf("unexpected filtered response: %s", text)
+	}
+}
+
+func checkActiveProjectRow(t *testing.T, list ToolLiveEvent, root, secret string) {
+	t.Helper()
+	if list.Count != 1 || list.Pattern != "uniqueneedle" || len(list.Entries) != 1 || list.Entries[0].Badge != "active" ||
+		!strings.Contains(list.Entries[0].Label, filepath.Join(root, "alpha")) || strings.Contains(list.Entries[0].Label, secret) ||
+		utf8.RuneCountInString(list.Entries[0].Label) != 160 || len(list.Meta) != 1 || list.Meta[0] != (LiveKV{Key: "truncated", Value: "true"}) {
+		t.Errorf("live projects do not match the selected, limited rows: %+v", list)
+	}
+}
+
+func projectEventFixture(t *testing.T) (string, string, string) {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "ghp_" + strings.Repeat("Z9y8", 9)
+	pkg := `{"description":"UniqueNeedle ` + secret + `\n* not another project ` + strings.Repeat("x", 200) + `"}`
+	for _, name := range []string{"alpha", "omega"} {
+		dir := filepath.Join(root, name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(pkg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inner := filepath.Join(root, "alpha", "inner")
+	if err := os.Mkdir(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return root, inner, secret
+}
+
+func TestProjectLiveEventsMatchChatSelection(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root, inner, secret := projectEventFixture(t)
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	cfg.ActiveRoot = root
+	cfg.ShieldSecrets = true
+	var mu sync.Mutex
+	var event ToolLiveEvent
+	rt, err := NewRuntime(ctx, RuntimeOptions{
+		ConfigDir: t.TempDir(),
+		Config:    cfg,
+		OnSSEEvent: func(kind string, payload any) {
+			if kind == "tool_live" {
+				mu.Lock()
+				event = payload.(ToolLiveEvent)
+				mu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
+	defer cleanup()
+
+	const chatID = "c_projecttest1"
+	call := func(name string, args map[string]any) (*mcp.CallToolResult, ToolLiveEvent) {
+		t.Helper()
+		args["chat_id"] = chatID
+		res := callMCPTool(t, ctx, cs, name, args)
+		mu.Lock()
+		defer mu.Unlock()
+		if event.Tool != name || event.ChatID != chatID {
+			t.Fatalf("unexpected live event for %s: %+v", name, event)
+		}
+		return res, event
+	}
+
+	if res, _ := call("set_project_root", map[string]any{"path": "alpha"}); res.IsError {
+		t.Fatal(firstTextContent(t, res))
+	}
+	res, list := call("list_projects", map[string]any{"query": " uniqueneedle ", "limit": 1})
+	checkProjectListResponse(t, res, root)
+	checkActiveProjectRow(t, list, root, secret)
+
+	res, switched := call("set_project_root", map[string]any{"path": "inner"})
+	if res.IsError || res.StructuredContent != nil || !strings.Contains(firstTextContent(t, res), inner) ||
+		switched.TargetPath != inner || len(switched.Entries) != 1 || switched.Entries[0].Path != inner {
+		t.Errorf("relative switch did not display the selected root %q: %+v", inner, switched)
+	}
+	res, missing := call("read_file", map[string]any{"path": "missing.txt:2-4"})
+	if !res.IsError || missing.TargetPath != filepath.Join(inner, "missing.txt") || missing.TargetExtra != ":2-4" {
+		t.Errorf("error target was not resolved in the selected chat: %+v", missing)
+	}
+}
+
 func TestToolLiveEventsAllDetailedToolsAndErrorCards(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -322,9 +425,9 @@ func TestToolLiveEventsAllDetailedToolsAndErrorCards(t *testing.T) {
 		t.Helper()
 		mu.Lock()
 		defer mu.Unlock()
-		for i := len(events) - 1; i >= 0; i-- {
-			if events[i].Tool == toolName {
-				return events[i]
+		for _, event := range slices.Backward(events) {
+			if event.Tool == toolName {
+				return event
 			}
 		}
 		t.Fatalf("no tool_live event captured for %q", toolName)

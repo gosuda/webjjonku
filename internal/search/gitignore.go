@@ -172,7 +172,7 @@ func (m *gitignoreMatcher) IsIgnoredUnderRoot(relPath, explicitRootRel string, i
 	if explicitRootRel != "" {
 		checkRel = strings.TrimPrefix(relPath, explicitRootRel+"/")
 	}
-	for _, seg := range strings.Split(checkRel, "/") {
+	for seg := range strings.SplitSeq(checkRel, "/") {
 		if _, isDefault := defaultIgnoredNames[seg]; isDefault {
 			if !m.allowDefaults[seg] {
 				return true
@@ -230,13 +230,11 @@ func parseGitignoreLine(baseRel, raw string) (gitignoreRule, bool) {
 		return gitignoreRule{}, false
 	}
 
-	// Trim trailing unescaped spaces.
 	line = trimTrailingUnescapedSpaces(line)
 	if line == "" {
 		return gitignoreRule{}, false
 	}
 
-	// Comment line (unescaped leading #).
 	if strings.HasPrefix(line, "#") {
 		return gitignoreRule{}, false
 	}
@@ -370,7 +368,7 @@ func explicitDefaultsInPattern(patterns ...string) map[string]bool {
 	allowed := make(map[string]bool)
 	for _, p := range patterns {
 		norm := strings.ReplaceAll(p, "\\", "/")
-		for _, seg := range strings.Split(norm, "/") {
+		for seg := range strings.SplitSeq(norm, "/") {
 			seg = strings.TrimPrefix(seg, "!")
 			if _, ok := defaultIgnoredNames[seg]; ok {
 				allowed[seg] = true

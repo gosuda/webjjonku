@@ -91,73 +91,73 @@ func RegisterLSPTool(deps *Deps) []ToolDef {
 				}
 
 				resp, err := deps.LSP.Execute(ctx, rootPath, req)
+				out := ToolOutcome{Text: resp.Text}
 				if err != nil {
-					return ToolOutcome{IsError: true, Text: fmt.Sprintf("LSP execution failed: %v", err)}
-				}
-
-				var modFiles []ModifiedFile
-				var diffs []hashline.FileDiff
-				if len(resp.Applied) > 0 {
-					fileIO := newConfinedFileIOFor(deps.Workspace, chatID, cfg.AllowShell)
-					g := guardFor(deps, ctx)
-					for _, rel := range resp.Applied {
-						candidate := rel
-						if !filepath.IsAbs(candidate) && rootPath != "" {
-							candidate = filepath.Join(rootPath, rel)
-						}
-						resolved, rErr := deps.Workspace.ResolvePathFor(chatID, candidate)
-						if rErr != nil {
-							if g != nil {
-								g.RecordFileWrite(rel)
-							}
-							continue
-						}
-						invalidateReadCache(deps, ctx, resolved.AbsPath)
-						if g != nil {
-							g.RecordFileWrite(resolved.RelPath)
-						}
-						var beforeLines []string
-						var beforeTag string
-						if deps.Edits != nil {
-							if snap, ok := deps.Edits.Latest(resolved.AbsPath); ok {
-								beforeLines = snap.Lines
-								beforeTag = snap.Tag
-							}
-						}
-						if data, readErr := fileIO.ReadFile(resolved.AbsPath); readErr == nil {
-							content := string(data)
-							newTag := hashline.FileHash(content)
-							if deps.Edits != nil {
-								newTag = deps.Edits.RecordSnapshotFor(chatID, resolved.AbsPath, content, nil)
-							}
-							modFiles = append(modFiles, ModifiedFile{
-								AbsPath: resolved.AbsPath,
-								RelPath: resolved.RelPath,
-								Content: content,
-							})
-							diffs = append(diffs, hashline.BuildFileDiff(
-								resolved.AbsPath,
-								filepath.ToSlash(resolved.RelPath),
-								beforeTag,
-								newTag,
-								beforeLines,
-								hashline.SplitLines(content),
-								beforeTag == "" && len(beforeLines) == 0,
-								false,
-								"",
-								hashline.DefaultDiffMaxLines,
-							))
-						}
+					out.IsError = true
+					out.Text = fmt.Sprintf("LSP execution failed: %v", err)
+					if len(resp.Applied) == 0 {
+						return out
 					}
 				}
-
-				return ToolOutcome{
-					Text:          resp.Text,
-					LiveMeta:      LSPLiveMeta{RootPath: rootPath, AbsPath: absPath, Applied: resp.Applied},
-					ModifiedFiles: modFiles,
-					Diffs:         diffs,
+				meta := LSPLiveMeta{RootPath: rootPath, AbsPath: absPath, Applied: resp.Applied}
+				out.LiveMeta = meta
+				if len(meta.Applied) > 0 {
+					recordLSPWrites(ctx, deps, meta, &out)
 				}
+				return out
 			},
 		},
 	}
+}
+
+func recordLSPWrites(ctx context.Context, deps *Deps, meta LSPLiveMeta, out *ToolOutcome) {
+	chatID := chatctx.FromContext(ctx)
+	g := guardFor(deps, ctx)
+	for _, rel := range meta.Applied {
+		path := rel
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(meta.RootPath, rel)
+		}
+		resolved, content, err := readFileConfinedFor(deps.Workspace, chatID, path, 0)
+		if resolved.AbsPath != "" {
+			path, rel = resolved.AbsPath, resolved.RelPath
+		}
+		invalidateReadCache(deps, ctx, path)
+		if g != nil {
+			g.RecordFileWrite(rel)
+		}
+		if err != nil {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("read applied LSP edit %s: %v", rel, err))
+			continue
+		}
+		out.recordLSPFile(deps.Edits, chatID, ModifiedFile{AbsPath: path, RelPath: rel, Content: string(content)})
+	}
+}
+
+func (out *ToolOutcome) recordLSPFile(edits *hashline.EditStore, chatID string, file ModifiedFile) {
+	var before hashline.Snapshot
+	var newTag string
+	if edits == nil {
+		newTag = hashline.FileHash(file.Content)
+	} else {
+		before, _ = edits.Latest(file.AbsPath)
+		var seen []int
+		if out.IsError {
+			seen = []int{}
+		}
+		newTag = edits.RecordSnapshotFor(chatID, file.AbsPath, file.Content, seen)
+	}
+	out.ModifiedFiles = append(out.ModifiedFiles, file)
+	out.Diffs = append(out.Diffs, hashline.BuildFileDiff(
+		file.AbsPath,
+		filepath.ToSlash(file.RelPath),
+		before.Tag,
+		newTag,
+		before.Lines,
+		hashline.SplitLines(file.Content),
+		!out.IsError && before.Tag == "" && len(before.Lines) == 0,
+		false,
+		"",
+		hashline.DefaultDiffMaxLines,
+	))
 }

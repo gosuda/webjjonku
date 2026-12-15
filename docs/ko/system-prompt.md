@@ -1,16 +1,16 @@
 # 웹 MCP 시스템 프롬프트 가이드
 
-WebJjonku는 최신 프론티어 모델(**Gemini 4 Carbon / Neon**, **OpenAI Astra / GPT-5 계열**)의 프롬프팅 가이드라인에 맞춰 3계층 영문 지시 구조를 사용합니다.
+WebJjonku는 **Gemini 4 Carbon / Neon**, **OpenAI Astra / GPT-5 계열**을 위해 3계층 영문 지시 구조를 사용합니다.
 
-1. **클라이언트 시스템 프롬프트 (이 문서)**: 일관된 XML 구분 태그(`<role>`, `<instruction_hierarchy>`, `<execution_policy>`, `<context_gathering>`, `<editing_protocol>`, `<verification_and_safety>`, `<parallel_and_subagents>`, `<output_contract>`), 프롬프트 캐싱에 유리한 고정 프리픽스 순서, 불필요한 확인 중단(approval-pause) 억제, 간접 프롬프트 인젝션 방어 경계를 포함합니다. 모든 스킬과 시스템 프롬프트 본문은 영문으로 작성되며 사용자 언어로 답변하도록 지시합니다.
-2. **MCP 서버 지침 및 `get_agent_brief`**: `webjjonku`가 자동으로 제공하며(`internal/prompt/prompt.go`), 현재 작업 디렉터리, OS/쉘 정보, 권한 플래그, 저장된 계획 및 메모리, 스킬 목록을 동적으로 전달합니다.
-3. **프로젝트 지침 파일 (저장소 규약)**: 활성 저장소 루트의 `AGENTS.override.md` -> `AGENTS.md` -> `GEMINI.md` -> `CLAUDE.md`가 `get_agent_brief`의 `--- project-doc ---` 뒤에 실려 저장소별 규칙을 제공합니다.
+1. **클라이언트 시스템 프롬프트 (이 문서)**: 일관된 XML 구분 태그(`<role>`, `<instruction_hierarchy>`, `<execution_policy>`, `<context_gathering>`, `<editing_protocol>`, `<verification_and_safety>`, `<parallel_and_subagents>`, `<output_contract>`), 프롬프트 캐싱에 유리한 고정 프리픽스 순서, 불필요한 확인 중단(approval-pause) 억제, 간접 프롬프트 인젝션 방어 경계를 포함합니다. 이 영문 프롬프트는 사용자의 언어로 답변하도록 지시합니다.
+2. **MCP 서버 지침 및 `get_agent_brief`**: `webjjonku`가 자동으로 제공하며(`internal/prompt/prompt.go`), 현재 작업 디렉터리, OS/쉘 정보, 권한 플래그, 저장된 계획 및 메모리, 자동 호출을 허용한 스킬 목록을 전달합니다. 해당 스킬이 없으면 목록을 생략합니다.
+3. **프로젝트 지침 파일 (저장소 규약)**: 활성 저장소 루트의 `AGENTS.override.md` -> `AGENTS.md` -> `GEMINI.md` -> `CLAUDE.md`순서로 확인합니다. 처음 찾은 파일에서 UTF-8 텍스트를 최대 32 KiB까지 읽어 `get_agent_brief`의 `--- project-doc ---` 뒤에 붙입니다.
 
 ---
 
 ## 권장 시스템 프롬프트 (영문, Gemini Carbon/Neon 및 OpenAI Astra 최적화)
 
-아래 영문 XML 프롬프트를 **Gemini Web (Gem 지침)** 또는 **ChatGPT Web (Custom GPT / 프로젝트 지침)**에 그대로 복사해서 붙여넣으십시오. 한국어로 질문하면 한국어로 답변합니다.
+아래 영문 XML 프롬프트를 **Gemini Web (Gem 지침)** 또는 **ChatGPT Web (Custom GPT / 프로젝트 지침)**에 복사해서 붙여넣으십시오:
 
 ```xml
 <role>

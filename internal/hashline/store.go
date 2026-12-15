@@ -470,13 +470,9 @@ func (s *EditStore) RecordEditFor(chatID, canonical, text string, seen []int) st
 
 func (s *EditStore) recordLocked(chatID, canonical, tag, normalized string, lines []string, payloadSum uint64, seen []int, carryFromPrev bool) {
 	hist := s.touchPathLocked(canonical)
-	explicit := chatctx.IsExplicitID(chatID)
-
-	// Update existing matching version if present.
 	for i, ver := range hist.versions {
 		if ver.Tag == tag && ver.PayloadSum == payloadSum {
-			s.mergeSeenIntoVersionLocked(ver, chatID, explicit, seen)
-			// Move to most recent version slot.
+			s.mergeSeenIntoVersionLocked(ver, chatID, seen)
 			if i != len(hist.versions)-1 {
 				hist.versions = append(hist.versions[:i], hist.versions[i+1:]...)
 				hist.versions = append(hist.versions, ver)
@@ -500,12 +496,7 @@ func (s *EditStore) recordLocked(chatID, canonical, tag, normalized string, line
 		if retiredRanges, ok := s.popRetiredLocked(retiredKey{chatID: chatID, path: canonical, payloadSum: payloadSum}); ok {
 			expandRetiredRangesInto(retiredRanges, seenSet)
 		}
-		for _, ln := range seen {
-			seenSet[ln] = struct{}{}
-		}
-		if len(seenSet) == 0 {
-			seenSet[0] = struct{}{}
-		}
+		seenSet = mergeSeenLines(seenSet, seen)
 	} else {
 		// Unrestricted snapshot supersedes any retired restricted entry for the same content.
 		s.popRetiredLocked(retiredKey{chatID: chatID, path: canonical, payloadSum: payloadSum})
@@ -519,7 +510,7 @@ func (s *EditStore) recordLocked(chatID, canonical, tag, normalized string, line
 		PayloadSum: payloadSum,
 		ByteSize:   int64(len(normalized)),
 	}
-	if explicit {
+	if chatctx.IsExplicitID(chatID) {
 		snap.seenByChat = map[string]*chatSeenState{
 			chatID: {
 				unrestricted: seen == nil,
@@ -539,33 +530,15 @@ func (s *EditStore) recordLocked(chatID, canonical, tag, normalized string, line
 	s.evictLocked(hist)
 }
 
-func (s *EditStore) mergeSeenIntoVersionLocked(ver *Snapshot, chatID string, explicit bool, seen []int) {
-	if !explicit {
+func (s *EditStore) mergeSeenIntoVersionLocked(ver *Snapshot, chatID string, seen []int) {
+	if !chatctx.IsExplicitID(chatID) {
 		if !ver.hasDefaultSeen {
 			ver.hasDefaultSeen = true
-			if seen == nil {
-				ver.SeenLines = nil
-				return
-			}
-			ver.SeenLines = make(map[int]struct{}, len(seen))
-			for _, ln := range seen {
-				ver.SeenLines[ln] = struct{}{}
-			}
-			if len(ver.SeenLines) == 0 {
-				ver.SeenLines[0] = struct{}{}
-			}
+			ver.SeenLines = nil
+		} else if ver.SeenLines == nil {
 			return
 		}
-		if seen == nil {
-			ver.SeenLines = nil
-		} else if ver.SeenLines != nil {
-			for _, ln := range seen {
-				ver.SeenLines[ln] = struct{}{}
-			}
-			if len(ver.SeenLines) == 0 {
-				ver.SeenLines[0] = struct{}{}
-			}
-		}
+		ver.SeenLines = mergeSeenLines(ver.SeenLines, seen)
 		return
 	}
 
@@ -574,37 +547,29 @@ func (s *EditStore) mergeSeenIntoVersionLocked(ver *Snapshot, chatID string, exp
 	}
 	st, exists := ver.seenByChat[chatID]
 	if !exists {
-		if seen == nil {
-			ver.seenByChat[chatID] = &chatSeenState{unrestricted: true}
-			return
-		}
-		linesMap := make(map[int]struct{}, len(seen))
-		for _, ln := range seen {
-			linesMap[ln] = struct{}{}
-		}
-		if len(linesMap) == 0 {
-			linesMap[0] = struct{}{}
-		}
-		ver.seenByChat[chatID] = &chatSeenState{lines: linesMap}
+		st = &chatSeenState{}
+		ver.seenByChat[chatID] = st
+	} else if st.unrestricted {
 		return
 	}
+	st.lines = mergeSeenLines(st.lines, seen)
+	st.unrestricted = st.lines == nil
+}
+
+func mergeSeenLines(lines map[int]struct{}, seen []int) map[int]struct{} {
 	if seen == nil {
-		st.unrestricted = true
-		st.lines = nil
-		return
+		return nil
 	}
-	if st.unrestricted {
-		return
-	}
-	if st.lines == nil {
-		st.lines = make(map[int]struct{}, len(seen))
+	if lines == nil {
+		lines = make(map[int]struct{}, len(seen))
 	}
 	for _, ln := range seen {
-		st.lines[ln] = struct{}{}
+		lines[ln] = struct{}{}
 	}
-	if len(st.lines) == 0 {
-		st.lines[0] = struct{}{}
+	if len(lines) == 0 {
+		lines[0] = struct{}{}
 	}
+	return lines
 }
 
 // RecordSeenLines adds 1-based line numbers to the seen_lines set of the
@@ -617,7 +582,6 @@ func (s *EditStore) RecordSeenLines(canonical, tag string, lines []int) {
 // matching (canonical, tag) snapshot.
 func (s *EditStore) RecordSeenLinesFor(chatID, canonical, tag string, lines []int) {
 	chatID = normalizeEditChatID(chatID)
-	explicit := chatctx.IsExplicitID(chatID)
 	upperTag := strings.ToUpper(tag)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -627,10 +591,9 @@ func (s *EditStore) RecordSeenLinesFor(chatID, canonical, tag string, lines []in
 		return
 	}
 	s.lru.MoveToFront(hist.lruElem)
-	for i := len(hist.versions) - 1; i >= 0; i-- {
-		ver := hist.versions[i]
+	for _, ver := range slices.Backward(hist.versions) {
 		if ver.Tag == upperTag {
-			s.mergeSeenIntoVersionLocked(ver, chatID, explicit, lines)
+			s.mergeSeenIntoVersionLocked(ver, chatID, lines)
 			return
 		}
 	}
@@ -652,8 +615,7 @@ func (s *EditStore) ByHashFor(chatID, canonical, tag string) (Snapshot, bool) {
 	if !ok {
 		return Snapshot{}, false
 	}
-	for i := len(hist.versions) - 1; i >= 0; i-- {
-		ver := hist.versions[i]
+	for _, ver := range slices.Backward(hist.versions) {
 		if ver.Tag == upperTag {
 			if !ver.hasSeenEntryFor(chatID) {
 				return Snapshot{}, false
@@ -673,8 +635,8 @@ func (s *EditStore) hasAnyVersion(canonical, tag string) bool {
 	if !ok {
 		return false
 	}
-	for i := len(hist.versions) - 1; i >= 0; i-- {
-		if hist.versions[i].Tag == upperTag {
+	for _, v := range slices.Backward(hist.versions) {
+		if v.Tag == upperTag {
 			return true
 		}
 	}

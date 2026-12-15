@@ -221,7 +221,7 @@ func TestDiagnosticsLedgerInvariants(t *testing.T) {
 	ledger.Clear()
 	bulk := make([]Diagnostic, 0, 30)
 	// Insert warnings first, then errors in reverse line order to verify sorting before capping.
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		bulk = append(bulk, Diagnostic{
 			FilePath: abs, RelPath: rel, Line: i + 1, Column: 1,
 			Severity: SeverityWarning, Source: "mock", Message: fmt.Sprintf("warn %02d", i),
@@ -435,13 +435,11 @@ func TestJSONRPCFraming(t *testing.T) {
 		t.Fatalf("readFrame = %q, want %q", got, payload)
 	}
 
-	// Oversized frame rejected.
 	huge := fmt.Sprintf("Content-Length: %d\r\n\r\n{}", maxFrameSize+1)
 	if _, err := readFrame(bufio.NewReader(strings.NewReader(huge)), maxFrameSize); err == nil {
 		t.Fatalf("expected oversized frame to be rejected")
 	}
 
-	// Missing Content-Length rejected.
 	missing := "Content-Type: application/json\r\n\r\n{}"
 	if _, err := readFrame(bufio.NewReader(strings.NewReader(missing)), maxFrameSize); err == nil {
 		t.Fatalf("expected missing Content-Length to be rejected")
@@ -743,7 +741,6 @@ func TestPoolGracefulDegradationAndValidation(t *testing.T) {
 		t.Fatalf("expected Degraded=true when server binary missing")
 	}
 
-	// Invalid action rejected.
 	if _, err := pool.Execute(context.Background(), root, Request{Action: "bogus"}); !errors.Is(err, ErrUnknownAction) {
 		t.Fatalf("expected ErrUnknownAction, got %v", err)
 	}
@@ -751,7 +748,6 @@ func TestPoolGracefulDegradationAndValidation(t *testing.T) {
 	if _, err := pool.Execute(context.Background(), root, Request{Action: "rename", Path: "app.ts", Line: 1, Symbol: "x"}); err == nil {
 		t.Fatalf("expected error for missing new_name")
 	}
-	// Path escaping root rejected.
 	if _, err := pool.Execute(context.Background(), root, Request{Action: "hover", Path: "../outside.ts", Line: 1}); err == nil {
 		t.Fatalf("expected error for path escaping root")
 	}
@@ -778,7 +774,7 @@ func TestPoolConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers*3)
 
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -837,7 +833,7 @@ func TestClientStdoutPipeDrainOnFastExit(t *testing.T) {
 	}
 
 	const iterations = 8
-	for i := 0; i < iterations; i++ {
+	for i := range iterations {
 		pool := NewPool(
 			WithServerSpecs(mockServerSpec("mock-fast-exit", []string{".mock"}, nil, "MOCK_LSP_EXIT_AFTER_HOVER=1")),
 			WithRequestTimeout(3*time.Second),
@@ -895,7 +891,7 @@ func TestConcurrentSyncDocumentWireOrder(t *testing.T) {
 
 	const rounds = 12
 	const workers = 16
-	for round := 0; round < rounds; round++ {
+	for round := range rounds {
 		targetPath := filepath.Join(root, fmt.Sprintf("race_%02d.mock", round))
 		initial := fmt.Sprintf("const v = %d\n", round)
 		if err := os.WriteFile(targetPath, []byte(initial), 0o600); err != nil {
@@ -905,7 +901,7 @@ func TestConcurrentSyncDocumentWireOrder(t *testing.T) {
 		startCh := make(chan struct{})
 		var wg sync.WaitGroup
 		errCh := make(chan error, workers)
-		for w := 0; w < workers; w++ {
+		for w := range workers {
 			wg.Add(1)
 			go func(workerID int) {
 				defer wg.Done()
@@ -937,6 +933,134 @@ func TestConcurrentSyncDocumentWireOrder(t *testing.T) {
 	}
 	if !strings.Contains(resp.Hover, "한글 hover 🚀") {
 		t.Fatalf("unexpected hover response: %q", resp.Hover)
+	}
+}
+
+func TestApplyFileEditsInvalidLaterRangeLeavesFilesUnchanged(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	first := filepath.Join(root, "a.go")
+	last := filepath.Join(root, "b.go")
+	const original = "package old\n"
+	for _, path := range []string{first, last} {
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	valid := TextEdit{Range: Range{Start: Position{Character: 8}, End: Position{Character: 11}}, NewText: "renamed"}
+	invalid := valid
+	invalid.Range.Start, invalid.Range.End = valid.Range.End, valid.Range.Start
+	applied, err := NewPool().applyFileEdits(root, nil, map[string][]TextEdit{
+		first: {valid},
+		last:  {invalid},
+	})
+	if err == nil || !strings.Contains(err.Error(), "b.go") || len(applied) != 0 {
+		t.Errorf("applied = %v, err = %v, want failure at b.go with no edits", applied, err)
+	}
+	for _, path := range []string{first, last} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != original {
+			t.Errorf("%s after invalid edit = %q, %v, want %q", path, got, err, original)
+		}
+	}
+}
+
+func TestApplyFileEditsRollsBackOnConcurrentChange(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	first := filepath.Join(root, "a.go")
+	second := filepath.Join(root, "b.go")
+	last := filepath.Join(root, "c.go")
+	const original = "package old\n"
+	const concurrent = "package user\n"
+	edit := TextEdit{Range: Range{Start: Position{Character: 8}, End: Position{Character: 11}}, NewText: "renamed"}
+	edits := make(map[string][]TextEdit)
+	for _, path := range []string{first, second, last} {
+		if err := os.WriteFile(path, []byte(original), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		edits[path] = []TextEdit{edit}
+	}
+	pool := NewPool(WithWriteValidator(func(path string) error {
+		if path == last {
+			return os.WriteFile(second, []byte(concurrent), 0o600)
+		}
+		return nil
+	}))
+
+	applied, err := pool.applyFileEdits(root, nil, edits)
+	if err == nil || !strings.Contains(err.Error(), "b.go") || len(applied) != 0 {
+		t.Errorf("applied = %v, err = %v, want conflict at b.go with no edits left", applied, err)
+	}
+	for path, want := range map[string]string{first: original, second: concurrent, last: original} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s after conflict = %q, %v, want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestRestoreFileEditsReportsOnlyUnrestoredPaths(t *testing.T) {
+	t.Parallel()
+
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	const original = "package old\n"
+	const applied = "package renamed\n"
+	const concurrent = "package user\n"
+	var written []stagedEdit
+	for _, file := range []struct{ path, content string }{{"a.go", concurrent}, {"b.go", applied}} {
+		if err := root.WriteFile(file.path, []byte(file.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := root.Stat(file.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		written = append(written, stagedEdit{
+			rel: file.path, display: file.path, before: original, after: applied, perm: info.Mode().Perm(),
+		})
+	}
+	writeErr := errors.New("write c.go failed")
+	remaining, err := restoreFileEdits(root, written, writeErr)
+	if !errors.Is(err, writeErr) || !strings.Contains(err.Error(), "a.go") {
+		t.Errorf("rollback error = %v, want write failure and conflicting path", err)
+	}
+	if len(remaining) != 1 || remaining[0] != "a.go" {
+		t.Errorf("remaining = %v, want only a.go", remaining)
+	}
+	for path, want := range map[string]string{"a.go": concurrent, "b.go": original} {
+		if got, err := root.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s after rollback = %q, %v, want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestWorkspaceSymbolsPreferLiveRootThenProjectAndServer(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	keys := []serverKey{
+		{name: "root-a", root: root},
+		{name: "root-b", root: root},
+		{name: "z", root: filepath.Join(root, "a")},
+		{name: "a", root: filepath.Join(root, "b")},
+	}
+	pool := NewPool()
+	for _, key := range keys {
+		pool.clients[key] = &client{spec: ServerSpec{Name: key.name}, rootDir: key.root, conn: &rpcConn{}}
+	}
+	for _, want := range keys {
+		got := pool.getOrStartForWorkspace(t.Context(), root)
+		if got != pool.clients[want] {
+			t.Fatalf("workspace symbols did not select %+v", want)
+		}
+		got.closing.Store(true)
 	}
 }
 

@@ -3,6 +3,7 @@
 package execmgr
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -10,10 +11,89 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestWriteStdinCancellationUnblocksQueuedAndPendingWrites(t *testing.T) {
+	t.Parallel()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls sync.WaitGroup
+	defer func() {
+		_ = r.Close()
+		_ = w.Close()
+		calls.Wait()
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	if err := r.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+
+	sess := &session{
+		id:          1,
+		ownerChatID: normalizeOwnerChatID(""),
+		stdinW:      w,
+		buf:         NewDefaultPendingBuffer(),
+		exitedCh:    make(chan struct{}),
+	}
+	mgr := &Manager{sessions: map[int]*session{sess.id: sess}}
+	write := func(ctx context.Context, chars string) <-chan error {
+		done := make(chan error, 1)
+		calls.Go(func() {
+			_, err := mgr.WriteStdin(ctx, WriteStdinRequest{SessionID: sess.id, Chars: chars})
+			done <- err
+		})
+		return done
+	}
+	await := func(done <-chan error, want error) {
+		t.Helper()
+		select {
+		case err := <-done:
+			if !errors.Is(err, want) {
+				t.Fatalf("WriteStdin returned %v, want %v", err, want)
+			}
+		case <-ctx.Done():
+			t.Fatal("WriteStdin did not return before the test deadline")
+		}
+	}
+
+	pendingCtx, cancelPending := context.WithCancel(ctx)
+	defer cancelPending()
+	const size = 2 << 20
+	pending := write(pendingCtx, strings.Repeat("x", size))
+	var first [1]byte
+	if _, err := r.Read(first[:]); err != nil || first[0] != 'x' {
+		t.Fatalf("waiting for pending write: first byte %q, err %v", first, err)
+	}
+
+	queuedCtx, cancelQueued := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelQueued()
+	await(write(queuedCtx, "queued\n"), context.DeadlineExceeded)
+	select {
+	case err := <-pending:
+		t.Fatalf("queued cancellation interrupted the pending write: %v", err)
+	default:
+	}
+	cancelPending()
+	await(pending, context.Canceled)
+
+	const marker = "next\n"
+	next := write(ctx, marker)
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil || strings.TrimLeft(line, "x") != marker || len(line) >= size-1+len(marker) {
+		t.Fatalf("expected a partial write followed by %q, read %d bytes, err %v", marker, len(line), err)
+	}
+	await(next, nil)
+}
 
 func TestCtrlCKillsBackgroundGrandchildInProcessGroup(t *testing.T) {
 	t.Parallel()

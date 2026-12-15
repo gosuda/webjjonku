@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -64,12 +63,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 				return err
 			}
 
-			data, err := json.MarshalIndent(cfg, "", "  ")
-			if err != nil {
-				return fmt.Errorf("encode config: %w", err)
-			}
-			fmt.Fprintln(c.OutOrStdout(), string(data))
-			return nil
+			return writeCLIJSON(&cliOutput{w: c.OutOrStdout()}, cfg)
 		},
 	})
 
@@ -79,23 +73,22 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 			return err
 		}
 
+		out := &cliOutput{w: c.OutOrStdout()}
 		st, err := hub.SendConfigPatch(c.Context(), cd, patch)
 		if err == nil {
 			if flags.json {
-				out := map[string]any{"ok": true, "mode": "live", "config": st.Config}
+				payload := map[string]any{"ok": true, "mode": "live", "config": st.Config}
 				if restartNote {
-					out["restartRequired"] = true
+					payload["restartRequired"] = true
 				}
-				data, _ := json.MarshalIndent(out, "", "  ")
-				fmt.Fprintln(c.OutOrStdout(), string(data))
-				return nil
+				return writeCLIJSON(out, payload)
 			}
 			if restartNote {
-				fmt.Fprintln(c.OutOrStdout(), "Configuration updated successfully (live hub). Restart the hub ('webjjonku down' then 'webjjonku up') for tunnel changes to take effect.")
+				fmt.Fprintln(out, "Configuration updated successfully (live hub). Restart the hub ('webjjonku down' then 'webjjonku up') for tunnel changes to take effect.")
 			} else {
-				fmt.Fprintln(c.OutOrStdout(), "Configuration updated successfully (live hub).")
+				fmt.Fprintln(out, "Configuration updated successfully (live hub).")
 			}
-			return nil
+			return out.err
 		}
 		if !errors.Is(err, hub.ErrHubOffline) {
 			return err
@@ -103,7 +96,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 
 		cfg, loadErr := config.Load(cd)
 		if loadErr != nil {
-			cfg = config.Default()
+			return fmt.Errorf("cannot update configuration: %w. Fix the file and retry", loadErr)
 		}
 		if err := mutator(cfg); err != nil {
 			return err
@@ -115,13 +108,10 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 			return fmt.Errorf("save config: %w", err)
 		}
 		if flags.json {
-			out := map[string]any{"ok": true, "mode": "offline", "config": cfg}
-			data, _ := json.MarshalIndent(out, "", "  ")
-			fmt.Fprintln(c.OutOrStdout(), string(data))
-			return nil
+			return writeCLIJSON(out, map[string]any{"ok": true, "mode": "offline", "config": cfg})
 		}
-		fmt.Fprintln(c.OutOrStdout(), "Configuration updated successfully (offline).")
-		return nil
+		fmt.Fprintln(out, "Configuration updated successfully (offline).")
+		return out.err
 	}
 
 	addBool := func(name, desc string, buildPatch func(bool) hub.ConfigPatch, mutate func(*config.Config, bool)) {
@@ -215,7 +205,7 @@ func newConfigCmd(flags *cliFlags) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			var list []string
-			for _, part := range strings.Split(args[0], ",") {
+			for part := range strings.SplitSeq(args[0], ",") {
 				p := strings.TrimSpace(part)
 				if p != "" {
 					list = append(list, p)

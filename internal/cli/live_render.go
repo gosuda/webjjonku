@@ -35,7 +35,7 @@ const (
 
 var (
 	ansiEscapeRE      = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	numberedCodeRowRE = regexp.MustCompile(`^(\s*\d+)([:|])(.*)$`)
+	numberedCodeRowRE = regexp.MustCompile(`^(\s*\d+[:|])(.*)$`)
 )
 
 // liveRenderer renders real-time Hub HTTP, tool, and oh-my-pi style file diff
@@ -337,128 +337,180 @@ func (r *liveRenderer) renderLiveEntriesLocked(entries []hub.LiveEntry, indent s
 	}
 }
 
+type cardHeader struct {
+	r          *liveRenderer
+	styled     strings.Builder
+	plainRunes int
+}
+
+func (h *cardHeader) add(code, text string) {
+	h.styled.WriteString(h.r.paint(code, text))
+	h.plainRunes += utf8.RuneCountInString(text)
+}
+
+func (h *cardHeader) writeLocked() {
+	const start = "╭─ "
+	plainRunes := utf8.RuneCountInString(start) + h.plainRunes
+	pad := max(diffCardMinRuleWidth-plainRunes-1, 3)
+	fmt.Fprintf(h.r.out, "%s%s %s\n", h.r.paint(ansiDim, start), h.styled.String(), h.r.paint(ansiDim, strings.Repeat("─", pad)))
+}
+
+func (h *cardHeader) addDiffTagAndCounts(fd hashline.FileDiff) {
+	switch {
+	case fd.Removed:
+		tagPart := " [deleted]"
+		if fd.OldTag != "" {
+			tagPart = fmt.Sprintf(" [deleted #%s]", fd.OldTag)
+		}
+		h.add(ansiRed, tagPart)
+	case fd.Created:
+		tagPart := " [new]"
+		if fd.NewTag != "" {
+			tagPart = fmt.Sprintf(" [new #%s]", fd.NewTag)
+		}
+		h.add(ansiGreen, tagPart)
+	case fd.OldTag != "" && fd.NewTag != "" && fd.OldTag != fd.NewTag:
+		h.add(ansiYellow, fmt.Sprintf(" [#%s -> #%s]", fd.OldTag, fd.NewTag))
+	case fd.NewTag != "":
+		h.add(ansiYellow, fmt.Sprintf(" [#%s]", fd.NewTag))
+	}
+
+	if fd.Added > 0 || fd.Deleted > 0 {
+		h.add("", " ")
+		h.add(ansiDim, "(")
+		if fd.Added > 0 {
+			h.add(ansiGreen, "+"+strconv.Itoa(fd.Added))
+		}
+		if fd.Added > 0 && fd.Deleted > 0 {
+			h.add("", " ")
+		}
+		if fd.Deleted > 0 {
+			h.add(ansiRed, "-"+strconv.Itoa(fd.Deleted))
+		}
+		h.add(ansiDim, ")")
+	}
+}
+
+func (r *liveRenderer) writeCardRowLocked(bar, gutter, tone, text string) {
+	styled := r.paint(tone, text)
+	if gutter != "" {
+		fmt.Fprintln(r.out, bar, r.paint(ansiDim, gutter), styled)
+		return
+	}
+	fmt.Fprintln(r.out, bar, styled)
+}
+
+func hasAnyPrefix(s string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *liveRenderer) styledBodyLine(kind, raw string) (tone, text string) {
+	text = raw
+	if !r.color {
+		return "", text
+	}
+	switch kind {
+	case "code":
+		if m := numberedCodeRowRE.FindStringSubmatch(raw); m != nil {
+			text = r.paint(ansiDim, m[1]) + m[2]
+		}
+	case "diff":
+		switch {
+		case hasAnyPrefix(raw, "diff --git ", "+++ ", "--- "):
+			tone = ansiBold + ansiCyan
+		case strings.HasPrefix(raw, "@@"):
+			tone = ansiMagenta
+		case strings.HasPrefix(raw, "+"):
+			tone = ansiGreen
+		case strings.HasPrefix(raw, "-"):
+			tone = ansiRed
+		default:
+			tone = ansiDim
+		}
+	case "tree":
+		if strings.HasSuffix(raw, "/") {
+			tone = ansiCyan
+		}
+	default:
+		tone = r.textBodyLineTone(kind, raw)
+	}
+	return tone, text
+}
+
+func (r *liveRenderer) textBodyLineTone(kind, raw string) string {
+	switch kind {
+	case "exec":
+		switch raw {
+		case "(no output)", "(no new output)", "---":
+			return ansiDim
+		}
+		if strings.HasPrefix(raw, "$ ") {
+			return ansiBold + ansiCyan
+		}
+	case "error":
+		switch {
+		case strings.Contains(raw, "REJECTED") || hasAnyPrefix(raw, "tag mismatch", "unseen ", "Syntax error"):
+			return ansiRed
+		case strings.HasPrefix(raw, "Hint:"):
+			return ansiYellow
+		case raw == "...":
+			return ansiDim
+		}
+	default:
+		if strings.HasPrefix(raw, "#") {
+			return ansiBold + ansiCyan
+		}
+	}
+	return ""
+}
+
 func (r *liveRenderer) renderLiveBodyLocked(body *hub.LiveBody) {
 	if body == nil {
 		return
 	}
 
-	var plainHeader strings.Builder
-	var styledHeader strings.Builder
-	plainHeader.WriteString("╭─ ")
-	styledHeader.WriteString(r.paint(ansiDim, "╭─ "))
-
-	relTitlePath := ""
-	if body.TitlePath != "" {
-		relTitlePath = formatRelativePath(r.baseDir, body.TitlePath)
+	header := cardHeader{r: r}
+	title := sanitizeTerminalText(body.Title)
+	if rel := formatRelativePath(r.baseDir, body.TitlePath); rel != "" {
+		if title != "" {
+			header.add(ansiBold, title)
+			header.add("", " ")
+		}
+		title = rel
 	}
-	titleText := sanitizeTerminalText(body.Title)
-	titleExtra := sanitizeTerminalText(body.TitleExtra)
-
-	switch {
-	case titleText != "" && relTitlePath != "":
-		plainHeader.WriteString(titleText + " " + relTitlePath)
-		styledHeader.WriteString(r.paint(ansiBold, titleText))
-		styledHeader.WriteByte(' ')
-		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, relTitlePath))
-	case relTitlePath != "":
-		plainHeader.WriteString(relTitlePath)
-		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, relTitlePath))
-	case titleText != "":
-		plainHeader.WriteString(titleText)
-		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, titleText))
-	default:
-		plainHeader.WriteString("output")
-		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, "output"))
+	if title == "" {
+		title = "output"
 	}
-
-	if titleExtra != "" {
-		plainHeader.WriteString(titleExtra)
-		styledHeader.WriteString(r.paint(ansiDim, titleExtra))
+	header.add(ansiBold+ansiCyan, title)
+	if extra := sanitizeTerminalText(body.TitleExtra); extra != "" {
+		header.add(ansiDim, extra)
 	}
-
 	if body.Badge != "" {
-		badgeClean := sanitizeTerminalText(body.Badge)
-		badgePart := " [" + badgeClean + "]"
-		plainHeader.WriteString(badgePart)
 		badgeTone := r.toneColor(body.BadgeTone)
 		if badgeTone == "" {
 			badgeTone = ansiYellow
 		}
-		styledHeader.WriteString(r.paint(badgeTone, badgePart))
+		header.add(badgeTone, " ["+sanitizeTerminalText(body.Badge)+"]")
 	}
-
-	rulePad := diffCardMinRuleWidth - utf8.RuneCountInString(plainHeader.String()) - 1
-	if rulePad < 3 {
-		rulePad = 3
-	}
-	fmt.Fprintf(r.out, "%s %s\n", styledHeader.String(), r.paint(ansiDim, strings.Repeat("─", rulePad)))
+	header.writeLocked()
 
 	lines := body.Lines
-	total := body.TotalLines
-	if total < len(lines) {
-		total = len(lines)
-	}
+	total := max(body.TotalLines, len(lines))
 	showCount := len(lines)
 	if !r.verbose && showCount > defaultLiveBodyMaxLines {
 		showCount = defaultLiveBodyMaxLines
 	}
 
 	bar := r.paint(ansiDim, "│")
-	for i := 0; i < showCount; i++ {
-		raw := sanitizeTerminalText(lines[i])
-		switch body.Kind {
-		case "code":
-			if m := numberedCodeRowRE.FindStringSubmatch(raw); len(m) == 4 {
-				fmt.Fprintf(r.out, "%s %s%s\n", bar, r.paint(ansiDim, m[1]+m[2]), m[3])
-			} else {
-				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
-			}
-		case "diff":
-			switch {
-			case strings.HasPrefix(raw, "diff --git "), strings.HasPrefix(raw, "+++ "), strings.HasPrefix(raw, "--- "):
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiBold+ansiCyan, raw))
-			case strings.HasPrefix(raw, "@@"):
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiMagenta, raw))
-			case strings.HasPrefix(raw, "+"):
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiGreen, raw))
-			case strings.HasPrefix(raw, "-"):
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiRed, raw))
-			default:
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, raw))
-			}
-		case "tree":
-			if strings.HasSuffix(raw, "/") {
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiCyan, raw))
-			} else {
-				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
-			}
-		case "exec":
-			switch {
-			case raw == "(no output)" || raw == "(no new output)" || raw == "---":
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, raw))
-			case strings.HasPrefix(raw, "$ "):
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiBold+ansiCyan, raw))
-			default:
-				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
-			}
-		case "error":
-			switch {
-			case strings.Contains(raw, "REJECTED") || strings.HasPrefix(raw, "tag mismatch") || strings.HasPrefix(raw, "unseen ") || strings.HasPrefix(raw, "Syntax error"):
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiRed, raw))
-			case strings.HasPrefix(raw, "Hint:"):
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiYellow, raw))
-			case raw == "...":
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, raw))
-			default:
-				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
-			}
-		default:
-			if strings.HasPrefix(raw, "#") {
-				fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiBold+ansiCyan, raw))
-			} else {
-				fmt.Fprintf(r.out, "%s %s\n", bar, raw)
-			}
-		}
+	for _, line := range lines[:showCount] {
+		raw := sanitizeTerminalText(line)
+		tone, text := r.styledBodyLine(body.Kind, raw)
+		r.writeCardRowLocked(bar, "", tone, text)
 	}
 
 	if omitted := total - showCount; omitted > 0 {
@@ -466,7 +518,7 @@ func (r *liveRenderer) renderLiveBodyLocked(body *hub.LiveBody) {
 		if !r.verbose && len(lines) > showCount {
 			hint = fmt.Sprintf("... (+%d more lines; pass -v for full output)", omitted)
 		}
-		fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, hint))
+		r.writeCardRowLocked(bar, "", ansiDim, hint)
 	}
 
 	fmt.Fprintf(r.out, "%s\n", r.paint(ansiDim, "╰"+strings.Repeat("─", diffCardMinRuleWidth)))
@@ -497,135 +549,65 @@ func (r *liveRenderer) renderFileDiffLocked(fd hashline.FileDiff, diagnostics []
 		rel = fd.RelPath
 	}
 
-	var plainHeader strings.Builder
-	var styledHeader strings.Builder
-	plainHeader.WriteString("╭─ ")
-	plainHeader.WriteString(rel)
-	styledHeader.WriteString(r.paint(ansiDim, "╭─ "))
-	styledHeader.WriteString(r.paint(ansiBold+ansiCyan, rel))
-
+	header := cardHeader{r: r}
+	header.add(ansiBold+ansiCyan, rel)
 	if fd.MoveAbsPath != "" {
-		moveRel := formatRelativePath(r.baseDir, fd.MoveAbsPath)
-		plainHeader.WriteString(" -> ")
-		plainHeader.WriteString(moveRel)
-		styledHeader.WriteString(r.paint(ansiDim, " -> "))
-		styledHeader.WriteString(r.paint(ansiBold+ansiCyan, moveRel))
+		header.add(ansiDim, " -> ")
+		header.add(ansiBold+ansiCyan, formatRelativePath(r.baseDir, fd.MoveAbsPath))
 	}
 
-	switch {
-	case fd.Removed:
-		tagPart := " [deleted]"
-		if fd.OldTag != "" {
-			tagPart = fmt.Sprintf(" [deleted #%s]", fd.OldTag)
-		}
-		plainHeader.WriteString(tagPart)
-		styledHeader.WriteString(r.paint(ansiRed, tagPart))
-	case fd.Created:
-		tagPart := " [new]"
-		if fd.NewTag != "" {
-			tagPart = fmt.Sprintf(" [new #%s]", fd.NewTag)
-		}
-		plainHeader.WriteString(tagPart)
-		styledHeader.WriteString(r.paint(ansiGreen, tagPart))
-	case fd.OldTag != "" && fd.NewTag != "" && fd.OldTag != fd.NewTag:
-		tagPart := fmt.Sprintf(" [#%s -> #%s]", fd.OldTag, fd.NewTag)
-		plainHeader.WriteString(tagPart)
-		styledHeader.WriteString(r.paint(ansiYellow, tagPart))
-	case fd.NewTag != "":
-		tagPart := fmt.Sprintf(" [#%s]", fd.NewTag)
-		plainHeader.WriteString(tagPart)
-		styledHeader.WriteString(r.paint(ansiYellow, tagPart))
-	}
+	header.addDiffTagAndCounts(fd)
+	header.writeLocked()
 
-	deltaPlain, deltaStyled := r.formatCardDelta(fd.Added, fd.Deleted)
-	if deltaPlain != "" {
-		plainHeader.WriteByte(' ')
-		plainHeader.WriteString(deltaPlain)
-		styledHeader.WriteByte(' ')
-		styledHeader.WriteString(deltaStyled)
-	}
-
-	rulePad := diffCardMinRuleWidth - utf8.RuneCountInString(plainHeader.String()) - 1
-	if rulePad < 3 {
-		rulePad = 3
-	}
-	fmt.Fprintf(r.out, "%s %s\n", styledHeader.String(), r.paint(ansiDim, strings.Repeat("─", rulePad)))
-
-	gutterWidth := maxDiffLineDigits(fd.Hunks)
-	if gutterWidth < 4 {
-		gutterWidth = 4
-	}
+	gutterWidth := max(maxDiffLineDigits(fd.Hunks), 4)
 
 	bar := r.paint(ansiDim, "│")
 	for hi, h := range fd.Hunks {
 		if hi > 0 {
-			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, strings.Repeat(" ", gutterWidth)+" ..."))
+			r.writeCardRowLocked(bar, "", ansiDim, strings.Repeat(" ", gutterWidth)+" ...")
 		}
 		if h.Context != "" || len(fd.Hunks) > 1 {
 			hunkHdr := fmt.Sprintf("@@ %d", h.StartLine)
 			if h.Context != "" {
 				hunkHdr += " · " + sanitizeTerminalText(h.Context)
 			}
-			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiMagenta, hunkHdr))
+			r.writeCardRowLocked(bar, "", ansiMagenta, hunkHdr)
 		}
 		for _, ln := range h.Lines {
-			num := ln.NewLine
-			if ln.Kind == hashline.DiffDelete {
-				num = ln.OldLine
-			}
-			numStr := fmt.Sprintf("%*d", gutterWidth, num)
-			cleanText := sanitizeTerminalText(ln.Text)
+			num, tone, sign := ln.NewLine, ansiDim, "  "
 			switch ln.Kind {
 			case hashline.DiffDelete:
-				fmt.Fprintf(r.out, "%s %s %s\n", bar, r.paint(ansiDim, numStr), r.paint(ansiRed, "- "+cleanText))
+				num, tone, sign = ln.OldLine, ansiRed, "- "
 			case hashline.DiffInsert:
-				fmt.Fprintf(r.out, "%s %s %s\n", bar, r.paint(ansiDim, numStr), r.paint(ansiGreen, "+ "+cleanText))
-			default:
-				fmt.Fprintf(r.out, "%s %s %s\n", bar, r.paint(ansiDim, numStr), r.paint(ansiDim, "  "+cleanText))
+				tone, sign = ansiGreen, "+ "
 			}
+			gutter := fmt.Sprintf("%*d", gutterWidth, num)
+			r.writeCardRowLocked(bar, gutter, tone, sign+sanitizeTerminalText(ln.Text))
 		}
 	}
 
 	if fd.Truncated > 0 {
 		msg := fmt.Sprintf("%s ... (+%d more lines)", strings.Repeat(" ", gutterWidth), fd.Truncated)
-		fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, msg))
+		r.writeCardRowLocked(bar, "", ansiDim, msg)
 	}
 
 	if len(diagnostics) > 0 {
 		show := min(len(diagnostics), maxLiveDiagLines)
-		for i := 0; i < show; i++ {
+		for i := range show {
 			diagText := sanitizeTerminalText(diagnostics[i])
-			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiYellow, "! "+diagText))
+			r.writeCardRowLocked(bar, "", ansiYellow, "! "+diagText)
 		}
 		if len(diagnostics) > show {
 			more := fmt.Sprintf("... (+%d more diagnostics)", len(diagnostics)-show)
-			fmt.Fprintf(r.out, "%s %s\n", bar, r.paint(ansiDim, more))
+			r.writeCardRowLocked(bar, "", ansiDim, more)
 		}
 		footer := fmt.Sprintf("╰─ lsp: %d diagnostic(s) ", len(diagnostics))
-		footPad := diffCardMinRuleWidth - utf8.RuneCountInString(footer)
-		if footPad < 3 {
-			footPad = 3
-		}
+		footPad := max(diffCardMinRuleWidth-utf8.RuneCountInString(footer), 3)
 		fmt.Fprintf(r.out, "%s%s\n", r.paint(ansiYellow, footer), r.paint(ansiDim, strings.Repeat("─", footPad)))
 		return
 	}
 
 	fmt.Fprintf(r.out, "%s\n", r.paint(ansiDim, "╰"+strings.Repeat("─", diffCardMinRuleWidth)))
-}
-
-func (r *liveRenderer) formatCardDelta(added, deleted int) (plain, styled string) {
-	switch {
-	case added > 0 && deleted > 0:
-		plain = fmt.Sprintf("(+%d -%d)", added, deleted)
-		styled = r.paint(ansiDim, "(") + r.paint(ansiGreen, fmt.Sprintf("+%d", added)) + " " + r.paint(ansiRed, fmt.Sprintf("-%d", deleted)) + r.paint(ansiDim, ")")
-	case added > 0:
-		plain = fmt.Sprintf("(+%d)", added)
-		styled = r.paint(ansiDim, "(") + r.paint(ansiGreen, fmt.Sprintf("+%d", added)) + r.paint(ansiDim, ")")
-	case deleted > 0:
-		plain = fmt.Sprintf("(-%d)", deleted)
-		styled = r.paint(ansiDim, "(") + r.paint(ansiRed, fmt.Sprintf("-%d", deleted)) + r.paint(ansiDim, ")")
-	}
-	return plain, styled
 }
 
 func (r *liveRenderer) paint(code, text string) string {

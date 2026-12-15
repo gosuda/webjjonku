@@ -872,39 +872,73 @@ func renderConsentHTML(w http.ResponseWriter, status int, profile, clientLabel, 
 
 	errBlock := ""
 	if errMsg != "" {
-		errBlock = `<p class="err">` + html.EscapeString(errMsg) + `</p>`
+		errBlock = `<p class="err" role="alert">` + html.EscapeString(errMsg) + ` Check the profile and try again.</p>`
 	}
-	page := fmt.Sprintf(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Authorize WebJjonku</title>
-<style>
-body{font-family:system-ui,sans-serif;max-width:420px;margin:48px auto;padding:0 16px;color:#111}
-.card{border:1px solid #ddd;border-radius:10px;padding:24px}
-input{width:100%%;box-sizing:border-box;padding:10px;margin:10px 0 16px;font-family:monospace}
-.row{display:flex;gap:10px}
-button{flex:1;padding:10px;border-radius:6px;border:1px solid #222;cursor:pointer}
-.approve{background:#111;color:#fff}.deny{background:#fff;color:#111}
-.err{color:#b00020;font-weight:600}
-</style></head><body><div class="card">
-<h2>WebJjonku MCP Authorization</h2>
-<p>Profile: <strong>%s</strong><br>Client: <strong>%s</strong></p>
-%s
-<form method="POST" action="%s">
-<input type="hidden" name="csrf_token" value="%s">
-<label for="key">Approval Key (printed by <code>webjjonku up</code>)</label>
-<input id="key" name="approval_key" type="password" autocomplete="off" required>
-<div class="row">
-<button class="approve" type="submit" name="action" value="approve">Approve</button>
-<button class="deny" type="submit" name="action" value="deny" formnovalidate>Deny</button>
-</div></form></div></body></html>`,
-		html.EscapeString(profile),
+	_, _ = fmt.Fprintf(w, consentPageHTML,
 		html.EscapeString(clientLabel),
-		errBlock,
+		html.EscapeString(profile),
 		html.EscapeString(actionPath),
 		html.EscapeString(csrfToken),
+		errBlock,
+		errMsg != "",
 	)
-	_, _ = w.Write([]byte(page))
 }
+
+const consentPageHTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authorize WebJjonku</title>
+<style>
+:root{--ink:#111;--paper:#fff;--rule:#ddd;--error:#b00020;--space:.5rem;--radius:.5rem}
+*{box-sizing:border-box}
+body{margin:0;padding:clamp(1rem,8vh,4rem) 1rem;font:1rem/1.5 "Segoe UI",Helvetica,Arial,sans-serif;color:var(--ink);background:var(--paper)}
+main{max-width:28rem;margin:auto;overflow-wrap:anywhere}
+h1{font-size:1.75rem;line-height:1.15;letter-spacing:-.025em;margin:var(--space) 0 1rem}
+p,dl,dd{margin:0}
+.brand{font-weight:700;font-size:.875rem}
+dl{display:grid;grid-template-columns:auto 1fr;gap:var(--space) 1rem;padding:1rem 0;border-block:1px solid var(--rule);margin:1.5rem 0}
+dd{font-weight:600;min-width:0}
+label{display:block;font-weight:600}
+#key-help{margin:var(--space) 0;font-size:.9375rem}
+.err{margin-top:var(--space);color:var(--error);font-weight:600}
+code{white-space:nowrap;font-size:.875em}
+input,button{min-height:2.75rem;border:1px solid var(--ink);border-radius:var(--radius);padding:.75rem;font:inherit;background:var(--paper);color:var(--ink)}
+input{width:100%%;min-width:0}
+input[aria-invalid=true]{border:2px solid var(--error)}
+.row{display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1.5rem}
+button{flex:1 1 6rem;cursor:pointer;font-weight:600}
+.approve{background:var(--ink);color:var(--paper)}
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+@media (hover:hover){button:hover{text-decoration:underline;text-underline-offset:.2em}}
+</style>
+</head>
+<body>
+<main>
+<p class="brand">WebJjonku &middot; MCP</p>
+<h1>Allow workspace access?</h1>
+<p>This client will be able to use the tools enabled for this profile. If you don&rsquo;t recognize it, choose Deny.</p>
+<dl>
+<dt>Client</dt><dd>%s</dd>
+<dt>Profile</dt><dd>%s</dd>
+</dl>
+<form method="POST" action="%s">
+<input type="hidden" name="csrf_token" value="%s">
+<label for="key">Approval key</label>
+<div id="key-help">
+<p>Copy the OAuth key from the terminal running <code>webjjonku up</code> for this profile.</p>
+%s
+</div>
+<input id="key" name="approval_key" type="password" autocomplete="off" required aria-describedby="key-help" aria-invalid="%t">
+<div class="row">
+<button class="approve" type="submit" name="action" value="approve">Approve</button>
+<button type="submit" name="action" value="deny" formnovalidate>Deny</button>
+</div>
+</form>
+</main>
+</body>
+</html>`
 
 func writeOAuthJSON(w http.ResponseWriter, status int, v any) {
 	data, err := json.Marshal(v)

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -142,7 +143,7 @@ func newTestHarness(t *testing.T, withGit bool) *testHarness {
 		Artifacts:   func() *artifact.Store { return h.artifacts },
 		Guard:       guard,
 		SnapCompact: snapEng,
-		SnapDir:     func() string { return h.snapDir },
+		SnapDir:     func(string) string { return h.snapDir },
 		Now:         func() time.Time { return fixedNow },
 	}
 
@@ -336,7 +337,6 @@ func TestWorkspaceToolsEndToEnd(t *testing.T) {
 		t.Fatalf("write go.mod: %v", err)
 	}
 
-	// get_environment
 	envOut := h.call("get_environment", nil)
 	if envOut.IsError {
 		t.Fatalf("get_environment failed: %s", envOut.Text)
@@ -347,13 +347,11 @@ func TestWorkspaceToolsEndToEnd(t *testing.T) {
 		}
 	}
 
-	// get_project_doc
 	docOut := h.call("get_project_doc", nil)
 	if docOut.IsError || !strings.Contains(docOut.Text, "Rule 1: Always verify tests.") || !strings.Contains(docOut.Text, "--- project-doc ---") {
 		t.Fatalf("unexpected get_project_doc output: isErr=%v text=%s", docOut.IsError, docOut.Text)
 	}
 
-	// list_projects with query
 	listOut := h.call("list_projects", map[string]any{"query": "subapp", "limit": 10})
 	if listOut.IsError || !strings.Contains(listOut.Text, "subapp") || !strings.Contains(listOut.Text, "example.com/subapp") {
 		t.Fatalf("unexpected list_projects output: isErr=%v text=%s", listOut.IsError, listOut.Text)
@@ -383,6 +381,47 @@ func TestWorkspaceToolsEndToEnd(t *testing.T) {
 	for _, want := range []string{"## Environment", "## Skills", "--- project-doc ---", "Rule 1: Always verify tests."} {
 		if !strings.Contains(briefOut.Text, want) {
 			t.Errorf("get_agent_brief missing %q", want)
+		}
+	}
+}
+
+func TestGlobBoundsOversizedRequests(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, false)
+	for i := range 501 {
+		if err := os.WriteFile(filepath.Join(h.repo, strconv.Itoa(i)+".log"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := h.call("glob", map[string]any{"pattern": "*.log", "limit": 501})
+	if got.IsError || !strings.Contains(got.Text, "1 more matches omitted") {
+		t.Fatalf("expected one omitted match beyond the public limit: %s", got.Text)
+	}
+}
+
+func TestGrepArgumentBoundary(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, false)
+	if err := os.WriteFile(filepath.Join(h.repo, "match.txt"), []byte("webjjonku\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := h.call("grep", map[string]any{
+		"pattern":      "WEBJJONKU",
+		"path":         ".",
+		"include_glob": "*.txt",
+		"context":      0,
+		"ignore_case":  true,
+		"files_only":   true,
+		"skip":         0,
+		"max_results":  1,
+	})
+	if got.IsError || !strings.Contains(got.Text, "match.txt") {
+		t.Fatalf("grep with supported arguments failed: %s", got.Text)
+	}
+	for _, extra := range []string{"max_bytes", "undocumented"} {
+		res := h.call("grep", map[string]any{"pattern": "webjjonku", extra: 1})
+		if !res.IsError || !strings.Contains(res.Text, extra) {
+			t.Errorf("grep accepted an unsupported argument %q: %s", extra, res.Text)
 		}
 	}
 }
@@ -436,7 +475,7 @@ func TestFSToolsConfinementAndHashlineEdit(t *testing.T) {
 		t.Fatalf("expected write_file to .git/config to fail when allowShell=false")
 	}
 	// Verify confinedFileIO also enforces CheckWriteAllowed on WriteFileAtomic/RemoveFile/RenameFile
-	fio := newConfinedFileIO(h.ws, false)
+	fio := newConfinedFileIOFor(h.ws, chatctx.DefaultID, false)
 	if err := fio.WriteFileAtomic(".git/hooks/pre-commit", []byte("#!/bin/sh\n")); err == nil {
 		t.Errorf("confinedFileIO.WriteFileAtomic should block .git/hooks under allowShell=false")
 	}
@@ -538,6 +577,41 @@ func TestFSToolsConfinementAndHashlineEdit(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(h.repo, "src", "moved.go")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected src/moved.go to be removed, stat err=%v", err)
+	}
+}
+
+func TestLSPPartialWriteRefreshesOnlySurvivingFiles(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, false)
+	const chat = "c_partialedit1"
+	ctx := chatctx.WithID(t.Context(), chat)
+	path := filepath.Join(h.repo, "edited.go")
+	missing := filepath.Join(h.repo, "missing.go")
+	before := h.edits.RecordSnapshotFor(chat, path, "package old\n", nil)
+	const current = "package current\n"
+	if err := os.WriteFile(path, []byte(current), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalidated := make(map[string]bool)
+	h.deps.InvalidateReadCache = func(path string) { invalidated[path] = true }
+	meta := LSPLiveMeta{RootPath: h.repo, Applied: []string{"edited.go", "missing.go"}}
+	out := ToolOutcome{IsError: true, Text: "rollback failed", LiveMeta: meta}
+	recordLSPWrites(ctx, h.deps, meta, &out)
+	if !invalidated[path] || !invalidated[missing] || len(invalidated) != 2 {
+		t.Fatalf("stale read cache after partial write: %v", invalidated)
+	}
+	if len(out.ModifiedFiles) != 1 || out.ModifiedFiles[0].Content != current || len(out.Warnings) != 1 {
+		t.Fatalf("expected the surviving content and a missing-file warning: %+v", out)
+	}
+	if len(out.Diffs) != 1 || out.Diffs[0].OldTag != before || out.Diffs[0].NewTag != hashline.FileHash(current) {
+		t.Fatalf("diff should describe what is on disk: %+v", out.Diffs)
+	}
+	snap, ok := h.edits.ByHashFor(chat, path, hashline.FileHash(current))
+	if !ok || snap.SeenLines == nil {
+		t.Fatal("a failed edit must retain a restricted snapshot")
+	}
+	if _, seen := snap.SeenLines[1]; seen {
+		t.Fatal("an undisplayed line became editable after a failed edit")
 	}
 }
 
@@ -686,7 +760,6 @@ func TestGitToolsEndToEnd(t *testing.T) {
 		t.Fatalf("show_diff (advance=true, include_patch=false) failed: isErr=%v text=%s", diff2.IsError, diff2.Text)
 	}
 
-	// git_commit
 	commitOut := h.call("git_commit", map[string]any{
 		"message": "add notes",
 		"paths":   []string{"notes.txt"},
@@ -868,8 +941,8 @@ func TestMediaToolsEndToEnd(t *testing.T) {
 
 	// 2. view_image with real PNG resized to max_dim=128
 	img := image.NewRGBA(image.Rect(0, 0, 256, 128))
-	for y := 0; y < 128; y++ {
-		for x := 0; x < 256; x++ {
+	for y := range 128 {
+		for x := range 256 {
 			img.Set(x, y, color.RGBA{R: 40, G: 120, B: 200, A: 255})
 		}
 	}
@@ -895,7 +968,7 @@ func TestMediaToolsEndToEnd(t *testing.T) {
 	// 3. pack_to_frames across all 4 source kinds (file, artifact, diff, handoff)
 	// Generate enough text (> 3000 tokens) so snapcompact renders frames instead of skipping.
 	var bigContent strings.Builder
-	for i := 0; i < 450; i++ {
+	for range 450 {
 		bigContent.WriteString("func exampleFunctionNumber")
 		bigContent.WriteString(strings.Repeat("AlphaBeta", 4))
 		bigContent.WriteString("() { /* implementation detail */ }\n")

@@ -28,10 +28,10 @@ const (
 	maxAuditSummaryRunes = 160
 )
 
-var callIDCounter uint64
+var callIDCounter atomic.Uint64
 
 func generateCallID() string {
-	id := atomic.AddUint64(&callIDCounter, 1)
+	id := callIDCounter.Add(1)
 	return fmt.Sprintf("call-%d", id)
 }
 
@@ -301,16 +301,13 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			Error:      errField,
 			DurationMs: durationMs,
 		}
-		if r.auditLogger != nil {
-			r.auditLogger.Record(ev)
-			if auditErr := r.auditLogger.LastError(); auditErr != nil {
-				r.recordAuditErrorOnce(auditErr)
-			}
+		live := liveEventBuilder{
+			runtime:       r,
+			shieldSecrets: cfg.ShieldSecrets,
+			args:          parsedArgs,
+			outcome:       &outcome,
 		}
-		r.emitSSE("audit", ev)
-
-		liveEv := buildToolLiveEvent(r, nowUTC, callID, loggedChatID, def.Name, status, durationMs, activeRoot, parsedArgs, outcome, diagLines, errField, cfg.ShieldSecrets)
-		r.emitSSE("tool_live", liveEv)
+		live.emitAuditAndLive(ev, diagLines)
 
 		return &mcp.CallToolResult{
 			Content:           contentList,
@@ -318,6 +315,25 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			StructuredContent: outcome.Structured,
 		}, nil
 	}
+}
+
+func (ev *liveEventBuilder) emitAuditAndLive(event audit.Event, diagLines []string) {
+	if ev.runtime.auditLogger != nil {
+		ev.runtime.auditLogger.Record(event)
+		if auditErr := ev.runtime.auditLogger.LastError(); auditErr != nil {
+			ev.runtime.recordAuditErrorOnce(auditErr)
+		}
+	}
+	ev.runtime.emitSSE("audit", event)
+
+	ev.Time = event.Timestamp
+	ev.CallID = event.CallID
+	ev.ChatID = event.ChatID
+	ev.Tool = event.Tool
+	ev.Status = event.Status
+	ev.DurationMs = event.DurationMs
+	ev.Workspace = event.Workspace
+	ev.runtime.emitSSE("tool_live", ev.render(event.Error, diagLines))
 }
 
 func extractChatID(rawArgs json.RawMessage) (chatID string, explicit bool, stripped json.RawMessage, err error) {
@@ -383,17 +399,14 @@ func isSuccessfulMutation(toolName string, outcome tools.ToolOutcome) bool {
 		// Aborted or no-op edit calls did not mutate workspace state.
 		return len(outcome.ModifiedFiles) > 0 || len(outcome.Diffs) > 0
 	case "exec_command", "write_stdin":
-		switch res := outcome.Structured.(type) {
+		var res *execmgr.ExecResult
+		switch value := outcome.Structured.(type) {
 		case execmgr.ExecResult:
-			if res.Exited && res.ExitCode != nil && *res.ExitCode != 0 {
-				return false
-			}
+			res = &value
 		case *execmgr.ExecResult:
-			if res != nil && res.Exited && res.ExitCode != nil && *res.ExitCode != 0 {
-				return false
-			}
+			res = value
 		}
-		return true
+		return res == nil || !res.Exited || res.ExitCode == nil || *res.ExitCode == 0
 	default:
 		return true
 	}

@@ -1,10 +1,13 @@
 package cli
 
 import (
-	"encoding/json"
+	"bufio"
+	"cmp"
 	"fmt"
+	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -24,7 +27,7 @@ func newFailuresCmd(flags *cliFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			w := c.OutOrStdout()
+			w := &cliOutput{w: c.OutOrStdout()}
 
 			if len(args) == 1 {
 				rec, err := failure.LoadByID(configDir, strings.TrimSpace(args[0]))
@@ -32,61 +35,19 @@ func newFailuresCmd(flags *cliFlags) *cobra.Command {
 					return err
 				}
 				if flags.json {
-					enc, _ := json.MarshalIndent(rec, "", "  ")
-					fmt.Fprintln(w, string(enc))
-					return nil
+					return writeCLIJSON(w, rec)
 				}
-				printFailureDetail(w, rec)
-				return nil
+				return printFailureDetail(w, rec)
 			}
 
-			var classFilter failure.Class
-			if strings.TrimSpace(classStr) != "" {
-				classFilter = failure.Class(strings.TrimSpace(classStr))
-				if !failure.ValidClass(classFilter) {
-					return fmt.Errorf("invalid failure class %q (valid: panic, tool_internal, relay, auth, runtime)", classStr)
-				}
-			}
-
-			records, err := failure.LoadRecords(configDir, limit, classFilter)
+			records, err := loadFailureList(configDir, limit, classStr)
 			if err != nil {
 				return err
 			}
 			if flags.json {
-				enc, _ := json.MarshalIndent(records, "", "  ")
-				fmt.Fprintln(w, string(enc))
-				return nil
+				return writeCLIJSON(w, records)
 			}
-			if len(records) == 0 {
-				fmt.Fprintln(w, "No product failures recorded.")
-				return nil
-			}
-			for _, rec := range records {
-				scope := rec.Component
-				if rec.Tool != "" {
-					scope = rec.Tool
-				}
-				if scope == "" {
-					scope = "-"
-				}
-				fp := rec.Fingerprint
-				if len(fp) > 12 {
-					fp = fp[:12]
-				}
-				errLine := strings.ReplaceAll(rec.Error, "\n", " ")
-				if len(errLine) > 100 {
-					errLine = errLine[:97] + "..."
-				}
-				fmt.Fprintf(w, "%s  %s  %-13s  %-14s  %s  %s\n",
-					rec.ID[:12],
-					rec.Time.Local().Format(time.RFC3339),
-					rec.Class,
-					scope,
-					fp,
-					errLine,
-				)
-			}
-			return nil
+			return printFailureList(w, records)
 		},
 	}
 
@@ -95,7 +56,44 @@ func newFailuresCmd(flags *cliFlags) *cobra.Command {
 	return cmd
 }
 
-func printFailureDetail(w interface{ Write([]byte) (int, error) }, rec failure.Record) {
+func loadFailureList(configDir string, limit int, classStr string) ([]failure.Record, error) {
+	class := failure.Class(strings.TrimSpace(classStr))
+	if class != "" && !failure.ValidClass(class) {
+		return nil, fmt.Errorf("invalid failure class %q (valid: panic, tool_internal, relay, auth, runtime)", classStr)
+	}
+	return failure.LoadRecords(configDir, limit, class)
+}
+
+func printFailureList(w io.Writer, records []failure.Record) error {
+	if len(records) == 0 {
+		_, err := fmt.Fprintln(w, "No product failures recorded.")
+		return err
+	}
+	for i := range records {
+		rec := &records[i]
+		scope := cmp.Or(rec.Tool, rec.Component, "-")
+		if _, err := fmt.Fprintf(w, "%s  %s\n  %s  %s  %.12s  %s\n",
+			rec.ID, rec.Time.Local().Format(time.RFC3339Nano),
+			rec.Class, failurePreview(scope, 20), rec.Fingerprint, failurePreview(rec.Error, 100),
+		); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintln(w, "\nOpen a record: webjjonku failures <id> (use the full ID in the first column)")
+	return err
+}
+
+func failurePreview(text string, limit int) string {
+	text = strings.ReplaceAll(text, "\r", " ")
+	text = strings.ReplaceAll(text, "\n", " ")
+	if len(text) > limit && utf8.RuneCountInString(text) > limit {
+		return fmt.Sprintf("%.*s...", limit-3, text)
+	}
+	return text
+}
+
+func printFailureDetail(out io.Writer, rec failure.Record) error {
+	w := bufio.NewWriter(out)
 	fmt.Fprintf(w, "ID:          %s\n", rec.ID)
 	fmt.Fprintf(w, "Time:        %s\n", rec.Time.Format(time.RFC3339Nano))
 	fmt.Fprintf(w, "Class:       %s\n", rec.Class)
@@ -126,4 +124,5 @@ func printFailureDetail(w interface{ Write([]byte) (int, error) }, rec failure.R
 			fmt.Fprintf(w, "  %s (%s:%d)\n", f.Function, f.File, f.Line)
 		}
 	}
+	return w.Flush()
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/workspace"
 )
 
 func initGitRepoForChatTest(t *testing.T, dir string, files map[string]string) {
@@ -395,6 +396,160 @@ func TestMultiChatContextIsolationAndPersistence(t *testing.T) {
 	}
 	if !strings.Contains(handoffTextA, `get_agent_brief(chat_id="`+chatA+`")`) {
 		t.Fatalf("chatA handoff ResumePrompt missing chat_id:\n%s", handoffTextA)
+	}
+}
+
+func TestSessionStoreRestoresChatWhenMountReturns(t *testing.T) {
+	t.Parallel()
+	ws, err := workspace.NewManager(nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ws.Close() }()
+	attach := func(root string) workspace.Mount {
+		t.Helper()
+		mt, err := ws.AttachMount(workspace.Mount{Root: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mt
+	}
+	a, b := attach(t.TempDir()), attach(t.TempDir())
+	store := NewSessionStore(t.TempDir(), nil, nil)
+	const (
+		selected = "c_000000000001"
+		cold     = "c_000000000002"
+		switched = "c_000000000003"
+		unsaved  = "c_000000000004"
+	)
+	for _, chat := range []string{selected, unsaved} {
+		if _, err := ws.SetActiveRootFor(t.Context(), chat, b.Root, false); err != nil {
+			t.Fatal(err)
+		}
+		ws.AckWorkspaceChangedFor(chat)
+	}
+	for _, chat := range []string{selected, cold, switched} {
+		store.SaveActiveRoot(chat, b.Root)
+	}
+	check := func(chat, want string, changed bool) {
+		t.Helper()
+		store.TouchAndHydrate(chat, ws)
+		res, err := ws.ResolvePathFor(chat, ".")
+		if err != nil || res.AbsPath != want {
+			t.Fatalf("%s resolved . to %q, %v; want %q", chat, res.AbsPath, err, want)
+		}
+		if got := ws.WorkspaceChangedFor(chat); got != changed {
+			t.Fatalf("%s changed = %v, want %v", chat, got, changed)
+		}
+	}
+	check(selected, b.Root, false)
+	if err := ws.DetachMount(b.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(selected, a.Root, true)
+	check(unsaved, a.Root, true)
+	ws.AckWorkspaceChangedFor(unsaved)
+	check(cold, a.Root, false)
+	check(switched, a.Root, false)
+	if _, err := ws.SetActiveRootFor(t.Context(), switched, a.Root, false); err != nil {
+		t.Fatal(err)
+	}
+	attach(b.Root)
+	check(selected, b.Root, true)
+	check(unsaved, b.Root, true)
+	check(cold, b.Root, false)
+	check(switched, a.Root, false)
+}
+
+func TestSessionStoreCachesAbsentButNotUnreadableSelection(t *testing.T) {
+	t.Parallel()
+	ws, err := workspace.NewManager([]string{t.TempDir(), t.TempDir()}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ws.Close() }()
+	store := NewSessionStore(t.TempDir(), nil, nil)
+	const absent, broken = "c_000000000001", "c_000000000002"
+	store.TouchAndHydrate(absent, ws)
+	if !ws.RefreshCachedChatRoot(absent) {
+		t.Fatal("missing session record should cache the default")
+	}
+	roots := ws.Roots()
+	store.SaveActiveRoot(broken, roots[1])
+	_, file, _ := store.sessionPaths(broken)
+	if err := os.WriteFile(file, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store.TouchAndHydrate(broken, ws)
+	if got := ws.ActiveRootFor(broken); got != roots[0] || ws.RefreshCachedChatRoot(broken) {
+		t.Fatalf("unreadable record was cached as a selection: root = %q", got)
+	}
+	store.SaveActiveRoot(broken, roots[1])
+	store.TouchAndHydrate(broken, ws)
+	if got := ws.ActiveRootFor(broken); got != roots[1] {
+		t.Fatalf("root after record repair = %q, want %q", got, roots[1])
+	}
+}
+
+func TestSessionStoreRetriesMissingChatDirectory(t *testing.T) {
+	t.Parallel()
+	ws, err := workspace.NewManager([]string{t.TempDir()}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ws.Close() }()
+	store := NewSessionStore(t.TempDir(), nil, nil)
+	const chat = "c_000000000001"
+	root := filepath.Join(ws.ActiveRoot(), "project")
+	store.SaveActiveRoot(chat, root)
+	store.TouchAndHydrate(chat, ws)
+	if got := ws.ActiveRootFor(chat); got != ws.ActiveRoot() || ws.RefreshCachedChatRoot(chat) {
+		t.Fatalf("missing directory was cached as a selection: root = %q", got)
+	}
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store.TouchAndHydrate(chat, ws)
+	if got := ws.ActiveRootFor(chat); got != root || ws.WorkspaceChangedFor(chat) {
+		t.Fatalf("restored root = %q, changed=%v; want %q, changed=false", got, ws.WorkspaceChangedFor(chat), root)
+	}
+}
+
+func TestSessionStoreRehydratesAfterWorkspaceOnlyEviction(t *testing.T) {
+	t.Parallel()
+	ws, err := workspace.NewManager([]string{t.TempDir(), t.TempDir()}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ws.Close() }()
+	store := NewSessionStore(t.TempDir(), nil, nil)
+	const chat = "c_000000000000"
+	roots := ws.Roots()
+	if _, err := ws.SetActiveRootFor(t.Context(), chat, roots[1], false); err != nil {
+		t.Fatal(err)
+	}
+	store.SaveActiveRoot(chat, roots[1])
+	ws.AckWorkspaceChangedFor(chat)
+	guard := store.GuardFor(chat)
+	for i := range workspace.MaxChatSessions {
+		other := "c_" + strconv.Itoa(100000000000+i)
+		if !ws.RestoreActiveRootFor(other, roots[0]) {
+			t.Fatalf("could not bind %s", other)
+		}
+	}
+	if got := ws.ActiveRootFor(chat); got != roots[0] || store.GuardFor(chat) != guard {
+		t.Fatalf("expected only the workspace override to be evicted, active root = %q", got)
+	}
+	store.TouchAndHydrate(chat, ws)
+	if got := ws.ActiveRootFor(chat); got != roots[1] || ws.WorkspaceChangedFor(chat) {
+		t.Fatalf("rehydrated root = %q, changed=%v; want %q, changed=false", got, ws.WorkspaceChangedFor(chat), roots[1])
+	}
+	if _, err := ws.SetActiveRootFor(t.Context(), chat, roots[0], false); err != nil {
+		t.Fatal(err)
+	}
+	store.TouchAndHydrate(chat, ws)
+	if got := ws.ActiveRootFor(chat); got != roots[0] || !ws.WorkspaceChangedFor(chat) {
+		t.Fatalf("newer switch lost: root = %q, changed=%v; want %q, changed=true", got, ws.WorkspaceChangedFor(chat), roots[0])
 	}
 }
 

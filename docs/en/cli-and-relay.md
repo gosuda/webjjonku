@@ -1,6 +1,6 @@
 # CLI and Relay reference
 
-This reference documents every v2 CLI subcommand, `config.json` schema and defaults, environment variables, and deploying the lightweight relay server with `Dockerfile.relay`.
+This reference documents the v2 CLI subcommands, `config.json` schema and defaults, environment variables, and deploying the relay server with `Dockerfile.relay`.
 
 ---
 
@@ -23,25 +23,41 @@ This reference documents every v2 CLI subcommand, `config.json` schema and defau
 | `webjjonku serve` | Run a persistent headless profile Hub in the foreground (`--root` pre-mounts directories) |
 | `webjjonku status` | Show live Hub status, mounted directories, and Magic Link / MCP URLs (or persisted offline URLs) |
 | `webjjonku down` | Gracefully stop the running Hub for the resolved profile |
-| `webjjonku rotate-link` | Rotate persisted Magic Link (`wjm_`), Bearer (`wjb_`), and OAuth approval (`wjk_`) keys (disabled while `staticKey` is pinned) |
-| `webjjonku revoke` | Revoke all issued OAuth 2.1 access and refresh tokens (live via Hub IPC or offline) |
-| `webjjonku config <subcmd>` | View or mutate profile settings (live via Hub IPC or offline atomic save) |
-| `webjjonku doctor` | Check runtime dependencies, config validity, profile resolution, and Hub liveness (`healthy` or `degraded`) |
-| `webjjonku relay` | Run the lightweight multi-profile WebSocket+Yamux relay server |
+| `webjjonku rotate-link` | Replace the generated Magic Link (`wjm_`), Bearer (`wjb_`), and OAuth approval (`wjk_`) keys. This does not revoke issued OAuth tokens |
+| `webjjonku revoke` | Revoke all OAuth access and refresh tokens for the profile without changing its keys |
+| `webjjonku config <subcmd>` | View or change profile settings through the running Hub or offline |
+| `webjjonku doctor` | Report local dependencies, config validity, profile resolution, and Hub state |
+| `webjjonku failures [id]` | List recent failures for the profile or inspect one record by ID |
+| `webjjonku license [module]` | Print embedded project, Go, and dependency licenses. `--list` (`-l`) lists components without license text. Alias: `licenses` |
+| `webjjonku relay` | Run the multi-profile WebSocket+Yamux relay server |
+
+The plain MCP URL requires authentication. The Magic Link contains its own key. Keep the entire link, Bearer key, OAuth approval key, and relay token out of shared logs and screenshots, including JSON and `config show` output. A pinned `auth.staticKey` replaces all three generated keys and blocks `rotate-link`. To return to generated keys, clear the pin with `webjjonku config set-key ""`, remove any `--key` or `WEBJJONKU_KEY` setting, and restart the Hub.
+
+### Diagnostics
+
+In `webjjonku doctor --json`, `status` is `healthy` when Git is on the local `PATH` and the profile config loads, otherwise `degraded`. Check `hub_running` separately. An offline Hub or a missing `rg` or language server does not change `status`.
+
+Run `webjjonku failures --json` to list the newest records first. Copy the full 32-digit hexadecimal `id` (not the fingerprint) into `webjjonku failures <id>` for details. The list accepts `--limit <n>` (default 25, maximum 100) and `--class <class>` (`panic`, `tool_internal`, `relay`, `auth`, or `runtime`).
 
 ### Hub startup flags (`up`, `serve`)
 
+When `up` attaches to an existing Hub, it does not restart or reconfigure it. Set the port and tunnel when you start the Hub.
+
 - `--name <alias>` (`up` only): Short workspace alias (defaults to directory basename).
 - `--foreground` (`up` only): Run the Hub in the current process instead of spawning a detached background Hub.
-- `--port <int>`: Local MCP HTTP port (default `3847`).
+- `--root <dir>` (`serve` only): Pre-mount a workspace. Repeat for multiple directories.
+- `--verbose` (`-v`): Include HTTP access logs for successful tool calls and health checks.
+- `--port <int>`: Omit to use the saved port (default `3847`). `--port=0` lets the OS assign a free port at startup. Check `webjjonku status` for the bound port. The saved `port` must be between 1 and 65535.
 - `--base-path <path>`: Reverse-proxy sub-path prefix (for example `/jjonku`).
 - `--public-url <url>`: External HTTPS base URL (for example `https://my.domain/jjonku/work`).
-- `--key <secret>`: Pin a static Magic Link / Bearer key (`>= 24` bytes; or use `WEBJJONKU_KEY`).
+- `--key <secret>`: Pin one key for Magic Link, Bearer, and OAuth approval (at least 24 bytes).
+- `--tunnel <spec>`: Select `portal`, `portal=https://s-h.day`, `relay=https://relay.example.com/jjonku`, or `off`. With a saved relay URL, `--tunnel relay` reuses it. Portal disables Magic Link.
 - `--relay <url>`: Outbound relay server URL (for example `https://relay.example.com/jjonku`).
 - `--relay-token <token>`: Shared relay token (or use `WEBJJONKU_RELAY_TOKEN`).
-- `--trust-proxy`: Trust `X-Forwarded-For` / `X-Real-IP` headers for rate limiting.
-- `--read-only`, `--no-shell`, `--no-push`, `--no-secret-shield`: Capability overrides.
-- `--keep-hub`: Keep the profile Hub running after all attached terminals disconnect.
+- `--trust-proxy`: Use forwarded client identity for rate limiting. Enable only when a trusted proxy handles all requests and strips or overwrites client-supplied identity headers such as `X-Forwarded-For` and `X-Real-IP`.
+- `--read-only`, `--no-shell`, `--no-push`: Restrict write tools, shell execution, and Git push, respectively. `--read-only` alone does not disable the shell.
+- `--no-secret-shield`: Disable secret masking in tool output. This does not restrict tool permissions.
+- `--keep-hub`: Keep the background Hub running after all attached terminals disconnect. `serve` already stays running.
 
 ### `webjjonku config` subcommands
 
@@ -51,12 +67,18 @@ This reference documents every v2 CLI subcommand, `config.json` schema and defau
 - `config set-key <secret>` (`""` clears pinned static key)
 - `config allowed-emails <email1,email2,...>` (`""` clears allowlist; supports exact emails and `*@domain`)
 - `config relay <url> [token]` (`""` clears relay config)
+- `config tunnel <portal|relay|off> [url]`: Select the provider, for example `webjjonku config tunnel portal` or `webjjonku config tunnel relay https://relay.example.com/jjonku`. Use `config tunnel off` to disable tunneling.
 - `config snap-mode <mcp_image|file_only>`
-- Boolean toggles: `read-only`, `shell`, `git-push`, `secret-shield`, `keep-awake`, `force-read-only`, `trust-proxy`
+- `config watchdog-reminder <true|false>`: Show or hide reminders for incomplete plans and commands that are still running. This does not schedule a watchdog.
+- Other toggles use `config <name> <true|false>`: `read-only`, `shell`, `git-push`, `secret-shield`, `keep-awake`, `force-read-only`, `trust-proxy`. `force-read-only` changes tool annotations, not write permissions.
+
+After `config tunnel` or `config relay`, restart a running Hub for the same profile with `webjjonku down` followed by `webjjonku up` or `webjjonku serve`.
 
 ---
 
 ## `config.json` defaults
+
+These are the effective defaults. `config show` may omit empty optional fields. If `tunnel.provider` is unset, a nonempty `relay.url` selects the relay. Otherwise tunneling is off. Portal certificate monitoring defaults to enabled.
 
 ```json
 {
@@ -75,6 +97,7 @@ This reference documents every v2 CLI subcommand, `config.json` schema and defau
   "shieldSecrets": true,
   "forceReadOnlyAnnotations": false,
   "keepAwake": true,
+  "watchdogReminder": true,
   "auth": {
     "magicLinkEnabled": true,
     "bearerEnabled": true,
@@ -82,6 +105,7 @@ This reference documents every v2 CLI subcommand, `config.json` schema and defau
     "extraRedirectHosts": []
   },
   "relay": {},
+  "tunnel": {"provider": "", "portal": {"monitor": {}}},
   "snapCompact": {
     "enabled": true,
     "mode": "mcp_image",
@@ -98,17 +122,19 @@ This reference documents every v2 CLI subcommand, `config.json` schema and defau
 
 | Variable | Purpose |
 |----------|---------|
-| `WEBJJONKU_PROFILE` | Default profile name when `--profile` is omitted |
-| `WEBJJONKU_KEY` | Static Magic Link / Bearer key (`>= 24` bytes); scrubbed from tool subprocesses |
-| `WEBJJONKU_RELAY_TOKEN` | Shared auth token for `webjjonku relay` server and Hub `--relay` clients; scrubbed from tool subprocesses |
-| `WEBJJONKU_RELAY_BASE_PATH` | Default `--base-path` for `webjjonku relay` |
-| `PORT` | Fallback listen port for `webjjonku relay` when `--listen` is not explicitly passed |
+| `WEBJJONKU_CONFIG_DIR` | Base directory if `--config-dir` is omitted. Without either, Linux and macOS use `$XDG_CONFIG_HOME/webjjonku` or `~/.config/webjjonku`, and Windows uses `%APPDATA%\webjjonku` |
+| `WEBJJONKU_PROFILE` | Profile if `--profile` is omitted. Without either, the nearest `.webjjonku-profile` supplies the name, falling back to `default` |
+| `WEBJJONKU_KEY` | Hub startup fallback when `auth.staticKey` is empty (at least 24 bytes) |
+| `WEBJJONKU_RELAY_TOKEN` | Hub startup fallback when `relay.token` is empty. The relay server requires this variable or a nonempty `--token` |
+| `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` | Optional CertSpotter API token for Portal certificate transparency monitoring |
+| `WEBJJONKU_RELAY_BASE_PATH` | Relay server base path if `--base-path` is omitted (default: no prefix) |
+| `PORT` | Relay server listen port if `--listen` is omitted (default: `8080`). Does not set the Hub port |
 
 ---
 
 ## Deploying `webjjonku relay` with `Dockerfile.relay`
 
-Build and run the dedicated multi-stage Pure Go container image (`gcr.io/distroless/static-debian12:nonroot`):
+Build and run the multi-stage Pure Go container image (`gcr.io/distroless/static-debian12:nonroot`):
 
 ```bash
 docker build -f Dockerfile.relay -t webjjonku-relay:latest .

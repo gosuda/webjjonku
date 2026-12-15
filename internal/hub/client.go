@@ -50,44 +50,29 @@ type SpawnHubOptions struct {
 
 // QueryStatus fetches the live Hub status for configDir, or returns ErrHubOffline.
 func QueryStatus(ctx context.Context, configDir string) (*Status, error) {
-	msg, err := sendOnce(ctx, configDir, Request{Action: ActionStatus})
-	if err != nil {
-		return nil, err
-	}
-	if msg.Status == nil {
+	status, err := sendOnce(ctx, configDir, Request{Action: ActionStatus})
+	if err == nil && status == nil {
 		return nil, errors.New("empty status response from hub")
 	}
-	return msg.Status, nil
+	return status, err
 }
 
 // SendConfigPatch sends a live configuration update to the running Hub.
 func SendConfigPatch(ctx context.Context, configDir string, patch ConfigPatch) (*Status, error) {
-	msg, err := sendOnce(ctx, configDir, Request{
+	return sendOnce(ctx, configDir, Request{
 		Action:      ActionConfigPatch,
 		ConfigPatch: &patch,
 	})
-	if err != nil {
-		return nil, err
-	}
-	return msg.Status, nil
 }
 
 // SendRotateKeys asks the running Hub to rotate persisted Magic/Bearer/Approve keys.
 func SendRotateKeys(ctx context.Context, configDir string) (*Status, error) {
-	msg, err := sendOnce(ctx, configDir, Request{Action: ActionRotateKeys})
-	if err != nil {
-		return nil, err
-	}
-	return msg.Status, nil
+	return sendOnce(ctx, configDir, Request{Action: ActionRotateKeys})
 }
 
 // SendRevokeAll asks the running Hub to revoke all OAuth tokens.
 func SendRevokeAll(ctx context.Context, configDir string) (*Status, error) {
-	msg, err := sendOnce(ctx, configDir, Request{Action: ActionRevokeAll})
-	if err != nil {
-		return nil, err
-	}
-	return msg.Status, nil
+	return sendOnce(ctx, configDir, Request{Action: ActionRevokeAll})
 }
 
 // SendShutdown asks the running Hub to shut down gracefully.
@@ -108,14 +93,14 @@ func Attach(ctx context.Context, configDir string, req AttachRequest) (*AttachSe
 		Action: ActionAttach,
 		Attach: &req,
 	}
-	if err := writeJSONLine(conn, ipcReq); err != nil {
+	if err := writeIPCMessage(conn, ipcReq); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 
 	reader := bufio.NewReaderSize(conn, 64*1024)
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	raw, err := readLineLimited(reader, maxIPCMessageBytes)
+	raw, err := readLineLimited(reader)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		_ = conn.Close()
@@ -143,7 +128,7 @@ func Attach(ctx context.Context, configDir string, req AttachRequest) (*AttachSe
 		defer close(events)
 		defer close(done)
 		for {
-			line, readErr := readLineLimited(reader, maxIPCMessageBytes)
+			line, readErr := readLineLimited(reader)
 			if readErr != nil {
 				done <- readErr
 				return
@@ -236,7 +221,7 @@ func EnsureHubAndAttach(ctx context.Context, resolvedConfigDir string, attachReq
 	return nil, fmt.Errorf("timed out waiting for profile hub to start: %w", lastErr)
 }
 
-func sendOnce(ctx context.Context, configDir string, req Request) (*Message, error) {
+func sendOnce(ctx context.Context, configDir string, req Request) (*Status, error) {
 	info, conn, err := dialLiveHub(ctx, configDir)
 	if err != nil {
 		return nil, err
@@ -245,11 +230,11 @@ func sendOnce(ctx context.Context, configDir string, req Request) (*Message, err
 
 	req.Token = info.IPCToken
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := writeJSONLine(conn, req); err != nil {
+	if err := writeIPCMessage(conn, req); err != nil {
 		return nil, err
 	}
 	reader := bufio.NewReaderSize(conn, 64*1024)
-	line, err := readLineLimited(reader, maxIPCMessageBytes)
+	line, err := readLineLimited(reader)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +245,7 @@ func sendOnce(ctx context.Context, configDir string, req Request) (*Message, err
 	if resp.Type == MsgTypeError {
 		return nil, errors.New(resp.Error)
 	}
-	return &resp, nil
+	return resp.Status, nil
 }
 
 func dialLiveHub(ctx context.Context, configDir string) (*lock.InstanceInfo, net.Conn, error) {
@@ -276,14 +261,4 @@ func dialLiveHub(ctx context.Context, configDir string) (*lock.InstanceInfo, net
 		return nil, nil, ErrHubOffline
 	}
 	return info, conn, nil
-}
-
-func writeJSONLine(conn net.Conn, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	_, err = conn.Write(data)
-	return err
 }

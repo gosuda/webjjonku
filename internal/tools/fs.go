@@ -29,10 +29,6 @@ type confinedFileIO struct {
 	recordedCP  map[string]bool
 }
 
-func newConfinedFileIO(m *workspace.Manager, allowShell bool) *confinedFileIO {
-	return newConfinedFileIOFor(m, chatctx.DefaultID, allowShell)
-}
-
 func newConfinedFileIOFor(m *workspace.Manager, chatID string, allowShell bool) *confinedFileIO {
 	return &confinedFileIO{manager: m, chatID: chatID, allowShell: allowShell}
 }
@@ -85,14 +81,11 @@ func (f *confinedFileIO) ResolveCanonical(path string) (string, error) {
 }
 
 func (f *confinedFileIO) ReadFile(canonical string) ([]byte, error) {
-	if f == nil || f.manager == nil {
+	if f == nil {
 		return nil, errors.New("workspace manager not initialized")
 	}
 	_, data, err := readFileConfinedFor(f.manager, f.chatID, canonical, 0)
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
+	return data, err
 }
 
 func (f *confinedFileIO) WriteFileAtomic(canonical string, data []byte) error {
@@ -206,6 +199,13 @@ func (f *confinedFileIO) RenameFile(oldCanonical, newCanonical string) error {
 // RegisterFSTools registers Category B tools (6-13):
 // read_file, batch_read, write_file, edit, list_directory, tree, glob, grep.
 func RegisterFSTools(deps *Deps) []ToolDef {
+	searchEngine := func() *search.Engine {
+		if deps == nil || deps.Search == nil {
+			return nil
+		}
+		return deps.Search()
+	}
+	unavailable := ToolOutcome{IsError: true, Text: "search engine not initialized"}
 	return []ToolDef{
 		{
 			Name:        "read_file",
@@ -233,22 +233,16 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if strings.TrimSpace(args.Path) == "" {
 					return ToolOutcome{IsError: true, Text: "path is required"}
 				}
-				if deps == nil || deps.Search == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
-				}
-				engine := deps.Search()
+				engine := searchEngine()
 				if engine == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
+					return unavailable
 				}
 
 				res, err := engine.ReadFile(ctx, search.ReadRequest{
 					Path:  args.Path,
 					Force: args.Force,
 				})
-				if err != nil {
-					return ToolOutcome{IsError: true, Text: err.Error()}
-				}
-				return ToolOutcome{Text: res.Output, LiveMeta: res}
+				return searchOutcome(res.Output, res, err)
 			},
 		},
 		{
@@ -296,12 +290,9 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
-				if deps == nil || deps.Search == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
-				}
-				engine := deps.Search()
+				engine := searchEngine()
 				if engine == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
+					return unavailable
 				}
 
 				batchReq := search.BatchReadRequest{
@@ -333,10 +324,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				}
 
 				res, err := engine.BatchRead(ctx, batchReq)
-				if err != nil {
-					return ToolOutcome{IsError: true, Text: err.Error()}
-				}
-				return ToolOutcome{Text: res.Output, LiveMeta: res}
+				return searchOutcome(res.Output, res, err)
 			},
 		},
 		{
@@ -407,15 +395,12 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 
 				var beforeLines []string
 				var beforeTag string
-				existed := false
-				if existing, readErr := fileIO.ReadFile(resolved.AbsPath); readErr == nil {
-					existed = true
+				existing, readErr := fileIO.ReadFile(resolved.AbsPath)
+				if readErr == nil {
+					beforeStr := string(existing)
+					beforeTag = hashline.FileHash(beforeStr)
 					if len(existing) <= hashline.MaxSnapshotFileBytes {
-						beforeStr := string(existing)
-						beforeTag = hashline.FileHash(beforeStr)
 						beforeLines = hashline.SplitLines(beforeStr)
-					} else {
-						beforeTag = hashline.FileHash(string(existing))
 					}
 					if wantRaw := strings.TrimSpace(args.ExpectedTag); wantRaw != "" {
 						wantTag := strings.TrimPrefix(wantRaw, "#")
@@ -448,9 +433,11 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, InternalFailure: isInternalFSError(ctx, err), Text: err.Error()}
 				}
 
-				newTag := hashline.FileHash(writeContent)
+				var newTag string
 				if deps.Edits != nil {
 					newTag = deps.Edits.RecordSnapshotFor(chatID, resolved.AbsPath, writeContent, nil)
+				} else {
+					newTag = hashline.FileHash(writeContent)
 				}
 				invalidateReadCache(deps, ctx, resolved.AbsPath)
 				if g := guardFor(deps, ctx); g != nil {
@@ -471,7 +458,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 						newTag,
 						beforeLines,
 						hashline.SplitLines(writeContent),
-						!existed,
+						readErr != nil,
 						false,
 						"",
 						hashline.DefaultDiffMaxLines,
@@ -589,7 +576,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					recordModPath(p)
 				}
 
-				for _, p := range res.Removed {
+				recordRemovedPath := func(p string) {
 					if resolved, rErr := deps.Workspace.ResolvePathFor(chatID, p); rErr == nil {
 						invalidateReadCache(deps, ctx, resolved.AbsPath)
 						if g != nil {
@@ -598,6 +585,9 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					} else {
 						invalidateReadCache(deps, ctx, p)
 					}
+				}
+				for _, p := range res.Removed {
+					recordRemovedPath(p)
 				}
 
 				if len(res.Moved) > 0 {
@@ -608,14 +598,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					sort.Strings(oldKeys)
 					for _, oldP := range oldKeys {
 						newP := res.Moved[oldP]
-						if resolvedOld, rErr := deps.Workspace.ResolvePathFor(chatID, oldP); rErr == nil {
-							invalidateReadCache(deps, ctx, resolvedOld.AbsPath)
-							if g != nil {
-								g.RecordFileWrite(resolvedOld.RelPath)
-							}
-						} else {
-							invalidateReadCache(deps, ctx, oldP)
-						}
+						recordRemovedPath(oldP)
 						recordModPath(newP)
 					}
 				}
@@ -673,12 +656,9 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
-				if deps == nil || deps.Search == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
-				}
-				engine := deps.Search()
+				engine := searchEngine()
 				if engine == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
+					return unavailable
 				}
 
 				res, err := engine.ListDirectory(ctx, search.ListDirRequest{
@@ -686,10 +666,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					Limit:      args.Limit,
 					ShowHidden: args.IncludeHidden,
 				})
-				if err != nil {
-					return ToolOutcome{IsError: true, Text: err.Error()}
-				}
-				return ToolOutcome{Text: res.Output, LiveMeta: res}
+				return searchOutcome(res.Output, res, err)
 			},
 		},
 		{
@@ -716,12 +693,9 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
-				if deps == nil || deps.Search == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
-				}
-				engine := deps.Search()
+				engine := searchEngine()
 				if engine == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
+					return unavailable
 				}
 
 				res, err := engine.Tree(ctx, search.TreeRequest{
@@ -729,10 +703,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					Depth:    args.Depth,
 					MaxNodes: args.MaxNodes,
 				})
-				if err != nil {
-					return ToolOutcome{IsError: true, Text: err.Error()}
-				}
-				return ToolOutcome{Text: res.Output, LiveMeta: res}
+				return searchOutcome(res.Output, res, err)
 			},
 		},
 		{
@@ -763,12 +734,9 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				if strings.TrimSpace(args.Pattern) == "" {
 					return ToolOutcome{IsError: true, Text: "pattern is required"}
 				}
-				if deps == nil || deps.Search == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
-				}
-				engine := deps.Search()
+				engine := searchEngine()
 				if engine == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
+					return unavailable
 				}
 
 				limit := args.Limit
@@ -778,12 +746,9 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				res, err := engine.Glob(ctx, search.GlobRequest{
 					Pattern:    args.Pattern,
 					Path:       args.Path,
-					MaxResults: limit,
+					MaxResults: min(limit, 500),
 				})
-				if err != nil {
-					return ToolOutcome{IsError: true, Text: err.Error()}
-				}
-				return ToolOutcome{Text: res.Output, LiveMeta: res}
+				return searchOutcome(res.Output, res, err)
 			},
 		},
 		{
@@ -808,47 +773,30 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				"additionalProperties": false,
 			},
 			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
-				args, err := DecodeArgs[struct {
-					Pattern     string `json:"pattern"`
-					Path        string `json:"path"`
-					IncludeGlob string `json:"include_glob"`
-					Context     int    `json:"context"`
-					IgnoreCase  bool   `json:"ignore_case"`
-					FilesOnly   bool   `json:"files_only"`
-					Skip        int    `json:"skip"`
-					MaxResults  int    `json:"max_results"`
-				}](rawArgs)
+				args, err := DecodeArgs[search.GrepRequest](rawArgs)
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
 				if strings.TrimSpace(args.Pattern) == "" {
 					return ToolOutcome{IsError: true, Text: "pattern is required"}
 				}
-				if deps == nil || deps.Search == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
-				}
-				engine := deps.Search()
+				engine := searchEngine()
 				if engine == nil {
-					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
+					return unavailable
 				}
 
-				res, err := engine.Grep(ctx, search.GrepRequest{
-					Pattern:     args.Pattern,
-					Path:        args.Path,
-					IncludeGlob: args.IncludeGlob,
-					Context:     args.Context,
-					IgnoreCase:  args.IgnoreCase,
-					FilesOnly:   args.FilesOnly,
-					Skip:        args.Skip,
-					MaxResults:  args.MaxResults,
-				})
-				if err != nil {
-					return ToolOutcome{IsError: true, Text: err.Error()}
-				}
-				return ToolOutcome{Text: res.Output, LiveMeta: res}
+				res, err := engine.Grep(ctx, args)
+				return searchOutcome(res.Output, res, err)
 			},
 		},
 	}
+}
+
+func searchOutcome(output string, meta any, err error) ToolOutcome {
+	if err != nil {
+		return ToolOutcome{IsError: true, Text: err.Error()}
+	}
+	return ToolOutcome{Text: output, LiveMeta: meta}
 }
 
 func isInternalFSError(ctx context.Context, err error) bool {
@@ -883,8 +831,7 @@ func isInternalEditError(ctx context.Context, err error) bool {
 	if !isInternalFSError(ctx, err) {
 		return false
 	}
-	var parseErr *hashline.ParseError
-	if errors.As(err, &parseErr) {
+	if _, ok := errors.AsType[*hashline.ParseError](err); ok {
 		return false
 	}
 	if errors.Is(err, hashline.ErrUnseenLines) ||

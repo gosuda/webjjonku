@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -287,8 +288,7 @@ func runGit(ctx context.Context, dir string, opts gitRunOpts, args ...string) (g
 		stderr: stderr.String(),
 	}
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			res.exitCode = exitErr.ExitCode()
 		} else {
 			res.exitCode = -1
@@ -514,8 +514,8 @@ func resolvePathWithExistingAncestor(target string) (string, bool) {
 		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
 			parts := make([]string, 0, len(suffix)+1)
 			parts = append(parts, StripWindowsVerbatimPrefix(resolved))
-			for i := len(suffix) - 1; i >= 0; i-- {
-				parts = append(parts, suffix[i])
+			for _, s := range slices.Backward(suffix) {
+				parts = append(parts, s)
 			}
 			return filepath.Join(parts...), true
 		}

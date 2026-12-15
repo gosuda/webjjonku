@@ -1,8 +1,10 @@
 package search
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -101,26 +103,13 @@ func (s ParsedSelector) ResolveRanges(totalLines int) []ResolvedRange {
 
 	raw := make([]ResolvedRange, 0, len(s.Ranges))
 	for _, r := range s.Ranges {
-		var start, end int
+		start, end := r.Start, r.End
 		if r.Tail > 0 {
-			start = totalLines - r.Tail + 1
-			if start < 1 {
-				start = 1
-			}
+			start, end = totalLines-r.Tail+1, totalLines
+		} else if end == 0 || end > totalLines {
 			end = totalLines
-		} else {
-			start = r.Start
-			end = r.End
-			if end == 0 || end > totalLines {
-				end = totalLines
-			}
-			if start > totalLines {
-				continue
-			}
-			if start < 1 {
-				start = 1
-			}
 		}
+		start = max(start, 1)
 		if start <= end {
 			raw = append(raw, ResolvedRange{Start: start, End: end})
 		}
@@ -129,24 +118,15 @@ func (s ParsedSelector) ResolveRanges(totalLines int) []ResolvedRange {
 		return nil
 	}
 
-	sort.Slice(raw, func(i, j int) bool {
-		if raw[i].Start != raw[j].Start {
-			return raw[i].Start < raw[j].Start
-		}
-		return raw[i].End < raw[j].End
+	slices.SortFunc(raw, func(a, b ResolvedRange) int {
+		return cmp.Compare(a.Start, b.Start)
 	})
 
-	merged := make([]ResolvedRange, 0, len(raw))
-	for _, cur := range raw {
-		if len(merged) == 0 {
-			merged = append(merged, cur)
-			continue
-		}
+	merged := raw[:1]
+	for _, cur := range raw[1:] {
 		last := &merged[len(merged)-1]
-		if cur.Start <= last.End+1 {
-			if cur.End > last.End {
-				last.End = cur.End
-			}
+		if cur.Start-1 <= last.End {
+			last.End = max(last.End, cur.End)
 		} else {
 			merged = append(merged, cur)
 		}
@@ -229,9 +209,9 @@ func parseArtifactSelector(input string) (ParsedSelector, error) {
 
 	var idPart, selPart string
 	hasSel := false
-	if colonIdx := strings.IndexByte(rest, ':'); colonIdx >= 0 {
-		idPart = rest[:colonIdx]
-		selPart = rest[colonIdx+1:]
+	if before, after, ok := strings.Cut(rest, ":"); ok {
+		idPart = before
+		selPart = after
 		hasSel = true
 	} else {
 		idPart = rest
@@ -314,7 +294,6 @@ func parseRangeList(list string) ([]LineRange, error) {
 }
 
 func parseSingleRange(tok string) (LineRange, error) {
-	// Tail range: -N (N >= 1)
 	if strings.HasPrefix(tok, "-") {
 		n, err := parsePositiveInt(tok[1:])
 		if err != nil {
@@ -323,10 +302,9 @@ func parseSingleRange(tok string) (LineRange, error) {
 		return LineRange{Tail: n}, nil
 	}
 
-	// Count range: A+N (A >= 1, N >= 1)
-	if plusIdx := strings.IndexByte(tok, '+'); plusIdx >= 0 {
-		start, err1 := parsePositiveInt(tok[:plusIdx])
-		count, err2 := parsePositiveInt(tok[plusIdx+1:])
+	if before, after, ok := strings.Cut(tok, "+"); ok {
+		start, err1 := parsePositiveInt(before)
+		count, err2 := parsePositiveInt(after)
 		if err1 != nil || err2 != nil {
 			return LineRange{}, fmt.Errorf("invalid count range %q; expected A+N with A >= 1 and N >= 1", tok)
 		}
@@ -334,48 +312,43 @@ func parseSingleRange(tok string) (LineRange, error) {
 		if count-1 > (int(^uint(0)>>1) - start) {
 			return LineRange{}, fmt.Errorf("count range %q overflows line number", tok)
 		}
-		return LineRange{Start: start, End: start + count - 1}, nil
+		return LineRange{Start: start, End: start + (count - 1)}, nil
 	}
 
-	// Dot-dot range: A..B (A >= 1, B >= A)
-	if dotIdx := strings.Index(tok, ".."); dotIdx >= 0 {
-		start, err1 := parsePositiveInt(tok[:dotIdx])
-		end, err2 := parsePositiveInt(tok[dotIdx+2:])
-		if err1 != nil || err2 != nil {
-			return LineRange{}, fmt.Errorf("invalid range %q; expected A..B with positive line numbers", tok)
+	for _, sep := range [...]string{"..", "-"} {
+		before, after, ok := strings.Cut(tok, sep)
+		if !ok {
+			continue
 		}
-		if end < start {
-			return LineRange{}, fmt.Errorf("invalid range %q: end line %d is before start line %d", tok, end, start)
-		}
-		return LineRange{Start: start, End: end}, nil
+		return parseDelimitedRange(tok, sep, before, after)
 	}
 
-	// Dash range: A- or A-B
-	if dashIdx := strings.IndexByte(tok, '-'); dashIdx >= 0 {
-		start, err := parsePositiveInt(tok[:dashIdx])
-		if err != nil {
-			return LineRange{}, fmt.Errorf("invalid range %q; expected A-B or A- with positive line numbers", tok)
-		}
-		endPart := tok[dashIdx+1:]
-		if endPart == "" {
-			return LineRange{Start: start, End: 0}, nil
-		}
-		end, err := parsePositiveInt(endPart)
-		if err != nil {
-			return LineRange{}, fmt.Errorf("invalid range %q; expected A-B with positive line numbers", tok)
-		}
-		if end < start {
-			return LineRange{}, fmt.Errorf("invalid range %q: end line %d is before start line %d", tok, end, start)
-		}
-		return LineRange{Start: start, End: end}, nil
-	}
-
-	// Single line: N (N >= 1)
 	n, err := parsePositiveInt(tok)
 	if err != nil {
 		return LineRange{}, fmt.Errorf("invalid line selector %q; expected positive line number or range", tok)
 	}
 	return LineRange{Start: n, End: n}, nil
+}
+
+func parseDelimitedRange(tok, sep, before, after string) (LineRange, error) {
+	start, startErr := parsePositiveInt(before)
+	if startErr != nil {
+		if sep == "-" {
+			return LineRange{}, fmt.Errorf("invalid range %q; expected A-B or A- with positive line numbers", tok)
+		}
+		return LineRange{}, fmt.Errorf("invalid range %q; expected A%sB with positive line numbers", tok, sep)
+	}
+	if sep == "-" && after == "" {
+		return LineRange{Start: start}, nil
+	}
+	end, endErr := parsePositiveInt(after)
+	if endErr != nil {
+		return LineRange{}, fmt.Errorf("invalid range %q; expected A%sB with positive line numbers", tok, sep)
+	}
+	if end < start {
+		return LineRange{}, fmt.Errorf("invalid range %q: end line %d is before start line %d", tok, end, start)
+	}
+	return LineRange{Start: start, End: end}, nil
 }
 
 func parsePositiveInt(s string) (int, error) {
@@ -429,7 +402,7 @@ func mergeConcreteRanges(ranges []LineRange) []LineRange {
 			// Already open-ended to EOF; absorbs all later ranges.
 			continue
 		}
-		if cur.Start <= last.End+1 {
+		if cur.Start-1 <= last.End {
 			if cur.End == 0 || cur.End > last.End {
 				last.End = cur.End
 			}

@@ -19,10 +19,7 @@ import (
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
-// Compile-time verification that DetachedWorktreeCreator satisfies workspace.WorktreeCreator.
 var _ workspace.WorktreeCreator = DetachedWorktreeCreator
-
-func boolPtr(v bool) *bool { return &v }
 
 // runRawGit executes git directly for independent test fixture setup and oracle checks.
 func runRawGit(t *testing.T, dir string, args ...string) string {
@@ -264,7 +261,6 @@ func TestStatusLogCommitAndPathSafety(t *testing.T) {
 		}
 	}
 
-	// Commit rejects empty message.
 	if _, err := Commit(ctx, repo, CommitRequest{Message: "   ", StageAll: true}); !errors.Is(err, ErrEmptyCommitMessage) {
 		t.Fatalf("Commit empty msg err = %v, want ErrEmptyCommitMessage", err)
 	}
@@ -386,7 +382,7 @@ func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
 	// 1. ShowDiff(since=last_diff, advance=false) sees both changes and does NOT advance.
 	d1, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 		Since:   SinceLastDiff,
-		Advance: boolPtr(false),
+		Advance: new(false),
 	})
 	if err != nil {
 		t.Fatalf("ShowDiff d1: %v", err)
@@ -404,7 +400,7 @@ func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
 	// 2. Repeating with advance=true still sees the exact same changes, then advances.
 	d2, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 		Since:   SinceLastDiff,
-		Advance: boolPtr(true),
+		Advance: new(true),
 	})
 	if err != nil {
 		t.Fatalf("ShowDiff d2: %v", err)
@@ -425,7 +421,7 @@ func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
 	// 4. since=project_open still shows agent edits (tracked + untracked_new), NOT pre_dirty.
 	dOpen, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 		Since:   SinceProjectOpen,
-		Advance: boolPtr(false),
+		Advance: new(false),
 	})
 	if err != nil {
 		t.Fatalf("ShowDiff project_open: %v", err)
@@ -437,7 +433,7 @@ func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
 	// 5. since=git_head shows BOTH pre_dirty.txt and agent edits.
 	dHead, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 		Since:   SinceGitHead,
-		Advance: boolPtr(false),
+		Advance: new(false),
 	})
 	if err != nil {
 		t.Fatalf("ShowDiff git_head: %v", err)
@@ -449,8 +445,8 @@ func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
 	// 6. IncludePatch=false returns stat only, no unified hunks.
 	dStatOnly, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 		Since:        SinceGitHead,
-		Advance:      boolPtr(false),
-		IncludePatch: boolPtr(false),
+		Advance:      new(false),
+		IncludePatch: new(false),
 	})
 	if err != nil {
 		t.Fatalf("ShowDiff stat only: %v", err)
@@ -462,7 +458,7 @@ func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
 	// 7. Path filter isolates single file and rejects escape.
 	dFiltered, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 		Since:   SinceGitHead,
-		Advance: boolPtr(false),
+		Advance: new(false),
 		Path:    "tracked.txt",
 	})
 	if err != nil {
@@ -552,7 +548,7 @@ func TestShowDiffUnbornHeadAndConcurrency(t *testing.T) {
 
 	dHead, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 		Since:   SinceGitHead,
-		Advance: boolPtr(false),
+		Advance: new(false),
 	})
 	if err != nil {
 		t.Fatalf("ShowDiff git_head on unborn repo: %v", err)
@@ -574,7 +570,7 @@ func TestShowDiffUnbornHeadAndConcurrency(t *testing.T) {
 			defer wg.Done()
 			_, callErr := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 				Since:   SinceGitHead,
-				Advance: boolPtr(false),
+				Advance: new(false),
 			})
 			if callErr != nil {
 				errs <- callErr
@@ -637,7 +633,6 @@ func TestCreateDetachedWorktreeDisablesFilters(t *testing.T) {
 		t.Fatalf("malicious filter executed during worktree creation; sentinel %s exists", sentinel)
 	}
 
-	// Verify worktree is detached HEAD.
 	symCmd := exec.Command("git", "symbolic-ref", "-q", "HEAD")
 	symCmd.Dir = wtPath
 	if err := symCmd.Run(); err == nil {
@@ -955,7 +950,7 @@ func TestRepoRootPathAcceptedAcrossGitOps(t *testing.T) {
 
 			diffRes, err := cm.ShowDiff(ctx, rp.dir, ShowDiffRequest{
 				Since:   SinceGitHead,
-				Advance: boolPtr(false),
+				Advance: new(false),
 				Path:    rootPath,
 			})
 			if err != nil {
@@ -1026,7 +1021,7 @@ func TestShowDiffSanitizesArbitrarySessionIDForSpill(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 				Since:     SinceGitHead,
-				Advance:   boolPtr(false),
+				Advance:   new(false),
 				SessionID: tc.raw,
 			})
 			if err != nil {

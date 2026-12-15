@@ -26,14 +26,8 @@ func FormatDiagnostic(d Diagnostic, relPath string) string {
 	if path == "" {
 		path = d.FilePath
 	}
-	line := d.Line
-	if line < 1 {
-		line = 1
-	}
-	col := d.Column
-	if col < 1 {
-		col = 1
-	}
+	line := max(d.Line, 1)
+	col := max(d.Column, 1)
 	msg := normalizeDiagMessage(d.Message)
 
 	var b strings.Builder
@@ -76,6 +70,10 @@ func NewDiagnosticsLedger() *DiagnosticsLedger {
 // the previous snapshot, sorted by severity, line, column, and message, and
 // capped to MaxInlineDiagnostics.
 func (l *DiagnosticsLedger) Filter(absPath, relPath string, diags []Diagnostic) []Diagnostic {
+	if len(diags) == 0 {
+		l.Reset(absPath)
+		return nil
+	}
 	key := filepath.Clean(absPath)
 
 	current := make(map[string]struct{}, len(diags))
@@ -95,32 +93,24 @@ func (l *DiagnosticsLedger) Filter(absPath, relPath string, diags []Diagnostic) 
 			d.Severity = SeverityError
 		}
 		id := DiagnosticIdentity(FormatDiagnostic(d, relPath))
+		if _, duplicate := current[id]; duplicate {
+			continue
+		}
 		current[id] = struct{}{}
 		entries = append(entries, keyedDiag{diag: d, id: id})
 	}
 
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if len(current) == 0 {
-		delete(l.seen, key)
-		return nil
-	}
-
 	prev := l.seen[key]
-	emitted := make(map[string]struct{}, len(entries))
+	l.seen[key] = current
+	l.mu.Unlock()
+
 	fresh := make([]Diagnostic, 0, len(entries))
 	for _, entry := range entries {
-		if _, alreadySeen := prev[entry.id]; alreadySeen {
-			continue
+		if _, alreadySeen := prev[entry.id]; !alreadySeen {
+			fresh = append(fresh, entry.diag)
 		}
-		if _, dup := emitted[entry.id]; dup {
-			continue
-		}
-		emitted[entry.id] = struct{}{}
-		fresh = append(fresh, entry.diag)
 	}
-	l.seen[key] = current
 
 	SortDiagnostics(fresh)
 	if len(fresh) > MaxInlineDiagnostics {
@@ -178,18 +168,11 @@ func ParseGoDiagnostics(absPath, relPath, content string) []Diagnostic {
 		return nil
 	}
 
-	var errList scanner.ErrorList
-	if errors.As(err, &errList) {
+	if errList, ok := errors.AsType[scanner.ErrorList](err); ok {
 		out := make([]Diagnostic, 0, len(errList))
 		for _, item := range errList {
-			line := item.Pos.Line
-			if line < 1 {
-				line = 1
-			}
-			col := item.Pos.Column
-			if col < 1 {
-				col = 1
-			}
+			line := max(item.Pos.Line, 1)
+			col := max(item.Pos.Column, 1)
 			out = append(out, Diagnostic{
 				FilePath: absPath,
 				RelPath:  relPath,

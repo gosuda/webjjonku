@@ -53,7 +53,7 @@ func TestNewIDShortFormatAndUniqueness(t *testing.T) {
 
 	re := regexp.MustCompile(`^c_[0-9a-f]{12}$`)
 	seen := make(map[string]struct{}, 500)
-	for i := 0; i < 500; i++ {
+	for range 500 {
 		id := NewID()
 		if !re.MatchString(id) {
 			t.Fatalf("NewID() = %q, want match %s", id, re.String())

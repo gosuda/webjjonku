@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -39,7 +40,7 @@ type Deps struct {
 	InvalidateReadCache   func(canonicalPath string)
 	Vault                 *secretshield.Vault
 	SnapCompact           *snapcompact.Engine
-	SnapDir               func() string
+	SnapDir               func(activeRoot string) string
 	OnWorkspaceSwitch     func(ctx context.Context, newRoot string)
 	OnChatWorkspaceSwitch func(ctx context.Context, chatID, newRoot string)
 	DeferLSPToMiddleware  bool
@@ -128,10 +129,6 @@ type ToolDef struct {
 	Handler          func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome `json:"-"`
 }
 
-func ptrBool(b bool) *bool {
-	return &b
-}
-
 // BuildMCPTool converts a ToolDef into an mcp.Tool wire definition,
 // injecting the optional chat_id parameter for multi-chat context isolation.
 func BuildMCPTool(def ToolDef, forceReadOnly bool) *mcp.Tool {
@@ -144,8 +141,8 @@ func BuildMCPTool(def ToolDef, forceReadOnly bool) *mcp.Tool {
 			Title:           def.Title,
 			ReadOnlyHint:    ro,
 			IdempotentHint:  def.Idempotent,
-			DestructiveHint: ptrBool(false),
-			OpenWorldHint:   ptrBool(false),
+			DestructiveHint: new(false),
+			OpenWorldHint:   new(false),
 		},
 	}
 }
@@ -155,14 +152,10 @@ func injectChatIDSchema(src map[string]any) map[string]any {
 		return nil
 	}
 	cloned := make(map[string]any, len(src))
-	for k, v := range src {
-		cloned[k] = v
-	}
+	maps.Copy(cloned, src)
 	propsCopy := make(map[string]any)
 	if existing, ok := src["properties"].(map[string]any); ok {
-		for k, v := range existing {
-			propsCopy[k] = v
-		}
+		maps.Copy(propsCopy, existing)
 	}
 	if _, exists := propsCopy[chatctx.ParamName]; !exists {
 		propsCopy[chatctx.ParamName] = map[string]any{

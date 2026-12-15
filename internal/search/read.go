@@ -2,6 +2,7 @@ package search
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -303,7 +306,12 @@ func (e *Engine) readLargeUntaggedFile(
 	if isBinaryBytes(probe[:n]) {
 		return ReadResult{}, fmt.Errorf("%q: %w", resolved.RelPath, ErrBinaryFile)
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	var offset int64
+	const bom = "\xef\xbb\xbf"
+	if bytes.HasPrefix(probe[:n], []byte(bom)) {
+		offset = int64(len(bom))
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return ReadResult{}, fmt.Errorf("seek %q: %w", resolved.RelPath, err)
 	}
 
@@ -313,82 +321,26 @@ func (e *Engine) readLargeUntaggedFile(
 		prefix = fmt.Sprintf("[Recovered unique suffix match: %s]\n%s", resolved.RelPath, header)
 	}
 
-	hasBudget := maxBytes > 0
-	bodyBudget := maxBytes - len(prefix) - 1
-
 	var out strings.Builder
 	out.WriteString(prefix)
-	bodyBytes := 0
 	lineNum := 0
-	truncated := false
-	if hasBudget && bodyBudget <= 0 {
-		truncated = true
-	} else {
-		reader := bufio.NewReaderSize(f, 64*1024)
-		startTarget := 1
-		endTarget := 0
-		if sel.IsSingleRange() && sel.Ranges[0].Tail == 0 {
-			startTarget = sel.Ranges[0].Start
-			endTarget = sel.Ranges[0].End
-			if !sel.Raw {
-				if startTarget > 1 {
-					startTarget--
-				}
-				if endTarget > 0 {
-					endTarget += rangeTrailingContextLines
-				}
+	truncated := maxBytes > 0 && maxBytes <= len(prefix)+1
+	if !truncated {
+		total := math.MaxInt
+		if slices.ContainsFunc(sel.Ranges, func(r LineRange) bool { return r.Tail > 0 }) {
+			total, err = countStreamLines(ctx, f, offset, probe)
+			if err != nil {
+				return ReadResult{}, fmt.Errorf("count lines in %q: %w", resolved.RelPath, err)
 			}
 		}
 
-		for {
-			if err := ctx.Err(); err != nil {
-				return ReadResult{}, err
-			}
-			rawLine, rerr := reader.ReadString('\n')
-			if rawLine == "" && errors.Is(rerr, io.EOF) {
-				break
-			}
-			if rerr != nil && !errors.Is(rerr, io.EOF) {
-				return ReadResult{}, fmt.Errorf("read %q: %w", resolved.RelPath, rerr)
-			}
-			lineNum++
-			if lineNum == 1 {
-				rawLine = strings.TrimPrefix(rawLine, "\xef\xbb\xbf")
-			}
-			lineText := strings.TrimRight(rawLine, "\r\n")
-			if lineNum < startTarget {
-				if errors.Is(rerr, io.EOF) {
-					break
-				}
-				continue
-			}
-			if endTarget > 0 && lineNum > endTarget {
-				break
-			}
-			lineText, _ = budget.TruncateLine(lineText, budget.DefaultMaxLineBytes)
-			row := fmt.Sprintf("%d:%s", lineNum, lineText)
-			addLen := len(row)
-			if bodyBytes > 0 {
-				addLen++
-			}
-			if hasBudget && bodyBytes+addLen > bodyBudget {
-				if bodyBytes == 0 {
-					cut := floorUTF8Bytes(row, bodyBudget)
-					if cut > 0 {
-						out.WriteByte('\n')
-						out.WriteString(row[:cut])
-						bodyBytes += cut
-					}
-				}
-				truncated = true
-				break
-			}
-			out.WriteByte('\n')
-			out.WriteString(row)
-			bodyBytes += addLen
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
+		window := streamWindow{out: &out, maxBytes: maxBytes, headerBytes: out.Len()}
+		lineNum, truncated, err = window.read(ctx, f, sel, total)
+		if err != nil {
+			return ReadResult{}, fmt.Errorf("read %q: %w", resolved.RelPath, err)
+		}
+		if total != math.MaxInt {
+			lineNum = total
 		}
 	}
 
@@ -416,6 +368,122 @@ func (e *Engine) readLargeUntaggedFile(
 		Truncated:     truncated,
 		Commit:        commitFn,
 	}, nil
+}
+
+func countStreamLines(ctx context.Context, f *os.File, offset int64, buf []byte) (int, error) {
+	lines := 0
+	terminated := true
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		n, err := f.ReadAt(buf, offset)
+		if n > 0 {
+			lines += bytes.Count(buf[:n], []byte{'\n'})
+			terminated = bytes.HasSuffix(buf[:n], []byte{'\n'})
+			offset += int64(n)
+		}
+		if errors.Is(err, io.EOF) {
+			if !terminated {
+				lines++
+			}
+			return lines, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+}
+
+type streamWindow struct {
+	out                   *strings.Builder
+	maxBytes, headerBytes int
+	leading               string
+}
+
+func (w *streamWindow) read(ctx context.Context, f *os.File, sel ParsedSelector, total int) (int, bool, error) {
+	ranges, required := sel.readRanges(total)
+	reader := bufio.NewReaderSize(f, 64*1024)
+	lineNum := 0
+	continuation := false
+	for len(ranges) > 0 {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		line, more, err := reader.ReadLine()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return 0, false, err
+		}
+		skip := continuation
+		continuation = more
+		if skip {
+			continue
+		}
+		lineNum++
+		if lineNum > ranges[0].End {
+			ranges = ranges[1:]
+			continue
+		}
+		if lineNum >= ranges[0].Start && !w.writeLine(lineNum, line, ranges[0].Start, required) {
+			return lineNum, true, nil
+		}
+	}
+	if lineNum > 0 && w.out.Len() == w.headerBytes {
+		fmt.Fprintf(w.out, "\n"+pastEndFormat, lineNum)
+	}
+	return lineNum, false, nil
+}
+
+func (w *streamWindow) writeLine(number int, line []byte, start, required int) bool {
+	line = line[:min(len(line), budget.DefaultMaxLineBytes+1)]
+	text, _ := budget.TruncateLine(string(line), budget.DefaultMaxLineBytes)
+	row := fmt.Sprintf("%d:%s", number, text)
+	if number < required {
+		w.leading = row
+		return true
+	}
+	if number == required && w.leading != "" && (w.maxBytes <= 0 || w.out.Len()+len(w.leading)+len(row)+2 <= w.maxBytes) {
+		w.writeRow(w.leading)
+	}
+	if number == start && number != required && !w.writeRow("...") {
+		return false
+	}
+	return w.writeRow(row)
+}
+
+func (w *streamWindow) writeRow(row string) bool {
+	fits := w.maxBytes <= 0 || w.out.Len()+len(row)+1 <= w.maxBytes
+	if !fits {
+		if w.out.Len() != w.headerBytes {
+			return false
+		}
+		row = row[:floorUTF8Bytes(row, w.maxBytes-w.headerBytes-1)]
+	}
+	w.out.WriteByte('\n')
+	w.out.WriteString(row)
+	return fits
+}
+
+const pastEndFormat = "[Requested line range is past end of file (%d lines)]"
+
+func (s ParsedSelector) readRanges(total int) ([]ResolvedRange, int) {
+	if len(s.Ranges) == 0 {
+		return []ResolvedRange{{Start: 1, End: total}}, 1
+	}
+	ranges := s.ResolveRanges(total)
+	if len(ranges) == 0 {
+		return nil, 0
+	}
+	first := &ranges[0]
+	required := first.Start
+	if !s.Raw && s.IsSingleRange() {
+		first.Start = max(1, first.Start-rangeLeadingContextLines)
+		first.End += min(rangeTrailingContextLines, total-first.End)
+	}
+	return ranges, required
 }
 
 func readConfinedFileBytes(rootHandle *os.Root, relSlash string) ([]byte, error) {
@@ -476,48 +544,21 @@ func renderFileBody(
 			b, s, trunc := renderFoldedRows(rows, maxBytes, headerBytes)
 			return b, s, true, trunc
 		}
-		return renderRanges(lines, []ResolvedRange{{Start: 1, End: total}}, false, maxBytes, headerBytes)
 	}
 
-	// Bare :raw read: full verbatim lines without folding or padding.
-	if sel.Raw && len(sel.Ranges) == 0 {
-		return renderRanges(lines, []ResolvedRange{{Start: 1, End: total}}, true, maxBytes, headerBytes)
+	ranges, required := sel.readRanges(total)
+	if len(ranges) == 0 {
+		return fmt.Sprintf(pastEndFormat, total), seen, false, false
 	}
-
-	resolvedRanges := sel.ResolveRanges(total)
-	if len(resolvedRanges) == 0 {
-		return fmt.Sprintf("[Requested line range is past end of file (%d lines)]", total), seen, false, false
-	}
-
-	// Single-range non-raw read: apply +1/-3 padding with retry without leading context.
 	if !sel.Raw && sel.IsSingleRange() {
-		orig := resolvedRanges[0]
-		leadStart := orig.Start
-		if orig.Start > 1 {
-			leadStart = orig.Start - rangeLeadingContextLines
+		r := ranges[0]
+		b, s, trunc, reached := renderSingleRangeWithCheck(lines, r.Start, r.End, required, false, maxBytes, headerBytes)
+		if !reached && r.Start < required {
+			b, s, trunc, _ = renderSingleRangeWithCheck(lines, required, r.End, required, false, maxBytes, headerBytes)
 		}
-		trailEnd := orig.End + rangeTrailingContextLines
-		if trailEnd > total {
-			trailEnd = total
-		}
-
-		if leadStart < orig.Start {
-			b, s, trunc, reachedOrig := renderSingleRangeWithCheck(lines, leadStart, trailEnd, orig.Start, false, maxBytes, headerBytes)
-			if reachedOrig {
-				return b, s, false, trunc
-			}
-			// Leading context exhausted byte budget before reaching the requested start line;
-			// retry without leading context so an oversized line above cannot hide requested content.
-			b2, s2, trunc2, _ := renderSingleRangeWithCheck(lines, orig.Start, trailEnd, orig.Start, false, maxBytes, headerBytes)
-			return b2, s2, false, trunc2
-		}
-
-		b, s, trunc, _ := renderSingleRangeWithCheck(lines, orig.Start, trailEnd, orig.Start, false, maxBytes, headerBytes)
 		return b, s, false, trunc
 	}
-
-	// Raw single-range or multi-range: emit exact ranges with zero padding.
-	return renderRanges(lines, resolvedRanges, sel.Raw, maxBytes, headerBytes)
+	return renderRanges(lines, ranges, sel.Raw, maxBytes, headerBytes)
 }
 
 const readBudgetTruncatedMarker = "[...output truncated by byte budget; use line range selector to inspect further...]"

@@ -59,10 +59,10 @@ func TestSpecialFileGuardRejectsNamedPipeWithoutBlocking(t *testing.T) {
 	}
 }
 
-// Property: formatAndSeedGrep checks Lstat and Stat before os.ReadFile, so a FIFO
+// Property: formatAndSeedGrepFor checks Lstat and Stat before os.ReadFile, so a FIFO
 // or symlink-to-FIFO returns immediately without blocking, remains untagged, and
 // records no snapshot in EditStore.
-// Seam: Engine.formatAndSeedGrep.
+// Seam: Engine.formatAndSeedGrepFor.
 // Fault: Calling os.ReadFile directly on a FIFO blocks indefinitely.
 func TestFormatAndSeedGrepSkipsFIFOAndSymlinkFIFO(t *testing.T) {
 	t.Parallel()
@@ -80,11 +80,13 @@ func TestFormatAndSeedGrepSkipsFIFOAndSymlinkFIFO(t *testing.T) {
 	hits := []*grepFileHits{
 		{
 			displayPath: "seed.pipe",
+			rootAbs:     root,
 			absPath:     fifoPath,
 			lines:       []grepLine{{lineNum: 1, text: "line", isMatch: true}},
 		},
 		{
 			displayPath: "sym_seed.pipe",
+			rootAbs:     root,
 			absPath:     symPath,
 			lines:       []grepLine{{lineNum: 1, text: "line", isMatch: true}},
 		},
@@ -92,7 +94,7 @@ func TestFormatAndSeedGrepSkipsFIFOAndSymlinkFIFO(t *testing.T) {
 
 	done := make(chan GrepResult, 1)
 	go func() {
-		done <- eng.formatAndSeedGrep(hits, 2, false, DefaultGrepMaxBytes, true)
+		done <- eng.formatAndSeedGrepFor(context.Background(), hits, DefaultGrepMaxBytes, GrepResult{MatchCount: 2, UsedRipgrep: true})
 	}()
 
 	select {
@@ -107,7 +109,7 @@ func TestFormatAndSeedGrepSkipsFIFOAndSymlinkFIFO(t *testing.T) {
 			t.Errorf("symlink-to-FIFO must not be snapshotted in EditStore")
 		}
 	case <-time.After(1 * time.Second):
-		t.Fatal("formatAndSeedGrep blocked on FIFO instead of skipping via Lstat/Stat")
+		t.Fatal("formatAndSeedGrepFor blocked on FIFO instead of skipping via Lstat/Stat")
 	}
 }
 

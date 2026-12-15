@@ -61,7 +61,7 @@ func findProfileFile(startDir string) (profile, filePath string, found bool, err
 	if err != nil {
 		return "", "", false, nil
 	}
-	for depth := 0; depth < 64; depth++ {
+	for range 64 {
 		candidate := filepath.Join(dir, ProfileFileName)
 		info, statErr := os.Stat(candidate)
 		if statErr == nil && !info.IsDir() {

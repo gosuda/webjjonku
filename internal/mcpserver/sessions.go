@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -46,7 +47,6 @@ type chatSessionEntry struct {
 	chatID   string
 	guard    *loopguard.Guard
 	lastSeen time.Time
-	hydrated bool
 	elem     *list.Element
 }
 
@@ -61,8 +61,8 @@ type SessionStore struct {
 	sessions map[string]*chatSessionEntry
 	order    *list.List // front = MRU, back = LRU; Value = *chatSessionEntry
 
-	lockMu sync.Mutex // guards fileLocks
-	locks  map[string]*sync.Mutex
+	lockSeed maphash.Seed
+	locks    [64]sync.Mutex
 }
 
 // NewSessionStore creates a SessionStore rooted at configDir using defaultGuard for DefaultID.
@@ -79,7 +79,7 @@ func NewSessionStore(configDir string, defaultGuard *loopguard.Guard, nowFn func
 		defaultGuard: defaultGuard,
 		sessions:     make(map[string]*chatSessionEntry),
 		order:        list.New(),
-		locks:        make(map[string]*sync.Mutex),
+		lockSeed:     maphash.MakeSeed(),
 	}
 }
 
@@ -96,23 +96,26 @@ func (s *SessionStore) GuardFor(chatID string) *loopguard.Guard {
 	return s.touchLocked(chatID).guard
 }
 
-// TouchAndHydrate records activity for chatID and, on first sight in this Hub process,
-// rehydrates any persisted activeRoot from disk into ws.
 func (s *SessionStore) TouchAndHydrate(chatID string, ws *workspace.Manager) {
 	if s == nil || !chatctx.IsExplicitID(chatID) {
 		return
 	}
 	s.mu.Lock()
-	entry := s.touchLocked(chatID)
-	needHydrate := !entry.hydrated
-	entry.hydrated = true
+	s.touchLocked(chatID)
 	s.mu.Unlock()
 
-	if !needHydrate || ws == nil || s.configDir == "" {
+	if ws == nil || s.configDir == "" || ws.RefreshCachedChatRoot(chatID) {
 		return
 	}
-	if rec, ok := s.loadPersisted(chatID); ok && rec.ActiveRoot != "" {
-		ws.RestoreActiveRootFor(chatID, rec.ActiveRoot)
+	_, filePath, lockPath := s.sessionPaths(chatID)
+	pm := s.pathMutex(lockPath)
+	pm.Lock()
+	defer pm.Unlock()
+	if ws.RefreshCachedChatRoot(chatID) {
+		return
+	}
+	if root, ok := loadPersistedRoot(filePath); ok {
+		ws.RestoreActiveRootFor(chatID, root)
 	}
 }
 
@@ -123,8 +126,7 @@ func (s *SessionStore) SaveActiveRoot(chatID, activeRoot string) {
 		return
 	}
 	s.mu.Lock()
-	entry := s.touchLocked(chatID)
-	entry.hydrated = true
+	s.touchLocked(chatID)
 	s.mu.Unlock()
 
 	rec := persistedChatSession{
@@ -207,14 +209,7 @@ func (s *SessionStore) touchLocked(chatID string) *chatSessionEntry {
 }
 
 func (s *SessionStore) pathMutex(lockPath string) *sync.Mutex {
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
-	m, ok := s.locks[lockPath]
-	if !ok {
-		m = &sync.Mutex{}
-		s.locks[lockPath] = m
-	}
-	return m
+	return &s.locks[maphash.String(s.lockSeed, lockPath)%uint64(len(s.locks))]
 }
 
 func (s *SessionStore) sessionPaths(chatID string) (dir, filePath, lockPath string) {
@@ -223,21 +218,16 @@ func (s *SessionStore) sessionPaths(chatID string) (dir, filePath, lockPath stri
 	return dir, filepath.Join(dir, stem+".json"), filepath.Join(dir, stem+".lock")
 }
 
-func (s *SessionStore) loadPersisted(chatID string) (persistedChatSession, bool) {
-	_, filePath, lockPath := s.sessionPaths(chatID)
-	pm := s.pathMutex(lockPath)
-	pm.Lock()
-	defer pm.Unlock()
-
+func loadPersistedRoot(filePath string) (string, bool) {
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
-		return persistedChatSession{}, false
+		return "", errors.Is(err, os.ErrNotExist)
 	}
 	var rec persistedChatSession
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return persistedChatSession{}, false
+		return "", false
 	}
-	return rec, true
+	return rec.ActiveRoot, true
 }
 
 func (s *SessionStore) savePersisted(chatID string, rec persistedChatSession) error {

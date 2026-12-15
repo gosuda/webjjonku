@@ -93,132 +93,81 @@ func BuildFileDiff(
 
 	if created {
 		fd.Added = len(afterLines)
-		limit := min(maxLines, DefaultCreatedPreviewLines)
-		if len(afterLines) == 0 {
+		show := min(fd.Added, maxLines, DefaultCreatedPreviewLines)
+		if show == 0 {
 			return fd
 		}
-		show := min(len(afterLines), limit)
 		hunk := DiffHunk{
 			StartLine: 1,
-			Lines:     make([]DiffLine, 0, show),
+			Lines:     make([]DiffLine, show),
 		}
-		for i := 0; i < show; i++ {
-			hunk.Lines = append(hunk.Lines, DiffLine{
+		for i := range show {
+			hunk.Lines[i] = DiffLine{
 				Kind:    DiffInsert,
 				NewLine: i + 1,
 				Text:    afterLines[i],
-			})
+			}
 		}
 		fd.Hunks = []DiffHunk{hunk}
-		if len(afterLines) > show {
-			fd.Truncated = len(afterLines) - show
-		}
+		fd.Truncated = fd.Added - show
 		return fd
 	}
 
-	ops := MyersDiff(beforeLines, afterLines)
-	nOps := len(ops)
-	if nOps == 0 {
-		return fd
-	}
-
-	keep := make([]bool, nOps)
-	for i, op := range ops {
-		switch op.Kind {
-		case DiffInsert:
-			fd.Added++
-		case DiffDelete:
-			fd.Deleted++
-		}
-		if op.Kind == DiffEqual {
-			continue
-		}
-		keep[i] = true
-		ctx := 0
-		for j := i - 1; j >= 0 && ctx < DefaultDiffContextLines; j-- {
-			if ops[j].Kind == DiffEqual {
-				keep[j] = true
-				ctx++
-			} else {
-				break
-			}
-		}
-		ctx = 0
-		for j := i + 1; j < nOps && ctx < DefaultDiffContextLines; j++ {
-			if ops[j].Kind == DiffEqual {
-				keep[j] = true
-				ctx++
-			} else {
-				break
-			}
-		}
-	}
-
-	if fd.Added == 0 && fd.Deleted == 0 {
-		return fd
-	}
-
-	var allHunks []DiffHunk
-	var cur *DiffHunk
-	for i, op := range ops {
-		if !keep[i] {
-			if cur != nil {
-				allHunks = append(allHunks, *cur)
-				cur = nil
-			}
-			continue
-		}
-		if cur == nil {
-			startLine := op.NewLine
-			if startLine <= 0 {
-				startLine = op.OldLine
-			}
-			cur = &DiffHunk{
-				StartLine: startLine,
-			}
-		}
-		cur.Lines = append(cur.Lines, DiffLine{
-			Kind:    op.Kind,
-			OldLine: op.OldLine,
-			NewLine: op.NewLine,
-			Text:    op.Text,
-		})
-	}
-	if cur != nil {
-		allHunks = append(allHunks, *cur)
-	}
-
-	// Populate enclosing syntax header per hunk and apply maxLines truncation budget.
-	emitted := 0
-	omitted := 0
 	targetPath := absPath
 	if moveAbsPath != "" {
 		targetPath = moveAbsPath
 	}
 
-	for _, h := range allHunks {
-		if emitted >= maxLines {
-			omitted += len(h.Lines)
+	ops := MyersDiff(beforeLines, afterLines)
+	remaining := maxLines
+	for i := 0; i < len(ops); {
+		if ops[i].Kind == DiffEqual {
+			i++
 			continue
 		}
-		h.Context = hunkSyntaxContext(targetPath, beforeLines, afterLines, h)
-		remaining := maxLines - emitted
-		if len(h.Lines) > remaining {
-			omitted += len(h.Lines) - remaining
-			h.Lines = h.Lines[:remaining]
+
+		start := max(0, i-DefaultDiffContextLines)
+		end := i
+		for ; i < len(ops) && i-DefaultDiffContextLines <= end; i++ {
+			switch ops[i].Kind {
+			case DiffEqual:
+				continue
+			case DiffInsert:
+				fd.Added++
+			case DiffDelete:
+				fd.Deleted++
+			}
+			end = min(len(ops), i+1+DefaultDiffContextLines)
 		}
-		emitted += len(h.Lines)
-		fd.Hunks = append(fd.Hunks, h)
+
+		span := ops[start:end]
+		show := min(remaining, len(span))
+		fd.Truncated += len(span) - show
+		if show == 0 {
+			continue
+		}
+
+		hunk := DiffHunk{
+			StartLine: span[0].NewLine,
+			Lines:     make([]DiffLine, show),
+		}
+		if hunk.StartLine <= 0 {
+			hunk.StartLine = span[0].OldLine
+		}
+		for j, op := range span[:show] {
+			hunk.Lines[j] = DiffLine(op)
+		}
+		hunk.Context = hunkSyntaxContext(targetPath, beforeLines, afterLines, span)
+		fd.Hunks = append(fd.Hunks, hunk)
+		remaining -= show
 	}
-	fd.Truncated = omitted
 	return fd
 }
 
-func hunkSyntaxContext(filename string, beforeLines, afterLines []string, h DiffHunk) string {
-	// Prefer locating the first inserted/modified line in afterLines, falling back to deleted line in beforeLines.
+func hunkSyntaxContext(filename string, beforeLines, afterLines []string, span []DiffOp) string {
 	anchorNew := 0
 	anchorOld := 0
-	for _, ln := range h.Lines {
+	for _, ln := range span {
 		if ln.Kind == DiffInsert && ln.NewLine > 0 {
 			anchorNew = ln.NewLine
 			break
@@ -232,8 +181,6 @@ func hunkSyntaxContext(filename string, beforeLines, afterLines []string, h Diff
 		frames = EnclosingConstructs(filename, afterLines, anchorNew)
 	} else if anchorOld > 0 && len(beforeLines) > 0 {
 		frames = EnclosingConstructs(filename, beforeLines, anchorOld)
-	} else if h.StartLine > 0 && len(afterLines) > 0 {
-		frames = EnclosingConstructs(filename, afterLines, h.StartLine)
 	}
 	if len(frames) == 0 {
 		return ""

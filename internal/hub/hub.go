@@ -1,13 +1,9 @@
 package hub
 
 import (
-	"bufio"
 	"context"
-	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
 	"os"
@@ -30,7 +26,6 @@ import (
 	"gosuda.org/webjjonku/internal/tunnel"
 	_ "gosuda.org/webjjonku/internal/tunnel/portal"
 	_ "gosuda.org/webjjonku/internal/tunnel/relay"
-	"gosuda.org/webjjonku/internal/workspace"
 )
 
 const (
@@ -152,7 +147,7 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		idleTimeout = defaultIdleTimeout
 	}
 
-	// 1. Acquire singleton profile flock before touching sockets or servers.
+	// Acquire singleton profile flock before touching sockets or servers.
 	lockHandle, err := lock.Acquire(configDir, lock.InstanceInfo{
 		Profile: profile,
 		Port:    cfg.Port,
@@ -167,7 +162,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	}()
 
-	// 2. Create MCP runtime.
 	rt, err := mcpserver.NewRuntime(parentCtx, mcpserver.RuntimeOptions{
 		ConfigDir: configDir,
 		Profile:   profile,
@@ -185,7 +179,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	}()
 
-	// 3. Determine effective sub-path prefix and initial public URL.
 	tunnelProvider := cfg.EffectiveTunnelProvider()
 	rawBase := cfg.BasePath
 	if rawBase == "" && tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(cfg.Relay.URL) != "" {
@@ -198,7 +191,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		effectiveBase = rawBase
 	}
 
-	// 4. Initialize scrypt-free Auth engine.
 	effectiveAuthCfg := cfg.Auth
 	if tunnelProvider == config.TunnelProviderPortal {
 		// Portal mode uses Local TLS + OAuth 2.1 / Bearer (/mcp) only.
@@ -224,7 +216,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	}()
 
-	// 5. Start local Streamable HTTP transport server.
 	var hubRef atomic.Pointer[Hub]
 	transportSrv, err := transport.NewServer(transport.Config{
 		Addr:             fmt.Sprintf("127.0.0.1:%d", cfg.Port),
@@ -285,7 +276,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 	publicBaseURL := resolvePublicBaseURL(cfg.PublicURL, cfg.Relay.URL, localBaseURL, effectiveBase, profile)
 	transportSrv.SetPublicBaseURL(publicBaseURL)
 
-	// 6. Start local Multi-Attach IPC listener.
 	ipcLn, ipcNet, ipcAddr, ipcCleanup, err := listenIPC(configDir)
 	if err != nil {
 		return nil, fmt.Errorf("start hub IPC listener: %w", err)
@@ -297,7 +287,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	}()
 
-	// 7. Publish live hub metadata to instance.lock.
 	if err := lockHandle.Update(lock.InstanceInfo{
 		Profile:       profile,
 		Port:          boundPort,
@@ -337,7 +326,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 	}
 	hubRef.Store(h)
 
-	// Wire runtime hooks to transport and attached terminal live feed.
 	rt.SetOnServerRebuilt(transportSrv.SetMCPServer)
 	rt.SetOnSSEEvent(func(eventType string, payload any) {
 		if ev, ok := runtimeEventToHubEvent(eventType, payload); ok {
@@ -345,7 +333,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	})
 
-	// Optional OS sleep inhibition.
 	if cfg.KeepAwake {
 		if stopFn, sleepErr := platform.InhibitSleep(hubCtx); sleepErr != nil {
 			logger.Warn().Err(sleepErr).Msg("failed to inhibit sleep")
@@ -402,60 +389,33 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 						_ = lockHandle.Update(curInfo)
 						h.lockMu.Unlock()
 					}
-					h.broadcast(Event{
-						Time:    ev.Time,
-						Level:   "info",
-						Kind:    "relay",
-						Summary: ev.Summary,
-					})
-				case tunnel.StateConnecting, tunnel.StatePendingApproval:
+				case tunnel.StateConnecting, tunnel.StatePendingApproval, tunnel.StateDisconnected, tunnel.StateFailed:
 					h.relayConnected.Store(false)
-					h.broadcast(Event{
-						Time:    ev.Time,
-						Level:   "info",
-						Kind:    "relay",
-						Summary: ev.Summary,
-					})
+				}
+
+				event, ok := tunnelEventToHubEvent(ev)
+				if !ok {
+					return
+				}
+				switch ev.State {
 				case tunnel.StateWarning:
-					errText := ""
-					if ev.Err != nil {
-						errText = ev.Err.Error()
-					}
 					rt.RecordFailure(failure.Input{
 						Class:     failure.ClassRelay,
 						Component: ev.Provider,
 						Error:     ev.Summary,
-						Detail:    errText,
-					})
-					h.broadcast(Event{
-						Time:    ev.Time,
-						Level:   "warn",
-						Kind:    "relay",
-						Error:   errText,
-						Summary: ev.Summary,
+						Detail:    event.Error,
 					})
 				case tunnel.StateDisconnected, tunnel.StateFailed:
-					h.relayConnected.Store(false)
-					errText := ""
-					if ev.Err != nil {
-						errText = ev.Err.Error()
-						if !errors.Is(ev.Err, context.Canceled) {
-							rt.RecordFailure(failure.Input{
-								Class:     failure.ClassRelay,
-								Component: ev.Provider,
-								Error:     errText,
-								Detail:    ev.Summary,
-							})
-						}
+					if ev.Err != nil && !errors.Is(ev.Err, context.Canceled) {
+						rt.RecordFailure(failure.Input{
+							Class:     failure.ClassRelay,
+							Component: ev.Provider,
+							Error:     event.Error,
+							Detail:    ev.Summary,
+						})
 					}
-					h.broadcast(Event{
-						Time:    ev.Time,
-						Level:   "warn",
-						Kind:    "relay",
-						Error:   errText,
-						Summary: ev.Summary,
-					})
 				}
+				h.broadcast(event)
 			},
 		})
 		if tErr != nil {
@@ -476,7 +436,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 			}()
 		}
 	}
-	// Start IPC accept loop.
 	h.wg.Add(1)
 	go h.acceptIPCLoop()
 
@@ -588,245 +547,10 @@ func (h *Hub) Auth() *auth.Engine {
 	return h.authEngine
 }
 
-func (h *Hub) acceptIPCLoop() {
-	defer h.wg.Done()
-	for {
-		conn, err := h.ipcLn.Accept()
-		if err != nil {
-			if h.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return
-			}
-			continue
-		}
-		h.wg.Add(1)
-		go func(c net.Conn) {
-			defer h.wg.Done()
-			h.handleIPCConn(c)
-		}(conn)
-	}
-}
-
-func (h *Hub) handleIPCConn(conn net.Conn) {
-	defer conn.Close()
-
-	reader := bufio.NewReaderSize(conn, 64*1024)
-	line, err := readLineLimited(reader, maxIPCMessageBytes)
-	if err != nil {
-		return
-	}
-
-	var req Request
-	if err := json.Unmarshal(line, &req); err != nil {
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: "invalid request json"})
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(h.ipcToken)) != 1 {
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: "unauthorized ipc token"})
-		return
-	}
-
-	switch req.Action {
-	case ActionStatus:
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		return
-
-	case ActionRotateKeys:
-		if _, _, _, err := h.authEngine.RotateKeys(); err != nil {
-			_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: err.Error()})
-			return
-		}
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		return
-
-	case ActionRevokeAll:
-		if err := h.authEngine.RevokeAll(); err != nil {
-			_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: err.Error()})
-			return
-		}
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		return
-
-	case ActionConfigPatch:
-		if req.ConfigPatch == nil {
-			_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: "missing configPatch"})
-			return
-		}
-		if err := h.applyConfigPatch(req.ConfigPatch); err != nil {
-			_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: err.Error()})
-			return
-		}
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		return
-
-	case ActionShutdown:
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		go h.cancel()
-		return
-
-	case ActionAttach:
-		h.handleAttach(conn, reader, req.Attach)
-		return
-
-	default:
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: "unknown action: " + req.Action})
-		return
-	}
-}
-
-func (h *Hub) handleAttach(conn net.Conn, reader *bufio.Reader, req *AttachRequest) {
-	if req == nil || strings.TrimSpace(req.Root) == "" {
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: "attach root is required"})
-		return
-	}
-
-	mt, err := h.runtime.Workspace().AttachMount(workspace.Mount{
-		Alias:    req.Alias,
-		Root:     req.Root,
-		Env:      req.Env,
-		GitName:  req.GitName,
-		GitEmail: req.GitEmail,
-	})
-	if err != nil {
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: err.Error()})
-		return
-	}
-
-	// Ensure runtime subsystems (skills, checkpoints, search) track the newly attached active root.
-	h.runtime.OnWorkspaceSwitch(h.ctx, h.runtime.Workspace().ActiveRoot())
-
-	sub := h.registerAttacher()
-	defer func() {
-		h.unregisterAttacher(sub.id)
-		_ = h.runtime.Workspace().DetachMount(mt.ID)
-		if active := h.runtime.Workspace().ActiveRoot(); active != "" {
-			h.runtime.OnWorkspaceSwitch(h.ctx, active)
-		}
-		h.broadcast(Event{
-			Time:        time.Now().UTC(),
-			Level:       "info",
-			Kind:        "detach",
-			Workspace:   mt.Root,
-			TargetPath:  mt.Root,
-			TargetExtra: mt.Alias,
-			Summary:     fmt.Sprintf("detached [%s] %s", mt.Alias, mt.Root),
-		})
-	}()
-
-	h.broadcast(Event{
-		Time:        time.Now().UTC(),
-		Level:       "info",
-		Kind:        "attach",
-		Workspace:   mt.Root,
-		TargetPath:  mt.Root,
-		TargetExtra: mt.Alias,
-		Summary:     fmt.Sprintf("attached [%s] %s", mt.Alias, mt.Root),
-	})
-
-	st := h.Status()
-	if err := writeIPCMessage(conn, Message{
-		Type:    MsgTypeOK,
-		MountID: mt.ID,
-		Alias:   mt.Alias,
-		Root:    mt.Root,
-		Status:  &st,
-	}); err != nil {
-		return
-	}
-
-	// Detect client disconnect (Ctrl-C / terminal closed / SIGKILL -> kernel socket EOF).
-	peerClosed := make(chan struct{})
-	go func() {
-		defer close(peerClosed)
-		buf := make([]byte, 256)
-		for {
-			if _, err := reader.Read(buf); err != nil {
-				return
-			}
-		}
-	}()
-
-	for {
-		select {
-		case <-peerClosed:
-			return
-		case <-h.ctx.Done():
-			return
-		case <-sub.done:
-			return
-		case msg := <-sub.ch:
-			if err := writeIPCMessage(conn, msg); err != nil {
-				return
-			}
-		}
-	}
-}
-
-func (h *Hub) registerAttacher() *subscriber {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.idleTimer != nil {
-		h.idleTimer.Stop()
-		h.idleTimer = nil
-	}
-	h.nextSubID++
-	sub := &subscriber{
-		id:   h.nextSubID,
-		ch:   make(chan Message, 128),
-		done: make(chan struct{}),
-	}
-	h.subs[sub.id] = sub
-	h.attachers++
-	h.hadAttach = true
-	return sub
-}
-
-func (h *Hub) unregisterAttacher(id uint64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if sub, ok := h.subs[id]; ok {
-		delete(h.subs, id)
-		close(sub.done)
-	}
-	if h.attachers > 0 {
-		h.attachers--
-	}
-	if !h.keepHub && h.hadAttach && h.attachers == 0 && !h.closed {
-		if h.idleTimer != nil {
-			h.idleTimer.Stop()
-		}
-		h.idleTimer = time.AfterFunc(h.idleTimeout, func() {
-			h.mu.Lock()
-			shouldStop := !h.keepHub && h.attachers == 0 && !h.closed
-			h.mu.Unlock()
-			if shouldStop {
-				h.cancel()
-			}
-		})
-	}
-}
-
-func (h *Hub) broadcast(ev Event) {
-	if h.onEvent != nil {
-		h.onEvent(ev)
-	}
-	msg := Message{Type: MsgTypeEvent, Event: &ev}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, sub := range h.subs {
-		select {
-		case sub.ch <- msg:
-		default:
-			// Drop slow subscriber event instead of blocking tool execution.
-		}
-	}
-}
-
 func (h *Hub) applyConfigPatch(p *ConfigPatch) error {
+	if p == nil {
+		return errors.New("missing configPatch")
+	}
 	_, err := h.runtime.UpdateConfig(func(cfg *config.Config) error {
 		if p.AllowWrite != nil {
 			cfg.AllowWrite = *p.AllowWrite
@@ -913,136 +637,4 @@ func resolvePublicBaseURL(explicitPublicURL, relayURL, localBaseURL, effectiveBa
 		}
 	}
 	return strings.TrimRight(localBaseURL, "/") + effectiveBase
-}
-
-func httpLogToHubEvent(ev transport.HTTPLogEvent) Event {
-	level := "info"
-	switch {
-	case ev.Status >= 500:
-		level = "error"
-	case ev.Status >= 400:
-		level = "warn"
-	}
-
-	verboseOnly := ev.Status < 400 && (ev.IsHealth || ev.RPCMethod == "tools/call")
-	summary := fmt.Sprintf("%s %s %d (%dms)", ev.Method, ev.Path, ev.Status, ev.DurationMs)
-	if ev.RPCMethod != "" {
-		summary += " rpc=" + ev.RPCMethod
-	}
-	if ev.ChatID != "" {
-		summary += " chat=" + ev.ChatID
-	}
-	if ev.Error != "" {
-		summary += " err=" + ev.Error
-	}
-
-	return Event{
-		Time:        ev.Time,
-		Level:       level,
-		Kind:        "http",
-		Summary:     summary,
-		VerboseOnly: verboseOnly,
-		Method:      ev.Method,
-		Path:        ev.Path,
-		StatusCode:  ev.Status,
-		DurationMs:  ev.DurationMs,
-		RPCMethod:   ev.RPCMethod,
-		ChatID:      ev.ChatID,
-		Error:       ev.Error,
-	}
-}
-
-func runtimeEventToHubEvent(eventType string, payload any) (Event, bool) {
-	switch eventType {
-	case "tool_live":
-		if tl, ok := payload.(mcpserver.ToolLiveEvent); ok {
-			level := "info"
-			if tl.Status == "error" {
-				level = "warn"
-			}
-			summary := fmt.Sprintf("tool %s (%s, %dms)", tl.Tool, tl.Status, tl.DurationMs)
-			if tl.ChatID != "" {
-				summary += " chat=" + tl.ChatID
-			}
-			return Event{
-				Time:        tl.Time,
-				Level:       level,
-				Kind:        "tool",
-				Summary:     summary,
-				DurationMs:  tl.DurationMs,
-				ChatID:      tl.ChatID,
-				Tool:        tl.Tool,
-				ToolStatus:  tl.Status,
-				Workspace:   tl.Workspace,
-				TargetPath:  tl.TargetPath,
-				TargetExtra: tl.TargetExtra,
-				Command:     tl.Command,
-				Pattern:     tl.Pattern,
-				Action:      tl.Action,
-				Count:       tl.Count,
-				Error:       tl.Error,
-				Meta:        tl.Meta,
-				Entries:     tl.Entries,
-				Body:        tl.Body,
-				Diagnostics: tl.Diagnostics,
-				Diffs:       tl.Diffs,
-			}, true
-		}
-	case "audit":
-		// When tool_live is emitted alongside audit by the middleware pipeline,
-		// ignore audit here to avoid duplicate lines; keep helper for direct tests.
-		return Event{}, false
-	case "tool_call":
-		if m, ok := payload.(map[string]any); ok {
-			tool, _ := m["tool"].(string)
-			status, _ := m["status"].(string)
-			chatID, _ := m["chatId"].(string)
-			if chatID == "" {
-				chatID, _ = m["chat_id"].(string)
-			}
-			if tool != "" {
-				summary := fmt.Sprintf("tool %s (%s)", tool, status)
-				if chatID != "" {
-					summary += " chat=" + chatID
-				}
-				return Event{
-					Time:       time.Now().UTC(),
-					Level:      "info",
-					Kind:       "tool",
-					ChatID:     chatID,
-					Tool:       tool,
-					ToolStatus: status,
-					Summary:    summary,
-				}, true
-			}
-		}
-	}
-	return Event{}, false
-}
-
-func readLineLimited(r *bufio.Reader, limit int) ([]byte, error) {
-	var out []byte
-	for {
-		frag, isPrefix, err := r.ReadLine()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, frag...)
-		if len(out) > limit {
-			return nil, errors.New("ipc message exceeds size limit")
-		}
-		if !isPrefix {
-			return out, nil
-		}
-	}
-}
-
-func writeIPCMessage(w io.Writer, msg Message) error {
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	_, err = w.Write(data)
-	return err
 }
