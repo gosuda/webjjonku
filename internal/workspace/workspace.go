@@ -203,17 +203,24 @@ func (m *Manager) activeRootForLocked(chatID string) string {
 
 func (m *Manager) TouchChatRoot(chatID string) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	st := m.sessions[chatID]
 	if st == nil {
+		m.mu.Unlock()
 		return false
 	}
 	m.sessionOrder.MoveToFront(st.elem)
-	if st.pendingRoot == "" {
-		return true
+	pending := st.pendingRoot
+	if pending != "" {
+		if _, _, allowed := m.matchAllowedRootLocked(pending); !allowed {
+			pending = ""
+		}
 	}
-	_, _, canRestore := m.matchAllowedRootLocked(st.pendingRoot)
-	return !canRestore
+	m.mu.Unlock()
+
+	if pending != "" {
+		m.RestoreActiveRootFor(chatID, pending)
+	}
+	return true
 }
 
 func (m *Manager) RestoreActiveRootFor(chatID, targetPath string) bool {

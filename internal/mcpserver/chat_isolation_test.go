@@ -420,11 +420,14 @@ func TestSessionStoreRestoresChatWhenMountReturns(t *testing.T) {
 		selected = "c_000000000001"
 		cold     = "c_000000000002"
 		switched = "c_000000000003"
+		unsaved  = "c_000000000004"
 	)
-	if _, err := ws.SetActiveRootFor(t.Context(), selected, b.Root, false); err != nil {
-		t.Fatal(err)
+	for _, chat := range []string{selected, unsaved} {
+		if _, err := ws.SetActiveRootFor(t.Context(), chat, b.Root, false); err != nil {
+			t.Fatal(err)
+		}
+		ws.AckWorkspaceChangedFor(chat)
 	}
-	ws.AckWorkspaceChangedFor(selected)
 	for _, chat := range []string{selected, cold, switched} {
 		store.SaveActiveRoot(chat, b.Root)
 	}
@@ -444,6 +447,7 @@ func TestSessionStoreRestoresChatWhenMountReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(selected, a.Root, true)
+	check(unsaved, a.Root, true)
 	check(cold, a.Root, false)
 	check(switched, a.Root, false)
 	if _, err := ws.SetActiveRootFor(t.Context(), switched, a.Root, false); err != nil {
@@ -451,6 +455,7 @@ func TestSessionStoreRestoresChatWhenMountReturns(t *testing.T) {
 	}
 	attach(b.Root)
 	check(selected, b.Root, true)
+	check(unsaved, b.Root, true)
 	check(cold, b.Root, false)
 	check(switched, a.Root, false)
 }
