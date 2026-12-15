@@ -55,10 +55,12 @@ type stagedSection struct {
 	canonical         string
 	moveDest          string
 	moveDisplay       string
+	movedOver         *virtualFile
 	created           bool
 	removed           bool
 	changed           bool
 	beforeLines       []string
+	beforeRaw         string
 	afterLines        []string
 	afterRaw          string
 	oldTag            string
@@ -275,6 +277,7 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 				removed:           hasRem,
 				changed:           changed,
 				beforeLines:       tf.lines,
+				beforeRaw:         rawText,
 				afterLines:        rec.afterLines,
 				afterRaw:          afterRaw,
 				oldTag:            actualTag,
@@ -350,6 +353,7 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 			removed:           hasRem,
 			changed:           changed,
 			beforeLines:       tf.lines,
+			beforeRaw:         rawText,
 			afterLines:        afterLines,
 			afterRaw:          afterRaw,
 			oldTag:            actualTag,
@@ -397,28 +401,8 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		return res, nil
 	}
 
-	// Commit disk writes BEFORE committing clipboard or EditStore state.
-	// If any disk operation fails, clipboard and store remain unchanged (transactional rollback).
-	for _, st := range staged {
-		if err := ctx.Err(); err != nil {
-			return ApplyResult{}, err
-		}
-		if st.removed {
-			if err := fs.RemoveFile(st.canonical); err != nil {
-				return ApplyResult{}, fmt.Errorf("removing %q: %w", st.displayPath, err)
-			}
-			continue
-		}
-		if st.changed {
-			if err := fs.WriteFileAtomic(st.canonical, []byte(st.afterRaw)); err != nil {
-				return ApplyResult{}, fmt.Errorf("writing %q: %w", st.displayPath, err)
-			}
-		}
-		if st.moveDest != "" {
-			if err := fs.RenameFile(st.canonical, st.moveDest); err != nil {
-				return ApplyResult{}, fmt.Errorf("moving %q to %q: %w", st.displayPath, st.moveDisplay, err)
-			}
-		}
+	if err := commitStaged(ctx, fs, staged); err != nil {
+		return ApplyResult{}, err
 	}
 
 	// All disk writes succeeded: build compact previews, commit clipboard, reset no-op state, and update EditStore.
@@ -508,6 +492,110 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 	return res, nil
 }
 
+func commitStaged(ctx context.Context, fs FileIO, staged []stagedSection) (err error) {
+	var applied []stagedSection
+	defer func() {
+		if err != nil && len(applied) != 0 {
+			err = rollbackStaged(fs, applied, err)
+		}
+	}()
+
+	for i := range staged {
+		st := &staged[i]
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !st.changed {
+			continue
+		}
+		if st.removed {
+			if err := fs.RemoveFile(st.canonical); err != nil {
+				return fmt.Errorf("removing %q: %w", st.displayPath, err)
+			}
+		} else if err := fs.WriteFileAtomic(st.canonical, []byte(st.afterRaw)); err != nil {
+			return fmt.Errorf("writing %q: %w", st.displayPath, err)
+		}
+		applied = staged[:i+1]
+
+		if st.moveDest == "" {
+			continue
+		}
+		if err := st.commitMove(ctx, fs); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (st *stagedSection) commitMove(ctx context.Context, fs FileIO) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	before, err := readPatchFile(fs, st.moveDest)
+	if err != nil {
+		return fmt.Errorf("reading MV destination %q: %w", st.moveDisplay, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := fs.RenameFile(st.canonical, st.moveDest); err != nil {
+		return fmt.Errorf("moving %q to %q: %w", st.displayPath, st.moveDisplay, err)
+	}
+	st.movedOver = &before
+	return nil
+}
+
+func readPatchFile(fs FileIO, path string) (virtualFile, error) {
+	raw, err := fs.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return virtualFile{removed: true}, nil
+	}
+	if err != nil {
+		return virtualFile{}, err
+	}
+	return virtualFile{raw: string(raw)}, nil
+}
+
+func rollbackStaged(fs FileIO, applied []stagedSection, cause error) error {
+	blocked := make(map[string]bool)
+	restore := func(path string, before, after virtualFile) {
+		if blocked[path] || before == after {
+			return
+		}
+		current, err := readPatchFile(fs, path)
+		if err == nil {
+			switch {
+			case current != after:
+				err = errors.New("path changed after patch operation; refusing to overwrite")
+			case before.removed:
+				err = fs.RemoveFile(path)
+			default:
+				err = fs.WriteFileAtomic(path, []byte(before.raw))
+			}
+		}
+		if err != nil {
+			blocked[path] = true
+			cause = errors.Join(cause, fmt.Errorf("rollback %q: %w", path, err))
+		}
+	}
+
+	for i := len(applied) - 1; i >= 0; i-- {
+		st := &applied[i]
+		if !st.changed {
+			continue
+		}
+		after := virtualFile{raw: st.afterRaw}
+		if st.movedOver != nil {
+			restore(st.moveDest, *st.movedOver, after)
+		}
+		if st.removed || st.movedOver != nil {
+			after = virtualFile{removed: true}
+		}
+		restore(st.canonical, virtualFile{raw: st.beforeRaw, removed: st.created}, after)
+	}
+	return cause
+}
+
 func updateVFS(vfs map[string]virtualFile, canonical, moveDest, afterRaw string, removed bool) {
 	if removed {
 		vfs[canonical] = virtualFile{removed: true}
@@ -577,6 +665,21 @@ func resolveSectionOps(canonical string, lines []string, ops []Operation) ([]res
 			}
 		}
 		spans = append(spans, span{start: r.start, end: r.end, lineNo: r.op.LineNo})
+	}
+	for _, r := range resolved {
+		if r.op.Kind != OpPutBefore && r.op.Kind != OpPasteBefore {
+			continue
+		}
+		for _, span := range spans {
+			if span.start < r.start && r.start <= span.end {
+				return nil, &ParseError{
+					Line: r.op.LineNo,
+					Code: "OVERLAPPING_RANGE",
+					Message: fmt.Sprintf("PUT <%d overlaps range %d.=%d on line %d; use PUT <%d or PUT >%d instead",
+						r.start, span.start, span.end, span.lineNo, span.start, span.end),
+				}
+			}
+		}
 	}
 	return resolved, nil
 }

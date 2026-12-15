@@ -721,11 +721,161 @@ func TestClipboardAmbiguityAndTransactionalRollback(t *testing.T) {
 		t.Fatalf("expected write error to fail Apply")
 	}
 	delete(fs.failWriteOn, "/b.txt")
+	if got, ok := fs.get("a.txt"); !ok || got != src {
+		t.Errorf("failed paste left source %q, exists=%t; want %q", got, ok, src)
+	}
 
 	// Subsequent call attempting to paste @saved MUST fail because rollback left @saved uncommitted.
 	pastePatch := fmt.Sprintf("[b.txt#%s]\nPUT >$ @saved\n", tagB)
 	if _, err := store.Apply(context.Background(), pastePatch, fs); err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("expected @saved to be empty after transactional rollback, got %v", err)
+	}
+}
+
+type renameHookIO struct {
+	FileIO
+	rename func(string, string) error
+}
+
+func (f renameHookIO) RenameFile(from, to string) error {
+	return f.rename(from, to)
+}
+
+func TestApplyRestoresFilesOnFailedOrCanceledMove(t *testing.T) {
+	t.Parallel()
+
+	for _, stop := range []string{"failure", "cancellation"} {
+		t.Run(stop, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			fs := &OSFileIO{BaseDir: dir}
+			original := map[string]string{
+				"stale.txt": "\ufeffchanged  \r\nlast\t",
+				"empty.txt": "",
+				"src.txt":   "original\r\n",
+				"dst.txt":   "binary\x00destination",
+			}
+			for name, raw := range original {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(raw), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			store := NewEditStore()
+			stalePath := filepath.Join(dir, "stale.txt")
+			staleTag := store.RecordSnapshot(stalePath, "old\n", nil)
+			patch := fmt.Sprintf(`[stale.txt#%s]
+PUT >$:
++appended
+[empty.txt#%s]
+REM
+[src.txt#%s]
+PUT 1:
++moved
+MV dst.txt
+[src.txt#NEW]
+PUT >$:
++recreated
+[dst.txt#%s]
+PUT 1:
++changed
+MV final.txt
+`, staleTag, FileHash(""), FileHash(original["src.txt"]), FileHash("moved\r\n"))
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			final := filepath.Join(dir, "final.txt")
+			wantErr := errors.New("rename failed")
+			if stop == "cancellation" {
+				wantErr = context.Canceled
+			}
+			io := renameHookIO{fs, func(from, to string) error {
+				if to != final {
+					return fs.RenameFile(from, to)
+				}
+				if stop == "failure" {
+					return wantErr
+				}
+				if err := fs.RenameFile(from, to); err != nil {
+					return err
+				}
+				cancel()
+				return nil
+			}}
+			if _, err := store.Apply(ctx, patch, io); !errors.Is(err, wantErr) {
+				t.Fatalf("Apply returned %v, want %v", err, wantErr)
+			}
+			for name, want := range original {
+				got, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil || string(got) != want {
+					t.Errorf("%s after rollback: %q, %v; want %q", name, got, err, want)
+				}
+			}
+			if _, err := os.Stat(final); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("new destination survived rollback: %v", err)
+			}
+			if snap, ok := store.Latest(stalePath); !ok || snap.Tag != staleTag {
+				t.Errorf("failed patch replaced the retained snapshot: %+v", snap)
+			}
+		})
+	}
+}
+
+func TestApplyRollbackPreservesLaterEditsAndReportsFailures(t *testing.T) {
+	t.Parallel()
+
+	fs := newMemFileIO(map[string]string{"a": "initial\n", "b": "initial\n", "c": "initial\n"})
+	moveErr := errors.New("move failed")
+	restoreErr := errors.New("restore failed")
+	io := renameHookIO{fs, func(_, _ string) error {
+		fs.set("a", "middle\n")
+		fs.failWriteOn["/b"] = restoreErr
+		return moveErr
+	}}
+	tag := FileHash("initial\n")
+	patch := "[created#NEW]\nPUT >$:\n+temporary\n" +
+		"[a#" + tag + "]\nPUT 1:\n+middle\n" +
+		"[a#" + FileHash("middle\n") + "]\nPUT 1:\n+last\n" +
+		"[b#" + tag + "]\nPUT 1:\n+new\n" +
+		"[c#" + tag + "]\nMV moved\n"
+	_, err := NewEditStore().Apply(t.Context(), patch, io)
+	if !errors.Is(err, moveErr) || !errors.Is(err, restoreErr) || !strings.Contains(err.Error(), "/a") {
+		t.Fatalf("expected move failure, failed restore and conflict on /a, got %v", err)
+	}
+	if got, ok := fs.get("a"); !ok || got != "middle\n" {
+		t.Errorf("rollback overwrote a later edit: %q, exists=%t", got, ok)
+	}
+	if _, ok := fs.get("created"); ok {
+		t.Error("rollback stopped before removing the newly created file")
+	}
+}
+
+func TestApplyRejectsInteriorInsertionsButKeepsRangeBoundaries(t *testing.T) {
+	t.Parallel()
+
+	const original = "a\nb\nc\nd\ne\n"
+	header := "[file.txt#" + FileHash(original) + "]\n"
+	for _, ops := range []string{
+		"PUT <3:\n+inside\nPUT 2.=4:\n+replacement\n",
+		"CUT 2.=4 @cut\nPUT <4 @cut\n",
+	} {
+		fs := newMemFileIO(map[string]string{"file.txt": original})
+		_, err := NewEditStore().Apply(t.Context(), header+ops, fs)
+		if parseErr, ok := errors.AsType[*ParseError](err); !ok || parseErr.Code != "OVERLAPPING_RANGE" {
+			t.Errorf("%q: expected an overlap error, got %v", ops, err)
+		}
+		if got, ok := fs.get("file.txt"); !ok || got != original {
+			t.Errorf("%q changed the file: %q, exists=%t", ops, got, ok)
+		}
+	}
+
+	fs := newMemFileIO(map[string]string{"file.txt": original})
+	patch := header + "PUT <2:\n+before\nPUT 2.=4:\n+replacement\nPUT <5:\n+after\n"
+	if _, err := NewEditStore().Apply(t.Context(), patch, fs); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := fs.get("file.txt"); got != "a\nbefore\nreplacement\nafter\ne\n" {
+		t.Errorf("boundary inserts misplaced: %q", got)
 	}
 }
 
