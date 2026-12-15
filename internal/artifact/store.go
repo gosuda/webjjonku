@@ -376,15 +376,15 @@ func validateSessionID(sessionID string) error {
 	}
 	for i := 0; i < len(sessionID); i++ {
 		c := sessionID[i]
-		ok := (c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			c == '.' || c == '_' || c == '-'
-		if !ok {
+		if !isSessionIDChar(c) {
 			return fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionID)
 		}
 	}
 	return nil
+}
+
+func isSessionIDChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
 }
 
 func (s *Store) allocNextID() int {

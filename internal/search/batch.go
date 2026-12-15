@@ -52,6 +52,19 @@ type BatchReadResult struct {
 	Items  []BatchItemResult
 }
 
+type batchWork struct {
+	firstIdx  int
+	item      BatchItem
+	label     string
+	output    string
+	errString string
+	truncated bool
+	commitFn  func(allowReadCache bool)
+	readMeta  *ReadResult
+	grepMeta  *GrepResult
+	globMeta  *GlobResult
+}
+
 // BatchRead executes up to 16 read/grep/glob sub-requests concurrently using
 // errgroup, deduplicating identical sub-requests, allocating a fair water-filling
 // byte quota across items, and committing readCache / EditStore provenance ONLY
@@ -67,7 +80,19 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 	if n > MaxBatchRequests {
 		return BatchReadResult{}, fmt.Errorf("%w (got %d)", ErrBatchTooLarge, n)
 	}
+	totalBudget := batchBudget(e, req)
+	ordered, uniqueList, err := dedupBatchRequests(req.Requests)
+	if err != nil {
+		return BatchReadResult{}, err
+	}
+	if err := e.runBatchWork(ctx, uniqueList, totalBudget); err != nil {
+		return BatchReadResult{}, err
+	}
+	e.applyBatchQuotas(ctx, uniqueList, totalBudget)
+	return buildBatchResult(req, ordered), nil
+}
 
+func batchBudget(e *Engine, req BatchReadRequest) int {
 	totalBudget := req.MaxBytes
 	if totalBudget <= 0 {
 		totalBudget = e.defaultBatchBytes
@@ -75,165 +100,174 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 	if totalBudget <= 0 {
 		totalBudget = DefaultBatchMaxBytes
 	}
+	return totalBudget
+}
 
-	type uniqueWork struct {
-		firstIdx  int
-		item      BatchItem
-		label     string
-		output    string
-		errString string
-		truncated bool
-		commitFn  func(allowReadCache bool)
-		readMeta  *ReadResult
-		grepMeta  *GrepResult
-		globMeta  *GlobResult
-	}
-
-	ordered := make([]*uniqueWork, n)
-	workByKey := make(map[any]*uniqueWork, n)
-	uniqueList := make([]*uniqueWork, 0, n)
-
-	for i, item := range req.Requests {
+func dedupBatchRequests(requests []BatchItem) ([]*batchWork, []*batchWork, error) {
+	n := len(requests)
+	ordered := make([]*batchWork, n)
+	workByKey := make(map[any]*batchWork, n)
+	uniqueList := make([]*batchWork, 0, n)
+	for i, item := range requests {
 		key, label, err := validateBatchItem(i, item)
 		if err != nil {
-			return BatchReadResult{}, err
+			return nil, nil, err
 		}
 		w := workByKey[key]
 		if w == nil {
-			w = &uniqueWork{firstIdx: i, item: item, label: label}
+			w = &batchWork{firstIdx: i, item: item, label: label}
 			workByKey[key] = w
 			uniqueList = append(uniqueList, w)
 		}
 		ordered[i] = w
 	}
+	return ordered, uniqueList, nil
+}
 
+func (e *Engine) runBatchWork(ctx context.Context, uniqueList []*batchWork, totalBudget int) error {
 	g, gctx := errgroup.WithContext(ctx)
 	for _, w := range uniqueList {
 		g.Go(func() error {
-			if err := gctx.Err(); err != nil {
-				return err
-			}
-			execRes, err := e.executeBatchItem(gctx, w.item, totalBudget)
-			if err != nil {
-				if gctx.Err() != nil {
-					return gctx.Err()
-				}
-				w.errString = err.Error()
-				return nil
-			}
-			w.output = execRes.output
-			w.truncated = execRes.truncated
-			w.commitFn = execRes.commitFn
-			w.readMeta = execRes.readMeta
-			w.grepMeta = execRes.grepMeta
-			w.globMeta = execRes.globMeta
-			return nil
+			return e.execBatchWork(gctx, w, totalBudget)
 		})
 	}
+	return g.Wait()
+}
 
-	if err := g.Wait(); err != nil {
-		return BatchReadResult{}, err
+func (e *Engine) execBatchWork(gctx context.Context, w *batchWork, totalBudget int) error {
+	if err := gctx.Err(); err != nil {
+		return err
 	}
+	execRes, err := e.executeBatchItem(gctx, w.item, totalBudget)
+	if err != nil {
+		if gctx.Err() != nil {
+			return gctx.Err()
+		}
+		w.errString = err.Error()
+		return nil
+	}
+	w.output = execRes.output
+	w.truncated = execRes.truncated
+	w.commitFn = execRes.commitFn
+	w.readMeta = execRes.readMeta
+	w.grepMeta = execRes.grepMeta
+	w.globMeta = execRes.globMeta
+	return nil
+}
 
+func (e *Engine) applyBatchQuotas(ctx context.Context, uniqueList []*batchWork, totalBudget int) {
 	// Compute fair water-filling per-item quotas so small items leave unused
 	// budget for larger items while no early large item starves later items.
 	bodyBudget := totalBudget - len(uniqueList)*batchSectionOverheadBytes
 	if bodyBudget < len(uniqueList)*minBatchItemQuotaBytes && totalBudget > 0 {
 		bodyBudget = totalBudget
 	}
-	quotas := computeFairBatchQuotas(uniqueList, bodyBudget, func(w *uniqueWork) int {
-		if w.errString != "" {
-			return len(w.errString)
-		}
-		return len(w.output)
-	})
-
+	quotas := computeFairBatchQuotas(uniqueList, bodyBudget, batchWorkSize)
 	// Enforce quotas and commit readCache / EditStore ONLY for actually delivered output.
 	for i, w := range uniqueList {
-		if w.errString != "" {
-			continue
-		}
-		quota := quotas[i]
-		if len(w.output) <= quota {
-			if w.commitFn != nil {
-				// Only cache in duplicate-read cache when the read was not truncated.
-				w.commitFn(!w.truncated)
-			}
-			continue
-		}
-
-		// Item exceeds its fair share: re-render reads at the exact quota so
-		// EditStore.SeenLines records ONLY delivered lines and readCache is skipped.
-		if w.item.Kind == "read" && w.item.Read != nil {
-			if quota < 64 {
-				w.output = "[Omitted due to batch_read budget; call read_file directly for this file]"
-				w.truncated = true
-				w.commitFn = nil
-				continue
-			}
-			subReq := *w.item.Read
-			subReq.MaxBytes = quota
-			subReq.DeferCommit = true
-			if reRes, rErr := e.ReadFile(ctx, subReq); rErr == nil {
-				w.output = reRes.Output
-				w.truncated = true
-				if reRes.Commit != nil {
-					// Record seen lines for delivered portion only; NEVER populate readCache.
-					reRes.Commit(false)
-				}
-				continue
-			}
-		}
-
-		// Fallback line-boundary truncation for grep/glob or re-read fallback.
-		w.output = truncateBatchOutput(w.output, quota)
-		w.truncated = true
-		// Never commit readCache for truncated output.
+		e.applyWorkQuota(ctx, w, quotas[i])
 	}
+}
 
+func batchWorkSize(w *batchWork) int {
+	if w.errString != "" {
+		return len(w.errString)
+	}
+	return len(w.output)
+}
+
+func (e *Engine) applyWorkQuota(ctx context.Context, w *batchWork, quota int) {
+	if w.errString != "" {
+		return
+	}
+	if len(w.output) <= quota {
+		if w.commitFn != nil {
+			// Only cache in duplicate-read cache when the read was not truncated.
+			w.commitFn(!w.truncated)
+		}
+		return
+	}
+	// Item exceeds its fair share: re-render reads at the exact quota so
+	// EditStore.SeenLines records ONLY delivered lines and readCache is skipped.
+	if w.item.Kind == "read" && w.item.Read != nil && e.rereadBatchWork(ctx, w, quota) {
+		return
+	}
+	// Fallback line-boundary truncation for grep/glob or re-read fallback.
+	w.output = truncateBatchOutput(w.output, quota)
+	w.truncated = true
+	// Never commit readCache for truncated output.
+}
+
+func (e *Engine) rereadBatchWork(ctx context.Context, w *batchWork, quota int) bool {
+	if quota < 64 {
+		w.output = "[Omitted due to batch_read budget; call read_file directly for this file]"
+		w.truncated = true
+		w.commitFn = nil
+		return true
+	}
+	subReq := *w.item.Read
+	subReq.MaxBytes = quota
+	subReq.DeferCommit = true
+	reRes, rErr := e.ReadFile(ctx, subReq)
+	if rErr != nil {
+		return false
+	}
+	w.output = reRes.Output
+	w.truncated = true
+	if reRes.Commit != nil {
+		// Record seen lines for delivered portion only; NEVER populate readCache.
+		reRes.Commit(false)
+	}
+	return true
+}
+
+func buildBatchResult(req BatchReadRequest, ordered []*batchWork) BatchReadResult {
+	n := len(req.Requests)
 	items := make([]BatchItemResult, n)
 	var b strings.Builder
-
 	for i, w := range ordered {
-		isDup := w.firstIdx != i
-		itemRes := BatchItemResult{
-			Index:        i,
-			Kind:         req.Requests[i].Kind,
-			Label:        w.label,
-			Output:       w.output,
-			Error:        w.errString,
-			Deduplicated: isDup,
-			Truncated:    w.truncated,
-			ReadMeta:     w.readMeta,
-			GrepMeta:     w.grepMeta,
-			GlobMeta:     w.globMeta,
-		}
-		if isDup {
-			itemRes.DuplicateOf = w.firstIdx + 1
-		}
-		items[i] = itemRes
-
-		if i > 0 {
-			b.WriteString("\n\n")
-		}
-		if isDup {
-			fmt.Fprintf(&b, "=== [%d/%d] %s (duplicate of #%d) ===\n[See section #%d above]",
-				i+1, n, w.label, w.firstIdx+1, w.firstIdx+1)
-			continue
-		}
-		fmt.Fprintf(&b, "=== [%d/%d] %s ===", i+1, n, w.label)
-		if w.errString != "" {
-			fmt.Fprintf(&b, "\n[Error: %s]", w.errString)
-		} else if w.output != "" {
-			b.WriteByte('\n')
-			b.WriteString(w.output)
-		}
+		items[i] = batchItemResult(req, w, i)
+		writeBatchSection(&b, w, n, i)
 	}
+	return BatchReadResult{Output: b.String(), Items: items}
+}
 
-	return BatchReadResult{
-		Output: b.String(),
-		Items:  items,
-	}, nil
+func batchItemResult(req BatchReadRequest, w *batchWork, i int) BatchItemResult {
+	isDup := w.firstIdx != i
+	itemRes := BatchItemResult{
+		Index:        i,
+		Kind:         req.Requests[i].Kind,
+		Label:        w.label,
+		Output:       w.output,
+		Error:        w.errString,
+		Deduplicated: isDup,
+		Truncated:    w.truncated,
+		ReadMeta:     w.readMeta,
+		GrepMeta:     w.grepMeta,
+		GlobMeta:     w.globMeta,
+	}
+	if isDup {
+		itemRes.DuplicateOf = w.firstIdx + 1
+	}
+	return itemRes
+}
+
+func writeBatchSection(b *strings.Builder, w *batchWork, n, i int) {
+	if i > 0 {
+		b.WriteString("\n\n")
+	}
+	if w.firstIdx != i {
+		fmt.Fprintf(b, "=== [%d/%d] %s (duplicate of #%d) ===\n[See section #%d above]",
+			i+1, n, w.label, w.firstIdx+1, w.firstIdx+1)
+		return
+	}
+	fmt.Fprintf(b, "=== [%d/%d] %s ===", i+1, n, w.label)
+	if w.errString != "" {
+		fmt.Fprintf(b, "\n[Error: %s]", w.errString)
+	} else if w.output != "" {
+		b.WriteByte('\n')
+		b.WriteString(w.output)
+	}
 }
 
 // computeFairBatchQuotas distributes totalBudget across items using water-filling:

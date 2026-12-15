@@ -47,6 +47,120 @@ type ReadResult struct {
 	Commit        func(allowReadCache bool)
 }
 
+func withRecoveryNotice(relPath, recoveredFrom, text string) string {
+	if recoveredFrom == "" {
+		return text
+	}
+	return fmt.Sprintf("[Recovered unique suffix match: %s]\n%s", relPath, text)
+}
+
+func (r *fileRead) cacheKey(contentSHA string) loopguard.ReadCacheKey {
+	return loopguard.ReadCacheKey{
+		CanonicalPath:      r.resolved.AbsPath,
+		NormalizedSelector: r.sel.NormalizedSelector(),
+		MtimeUnixNano:      r.info.ModTime().UnixNano(),
+		SizeBytes:          r.info.Size(),
+		ContentSHA256:      contentSHA,
+	}
+}
+
+func cachedReadResult(guard *loopguard.Guard, key loopguard.ReadCacheKey, resolved workspace.ResolvedPath, recoveredFrom string, force bool) (ReadResult, bool) {
+	if guard == nil || force {
+		return ReadResult{}, false
+	}
+	cachedTag, hit := guard.CheckReadCache(key)
+	if !hit {
+		return ReadResult{}, false
+	}
+	guard.RecordFileRead(resolved.RelPath)
+	notice := loopguard.DuplicateReadNotice(resolved.RelPath, cachedTag)
+	notice = withRecoveryNotice(resolved.RelPath, recoveredFrom, notice)
+	return ReadResult{
+		Output:        notice,
+		RelPath:       resolved.RelPath,
+		CanonicalPath: resolved.AbsPath,
+		Tag:           cachedTag,
+		FromCache:     true,
+		RecoveredFrom: recoveredFrom,
+	}, true
+}
+
+func (e *Engine) resolveReadTarget(ctx context.Context, chatID string, sel ParsedSelector) (workspace.ResolvedPath, string, error) {
+	resolved, err := e.workspace.ResolvePathFor(chatID, sel.Path)
+	if err != nil {
+		return workspace.ResolvedPath{}, "", err
+	}
+	if resolved.Exists {
+		return resolved, "", nil
+	}
+	if filepath.IsAbs(sel.Path) {
+		return workspace.ResolvedPath{}, "", fmt.Errorf("file %q: %w", sel.Path, os.ErrNotExist)
+	}
+	matchRel, recErr := e.recoverUniqueSuffix(ctx, sel.Path)
+	if recErr != nil {
+		return workspace.ResolvedPath{}, "", recErr
+	}
+	reResolved, err := e.workspace.ResolvePathFor(chatID, matchRel)
+	if err != nil {
+		return workspace.ResolvedPath{}, "", err
+	}
+	if !reResolved.Exists {
+		return workspace.ResolvedPath{}, "", fmt.Errorf("file %q: %w", sel.Path, os.ErrNotExist)
+	}
+	return reResolved, sel.Path, nil
+}
+
+func statReadTarget(resolved workspace.ResolvedPath) (fs.FileInfo, error) {
+	linfo, err := os.Lstat(resolved.AbsPath)
+	if err != nil {
+		return nil, fmt.Errorf("lstat %q: %w", resolved.RelPath, err)
+	}
+	if isSpecialFile(linfo.Mode()) {
+		return nil, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
+	}
+	info, err := os.Stat(resolved.AbsPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
+	}
+	if isSpecialFile(info.Mode()) {
+		return nil, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%q: %w", resolved.RelPath, ErrIsDirectory)
+	}
+	return info, nil
+}
+
+type commitRead struct {
+	edits       *hashline.EditStore
+	guard       *loopguard.Guard
+	chatID      string
+	resolved    workspace.ResolvedPath
+	cacheKey    loopguard.ReadCacheKey
+	tag, text   string
+	seen        []int
+	canSnapshot bool
+	deferCommit bool
+}
+
+func (c commitRead) commitFn() func(allowReadCache bool) {
+	fn := func(allowReadCache bool) {
+		if c.edits != nil && c.canSnapshot {
+			c.edits.RecordSnapshotFor(c.chatID, c.resolved.AbsPath, c.text, c.seen)
+		}
+		if c.guard != nil {
+			if allowReadCache {
+				c.guard.RecordReadCache(c.cacheKey, c.tag)
+			}
+			c.guard.RecordFileRead(c.resolved.RelPath)
+		}
+	}
+	if !c.deferCommit {
+		fn(true)
+	}
+	return fn
+}
+
 // ReadFile performs a smart workspace or artifact read supporting inline
 // selectors, +1/-3 non-raw single-range padding, 100+ line function body
 // folding, unique suffix recovery on ENOENT, special-file and binary guards,
@@ -77,48 +191,15 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 	chatID := chatctx.FromContext(ctx)
 	guard := e.guardForContext(ctx)
 
-	resolved, err := e.workspace.ResolvePathFor(chatID, sel.Path)
+	resolved, recoveredFrom, err := e.resolveReadTarget(ctx, chatID, sel)
 	if err != nil {
 		return ReadResult{}, err
 	}
 
-	recoveredFrom := ""
-	if !resolved.Exists {
-		if filepath.IsAbs(sel.Path) {
-			return ReadResult{}, fmt.Errorf("file %q: %w", sel.Path, os.ErrNotExist)
-		}
-		matchRel, recErr := e.recoverUniqueSuffix(ctx, sel.Path)
-		if recErr != nil {
-			return ReadResult{}, recErr
-		}
-		reResolved, err := e.workspace.ResolvePathFor(chatID, matchRel)
-		if err != nil {
-			return ReadResult{}, err
-		}
-		if !reResolved.Exists {
-			return ReadResult{}, fmt.Errorf("file %q: %w", sel.Path, os.ErrNotExist)
-		}
-		recoveredFrom = sel.Path
-		resolved = reResolved
-	}
-
 	// Special File Guard BEFORE opening to prevent blocking on FIFOs, devices, or sockets.
-	linfo, err := os.Lstat(resolved.AbsPath)
+	info, err := statReadTarget(resolved)
 	if err != nil {
-		return ReadResult{}, fmt.Errorf("lstat %q: %w", resolved.RelPath, err)
-	}
-	if isSpecialFile(linfo.Mode()) {
-		return ReadResult{}, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
-	}
-	info, err := os.Stat(resolved.AbsPath)
-	if err != nil {
-		return ReadResult{}, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
-	}
-	if isSpecialFile(info.Mode()) {
-		return ReadResult{}, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
-	}
-	if info.IsDir() {
-		return ReadResult{}, fmt.Errorf("%q: %w", resolved.RelPath, ErrIsDirectory)
+		return ReadResult{}, err
 	}
 
 	// Open through cached *os.Root for kernel path confinement (never close root!).
@@ -127,42 +208,40 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 		return ReadResult{}, fmt.Errorf("open workspace root: %w", err)
 	}
 
-	// Large files > MaxTaggedFileBytes (64 MiB) are streamed to avoid OOM and remain untagged.
-	if info.Size() > hashline.MaxTaggedFileBytes {
-		return e.readLargeUntaggedFile(ctx, rootHandle, resolved, info, sel, req.Force, req.DeferCommit, maxBytes, recoveredFrom)
+	read := fileRead{
+		ctx:           ctx,
+		rootHandle:    rootHandle,
+		resolved:      resolved,
+		info:          info,
+		sel:           sel,
+		force:         req.Force,
+		deferCommit:   req.DeferCommit,
+		maxBytes:      maxBytes,
+		recoveredFrom: recoveredFrom,
+		chatID:        chatID,
+		guard:         guard,
 	}
 
-	data, err := readConfinedFileBytes(rootHandle, resolved.RelPath)
+	// Large files > MaxTaggedFileBytes (64 MiB) are streamed to avoid OOM and remain untagged.
+	if info.Size() > hashline.MaxTaggedFileBytes {
+		return e.readLargeUntaggedFile(read)
+	}
+
+	return e.readTaggedFile(read)
+}
+
+func (e *Engine) readTaggedFile(r fileRead) (ReadResult, error) {
+	data, err := readConfinedFileBytes(r.rootHandle, r.resolved.RelPath)
 	if err != nil {
 		return ReadResult{}, err
 	}
 
 	sum := sha256.Sum256(data)
 	contentSHA := hex.EncodeToString(sum[:])
-	cacheKey := loopguard.ReadCacheKey{
-		CanonicalPath:      resolved.AbsPath,
-		NormalizedSelector: sel.NormalizedSelector(),
-		MtimeUnixNano:      info.ModTime().UnixNano(),
-		SizeBytes:          info.Size(),
-		ContentSHA256:      contentSHA,
-	}
+	cacheKey := r.cacheKey(contentSHA)
 
-	if guard != nil && !req.Force {
-		if cachedTag, hit := guard.CheckReadCache(cacheKey); hit {
-			guard.RecordFileRead(resolved.RelPath)
-			notice := loopguard.DuplicateReadNotice(resolved.RelPath, cachedTag)
-			if recoveredFrom != "" {
-				notice = fmt.Sprintf("[Recovered unique suffix match: %s]\n%s", resolved.RelPath, notice)
-			}
-			return ReadResult{
-				Output:        notice,
-				RelPath:       resolved.RelPath,
-				CanonicalPath: resolved.AbsPath,
-				Tag:           cachedTag,
-				FromCache:     true,
-				RecoveredFrom: recoveredFrom,
-			}, nil
-		}
+	if res, hit := cachedReadResult(r.guard, cacheKey, r.resolved, r.recoveredFrom, r.force); hit {
+		return res, nil
 	}
 
 	tag, canSnapshot := hashline.FileHashWithCutoff(data)
@@ -170,13 +249,9 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 	lines := splitNormalizedLines(text)
 	totalLines := len(lines)
 
-	header := formatFileHeader(resolved.RelPath, tag)
-	prefix := header
-	if recoveredFrom != "" {
-		prefix = fmt.Sprintf("[Recovered unique suffix match: %s]\n%s", resolved.RelPath, header)
-	}
+	prefix := withRecoveryNotice(r.resolved.RelPath, r.recoveredFrom, formatFileHeader(r.resolved.RelPath, tag))
 
-	body, seenLines, folded, truncated := renderFileBody(resolved.AbsPath, lines, len(data), sel, maxBytes, len(prefix))
+	body, seenLines, folded, truncated := renderFileBody(r.resolved.AbsPath, lines, len(data), r.sel, r.maxBytes, len(prefix))
 
 	var out strings.Builder
 	out.WriteString(prefix)
@@ -185,30 +260,28 @@ func (e *Engine) ReadFile(ctx context.Context, req ReadRequest) (ReadResult, err
 		out.WriteString(body)
 	}
 
-	commitFn := func(allowReadCache bool) {
-		if e.edits != nil && canSnapshot {
-			e.edits.RecordSnapshotFor(chatID, resolved.AbsPath, text, seenLines)
-		}
-		if guard != nil {
-			if allowReadCache {
-				guard.RecordReadCache(cacheKey, tag)
-			}
-			guard.RecordFileRead(resolved.RelPath)
-		}
-	}
-	if !req.DeferCommit {
-		commitFn(true)
-	}
+	commitFn := commitRead{
+		edits:       e.edits,
+		guard:       r.guard,
+		chatID:      r.chatID,
+		resolved:    r.resolved,
+		cacheKey:    cacheKey,
+		tag:         tag,
+		text:        text,
+		seen:        seenLines,
+		canSnapshot: canSnapshot,
+		deferCommit: r.deferCommit,
+	}.commitFn()
 
 	return ReadResult{
 		Output:        out.String(),
-		RelPath:       resolved.RelPath,
-		CanonicalPath: resolved.AbsPath,
+		RelPath:       r.resolved.RelPath,
+		CanonicalPath: r.resolved.AbsPath,
 		Tag:           tag,
 		TotalLines:    totalLines,
 		FromCache:     false,
 		Folded:        folded,
-		RecoveredFrom: recoveredFrom,
+		RecoveredFrom: r.recoveredFrom,
 		Truncated:     truncated,
 		Commit:        commitFn,
 	}, nil
@@ -252,119 +325,111 @@ func (e *Engine) readArtifact(ctx context.Context, sel ParsedSelector, maxBytes 
 
 func renderArtifactBody(lines []string, sel ParsedSelector, maxBytes, headerBytes int) (body string, seen []int, folded bool, truncated bool) {
 	if !sel.HasSelector() || (sel.Raw && len(sel.Ranges) == 0) {
-		return renderRanges(lines, []ResolvedRange{{Start: 1, End: len(lines)}}, sel.Raw, maxBytes, headerBytes)
+		return renderRanges(lines, []ResolvedRange{{Start: 1, End: len(lines)}}, maxBytes, headerBytes)
 	}
 	return renderFileBody("", lines, 0, sel, maxBytes, headerBytes)
 }
 
-func (e *Engine) readLargeUntaggedFile(
-	ctx context.Context,
-	rootHandle *os.Root,
-	resolved workspace.ResolvedPath,
-	info fs.FileInfo,
-	sel ParsedSelector,
-	force bool,
-	deferCommit bool,
-	maxBytes int,
-	recoveredFrom string,
-) (ReadResult, error) {
-	guard := e.guardForContext(ctx)
-	cacheKey := loopguard.ReadCacheKey{
-		CanonicalPath:      resolved.AbsPath,
-		NormalizedSelector: sel.NormalizedSelector(),
-		MtimeUnixNano:      info.ModTime().UnixNano(),
-		SizeBytes:          info.Size(),
-	}
-	if guard != nil && !force {
-		if cachedTag, hit := guard.CheckReadCache(cacheKey); hit {
-			guard.RecordFileRead(resolved.RelPath)
-			notice := loopguard.DuplicateReadNotice(resolved.RelPath, cachedTag)
-			if recoveredFrom != "" {
-				notice = fmt.Sprintf("[Recovered unique suffix match: %s]\n%s", resolved.RelPath, notice)
-			}
-			return ReadResult{
-				Output:        notice,
-				RelPath:       resolved.RelPath,
-				CanonicalPath: resolved.AbsPath,
-				FromCache:     true,
-				RecoveredFrom: recoveredFrom,
-			}, nil
-		}
-	}
+type fileRead struct {
+	ctx           context.Context
+	rootHandle    *os.Root
+	resolved      workspace.ResolvedPath
+	info          fs.FileInfo
+	sel           ParsedSelector
+	force         bool
+	deferCommit   bool
+	maxBytes      int
+	recoveredFrom string
+	chatID        string
+	guard         *loopguard.Guard
+}
 
-	f, err := rootHandle.Open(filepath.FromSlash(resolved.RelPath))
+func openLargeProbe(rootHandle *os.Root, relPath string) (*os.File, int64, []byte, error) {
+	f, err := rootHandle.Open(filepath.FromSlash(relPath))
 	if err != nil {
-		return ReadResult{}, fmt.Errorf("open %q: %w", resolved.RelPath, err)
+		return nil, 0, nil, fmt.Errorf("open %q: %w", relPath, err)
 	}
-	defer f.Close()
-
 	probe := make([]byte, binaryProbeBytes)
 	n, probeErr := f.Read(probe)
 	if probeErr != nil && !errors.Is(probeErr, io.EOF) {
-		return ReadResult{}, fmt.Errorf("read %q: %w", resolved.RelPath, probeErr)
+		f.Close()
+		return nil, 0, nil, fmt.Errorf("read %q: %w", relPath, probeErr)
 	}
-	if isBinaryBytes(probe[:n]) {
-		return ReadResult{}, fmt.Errorf("%q: %w", resolved.RelPath, ErrBinaryFile)
+	sample := probe[:n]
+	if isBinaryBytes(sample) {
+		f.Close()
+		return nil, 0, nil, fmt.Errorf("%q: %w", relPath, ErrBinaryFile)
 	}
 	var offset int64
 	const bom = "\xef\xbb\xbf"
-	if bytes.HasPrefix(probe[:n], []byte(bom)) {
+	if bytes.HasPrefix(sample, []byte(bom)) {
 		offset = int64(len(bom))
 	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return ReadResult{}, fmt.Errorf("seek %q: %w", resolved.RelPath, err)
+		f.Close()
+		return nil, 0, nil, fmt.Errorf("seek %q: %w", relPath, err)
 	}
+	return f, offset, probe, nil
+}
 
-	header := formatFileHeader(resolved.RelPath, "")
-	prefix := header
-	if recoveredFrom != "" {
-		prefix = fmt.Sprintf("[Recovered unique suffix match: %s]\n%s", resolved.RelPath, header)
-	}
-
+func (r fileRead) stream(f *os.File, offset int64, probe []byte, prefix string) (string, int, bool, error) {
 	var out strings.Builder
 	out.WriteString(prefix)
 	lineNum := 0
-	truncated := maxBytes > 0 && maxBytes <= len(prefix)+1
+	truncated := r.maxBytes > 0 && r.maxBytes <= len(prefix)+1
 	if !truncated {
 		total := math.MaxInt
-		if slices.ContainsFunc(sel.Ranges, func(r LineRange) bool { return r.Tail > 0 }) {
-			total, err = countStreamLines(ctx, f, offset, probe)
+		if slices.ContainsFunc(r.sel.Ranges, func(lr LineRange) bool { return lr.Tail > 0 }) {
+			var err error
+			total, err = countStreamLines(r.ctx, f, offset, probe)
 			if err != nil {
-				return ReadResult{}, fmt.Errorf("count lines in %q: %w", resolved.RelPath, err)
+				return "", 0, false, fmt.Errorf("count lines in %q: %w", r.resolved.RelPath, err)
 			}
 		}
-
-		window := streamWindow{out: &out, maxBytes: maxBytes, headerBytes: out.Len()}
-		lineNum, truncated, err = window.read(ctx, f, sel, total)
+		window := streamWindow{out: &out, maxBytes: r.maxBytes, headerBytes: out.Len()}
+		var err error
+		lineNum, truncated, err = window.read(r.ctx, f, r.sel, total)
 		if err != nil {
-			return ReadResult{}, fmt.Errorf("read %q: %w", resolved.RelPath, err)
+			return "", 0, false, fmt.Errorf("read %q: %w", r.resolved.RelPath, err)
 		}
 		if total != math.MaxInt {
 			lineNum = total
 		}
 	}
-
 	if truncated {
 		out.WriteString("\n" + readBudgetTruncatedMarker)
 	}
-	commitFn := func(allowReadCache bool) {
-		if guard != nil {
-			if allowReadCache {
-				guard.RecordReadCache(cacheKey, "")
-			}
-			guard.RecordFileRead(resolved.RelPath)
-		}
-	}
-	if !deferCommit {
-		commitFn(true)
+	return out.String(), lineNum, truncated, nil
+}
+
+func (e *Engine) readLargeUntaggedFile(req fileRead) (ReadResult, error) {
+	resolved := req.resolved
+	guard := e.guardForContext(req.ctx)
+	cacheKey := req.cacheKey("")
+	if res, hit := cachedReadResult(guard, cacheKey, resolved, req.recoveredFrom, req.force); hit {
+		res.Tag = ""
+		return res, nil
 	}
 
+	f, offset, probe, err := openLargeProbe(req.rootHandle, resolved.RelPath)
+	if err != nil {
+		return ReadResult{}, err
+	}
+	defer f.Close()
+
+	prefix := withRecoveryNotice(resolved.RelPath, req.recoveredFrom, formatFileHeader(resolved.RelPath, ""))
+	output, lineNum, truncated, err := req.stream(f, offset, probe, prefix)
+	if err != nil {
+		return ReadResult{}, err
+	}
+	commitFn := commitRead{guard: guard, resolved: resolved, cacheKey: cacheKey, deferCommit: req.deferCommit}.commitFn()
+
 	return ReadResult{
-		Output:        out.String(),
+		Output:        output,
 		RelPath:       resolved.RelPath,
 		CanonicalPath: resolved.AbsPath,
 		TotalLines:    lineNum,
-		RecoveredFrom: recoveredFrom,
+		RecoveredFrom: req.recoveredFrom,
 		Truncated:     truncated,
 		Commit:        commitFn,
 	}, nil
@@ -552,266 +617,264 @@ func renderFileBody(
 	}
 	if !sel.Raw && sel.IsSingleRange() {
 		r := ranges[0]
-		b, s, trunc, reached := renderSingleRangeWithCheck(lines, r.Start, r.End, required, false, maxBytes, headerBytes)
+		b, s, trunc, reached := renderSingleRangeWithCheck(lines, r.Start, r.End, required, maxBytes, headerBytes)
 		if !reached && r.Start < required {
-			b, s, trunc, _ = renderSingleRangeWithCheck(lines, required, r.End, required, false, maxBytes, headerBytes)
+			b, s, trunc, _ = renderSingleRangeWithCheck(lines, required, r.End, required, maxBytes, headerBytes)
 		}
 		return b, s, false, trunc
 	}
-	return renderRanges(lines, ranges, sel.Raw, maxBytes, headerBytes)
+	return renderRanges(lines, ranges, maxBytes, headerBytes)
 }
 
 const readBudgetTruncatedMarker = "[...output truncated by byte budget; use line range selector to inspect further...]"
 
-func renderFoldedRows(rows []foldRenderLine, maxBytes, headerBytes int) (string, []int, bool) {
-	hasBudget := maxBytes > 0
-	budgetBytes := maxBytes - headerBytes - 1
-	var b strings.Builder
-	seen := make([]int, 0, len(rows))
-	truncated := false
+func readBudget(maxBytes, headerBytes int) (int, bool) {
+	if maxBytes <= 0 {
+		return 0, false
+	}
+	return maxBytes - headerBytes - 1, true
+}
 
+type lineWriter struct {
+	b           strings.Builder
+	seen        []int
+	budgetBytes int
+	hasBudget   bool
+	truncated   bool
+	cut         bool
+}
+
+func (w *lineWriter) addRow(row string, seenLines []int, cutFirst bool) bool {
+	addLen := len(row)
+	if w.b.Len() > 0 {
+		addLen++
+	}
+	if w.hasBudget && w.b.Len()+addLen > w.budgetBytes {
+		if w.b.Len() == 0 && cutFirst {
+			cut := floorUTF8Bytes(row, w.budgetBytes)
+			w.b.WriteString(row[:cut])
+			w.cut = true
+		}
+		w.truncated = true
+		return false
+	}
+	if w.b.Len() > 0 {
+		w.b.WriteByte('\n')
+	}
+	w.b.WriteString(row)
+	w.seen = append(w.seen, seenLines...)
+	return true
+}
+
+func (w *lineWriter) addSeparator(sep string) bool {
+	if w.hasBudget && w.b.Len()+len(sep)+1 > w.budgetBytes {
+		w.truncated = true
+		return false
+	}
+	w.b.WriteByte('\n')
+	w.b.WriteString(sep)
+	return true
+}
+
+func (w *lineWriter) finish() (string, []int, bool) {
+	if w.truncated {
+		if w.b.Len() > 0 {
+			w.b.WriteByte('\n')
+		}
+		w.b.WriteString(readBudgetTruncatedMarker)
+	}
+	return w.b.String(), w.seen, w.truncated
+}
+
+func (w *lineWriter) writeRange(lines []string, r ResolvedRange) {
+	for ln := r.Start; ln <= r.End; ln++ {
+		lineText, lineTrunc := budget.TruncateLine(lines[ln-1], budget.DefaultMaxLineBytes)
+		row := fmt.Sprintf("%d:%s", ln, lineText)
+		var seenLines []int
+		if !lineTrunc {
+			seenLines = []int{ln}
+		}
+		if !w.addRow(row, seenLines, true) {
+			return
+		}
+	}
+}
+
+func foldRowText(text string) (string, bool) {
+	if len(text) <= budget.DefaultMaxLineBytes {
+		return text, false
+	}
+	return budget.TruncateLine(text, budget.DefaultMaxLineBytes)
+}
+
+func renderFoldedRows(rows []foldRenderLine, maxBytes, headerBytes int) (string, []int, bool) {
+	budgetBytes, hasBudget := readBudget(maxBytes, headerBytes)
+	w := lineWriter{
+		budgetBytes: budgetBytes,
+		hasBudget:   hasBudget,
+		seen:        make([]int, 0, len(rows)),
+	}
 	if hasBudget && budgetBytes <= 0 {
 		if len(rows) > 0 {
-			return readBudgetTruncatedMarker, seen, true
+			return readBudgetTruncatedMarker, w.seen, true
 		}
-		return "", seen, false
+		return "", w.seen, false
 	}
-
-	for i, row := range rows {
-		text := row.text
-		lineTrunc := false
-		if len(text) > budget.DefaultMaxLineBytes {
-			text, lineTrunc = budget.TruncateLine(text, budget.DefaultMaxLineBytes)
+	for _, row := range rows {
+		text, lineTrunc := foldRowText(row.text)
+		var seenLines []int
+		if !lineTrunc {
+			seenLines = row.seenLines
 		}
-		addLen := len(text)
-		if i > 0 {
-			addLen++
-		}
-		if hasBudget && b.Len()+addLen > budgetBytes {
-			if b.Len() == 0 {
-				cut := floorUTF8Bytes(text, budgetBytes)
-				b.WriteString(text[:cut])
-			}
-			truncated = true
+		if !w.addRow(text, seenLines, true) {
 			break
 		}
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(text)
-		if !lineTrunc && len(row.seenLines) > 0 {
-			seen = append(seen, row.seenLines...)
-		}
 	}
-	if truncated {
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(readBudgetTruncatedMarker)
-	}
-	return b.String(), seen, truncated
+	return w.finish()
 }
 
 func renderSingleRangeWithCheck(
 	lines []string,
-	start, end, requiredLine int,
-	rawMode bool,
-	maxBytes, headerBytes int,
+	start, end, requiredLine, maxBytes, headerBytes int,
 ) (body string, seen []int, truncated bool, reachedRequired bool) {
-	hasBudget := maxBytes > 0
-	budgetBytes := maxBytes - headerBytes - 1
-	var b strings.Builder
-	seen = make([]int, 0, end-start+1)
-
+	budgetBytes, hasBudget := readBudget(maxBytes, headerBytes)
+	w := lineWriter{
+		budgetBytes: budgetBytes,
+		hasBudget:   hasBudget,
+		seen:        make([]int, 0, end-start+1),
+	}
 	if hasBudget && budgetBytes <= 0 {
 		if start <= end {
-			return readBudgetTruncatedMarker, seen, true, false
+			return readBudgetTruncatedMarker, w.seen, true, false
 		}
-		return "", seen, false, false
+		return "", w.seen, false, false
 	}
 
 	for ln := start; ln <= end; ln++ {
 		lineText, lineTrunc := budget.TruncateLine(lines[ln-1], budget.DefaultMaxLineBytes)
 		row := fmt.Sprintf("%d:%s", ln, lineText)
-		addLen := len(row)
-		if b.Len() > 0 {
-			addLen++
+		var seenLines []int
+		if !lineTrunc {
+			seenLines = []int{ln}
 		}
-		if hasBudget && b.Len()+addLen > budgetBytes {
-			if b.Len() == 0 {
-				// Always emit at least the first line when retrying without leading context.
-				if ln == requiredLine {
-					cut := floorUTF8Bytes(row, budgetBytes)
-					b.WriteString(row[:cut])
-					reachedRequired = true
-				}
+		// Always emit at least the first line when retrying without leading context.
+		if !w.addRow(row, seenLines, ln == requiredLine) {
+			if w.cut {
+				reachedRequired = true
 			}
-			truncated = true
 			break
 		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(row)
 		if ln >= requiredLine {
 			reachedRequired = true
 		}
-		if !lineTrunc {
-			seen = append(seen, ln)
-		}
 	}
-
-	if truncated {
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(readBudgetTruncatedMarker)
-	}
-	return b.String(), seen, truncated, reachedRequired
+	body, seenOut, trunc := w.finish()
+	return body, seenOut, trunc, reachedRequired
 }
 
 func renderRanges(
 	lines []string,
 	ranges []ResolvedRange,
-	rawMode bool,
 	maxBytes, headerBytes int,
 ) (body string, seen []int, folded bool, truncated bool) {
-	hasBudget := maxBytes > 0
-	budgetBytes := maxBytes - headerBytes - 1
-	var b strings.Builder
-	seen = make([]int, 0)
-
+	budgetBytes, hasBudget := readBudget(maxBytes, headerBytes)
+	w := lineWriter{
+		budgetBytes: budgetBytes,
+		hasBudget:   hasBudget,
+		seen:        make([]int, 0),
+	}
 	if hasBudget && budgetBytes <= 0 {
 		if len(ranges) > 0 {
-			return readBudgetTruncatedMarker, seen, false, true
+			return readBudgetTruncatedMarker, w.seen, false, true
 		}
-		return "", seen, false, false
+		return "", w.seen, false, false
 	}
 
 	for rIdx, r := range ranges {
-		if rIdx > 0 {
-			sep := "..."
-			addLen := len(sep) + 1
-			if hasBudget && b.Len()+addLen > budgetBytes {
-				truncated = true
-				break
-			}
-			b.WriteByte('\n')
-			b.WriteString(sep)
+		if rIdx > 0 && !w.addSeparator("...") {
+			break
 		}
-
-		for ln := r.Start; ln <= r.End; ln++ {
-			lineText, lineTrunc := budget.TruncateLine(lines[ln-1], budget.DefaultMaxLineBytes)
-			row := fmt.Sprintf("%d:%s", ln, lineText)
-			addLen := len(row)
-			if b.Len() > 0 {
-				addLen++
-			}
-			if hasBudget && b.Len()+addLen > budgetBytes {
-				if b.Len() == 0 {
-					cut := floorUTF8Bytes(row, budgetBytes)
-					b.WriteString(row[:cut])
-				}
-				truncated = true
-				break
-			}
-			if b.Len() > 0 {
-				b.WriteByte('\n')
-			}
-			b.WriteString(row)
-			if !lineTrunc {
-				seen = append(seen, ln)
-			}
-		}
-		if truncated {
+		w.writeRange(lines, r)
+		if w.truncated {
 			break
 		}
 	}
-
-	if truncated {
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(readBudgetTruncatedMarker)
-	}
-	return b.String(), seen, false, truncated
+	body, seenOut, trunc := w.finish()
+	return body, seenOut, false, trunc
 }
 
-func (e *Engine) recoverUniqueSuffix(ctx context.Context, requested string) (string, error) {
-	root := e.workspace.ActiveRootFor(chatctx.FromContext(ctx))
-	if root == "" {
-		return "", fmt.Errorf("file %q: %w", requested, os.ErrNotExist)
+type suffixWalk struct {
+	want     string
+	matcher  *gitignoreMatcher
+	matches  []string
+	timedOut bool
+	err      error
+}
+
+func (w *suffixWalk) expired(ctx, walkCtx context.Context) bool {
+	err := walkCtx.Err()
+	if err == nil {
+		return false
 	}
-
-	want := cleanRelSlash(requested)
-	if want == "" {
-		return "", fmt.Errorf("file %q: %w", requested, os.ErrNotExist)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		w.timedOut = true
+	} else {
+		w.err = err
 	}
+	return true
+}
 
-	walkCtx, cancel := context.WithTimeout(ctx, e.suffixTimeout)
-	defer cancel()
-
-	matcher := newGitignoreMatcher(root, explicitDefaultsInPattern(want))
-	var matches []string
-	timedOut := false
-
-	var walkDir func(dirAbs, dirRel string) error
-	walkDir = func(dirAbs, dirRel string) error {
-		if err := walkCtx.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-				timedOut = true
-				return nil
-			}
+func (w *suffixWalk) walk(ctx, walkCtx context.Context, dirAbs, dirRel string) error {
+	if w.expired(ctx, walkCtx) {
+		return w.err
+	}
+	for _, entry := range listReadableDirEntries(dirAbs) {
+		if w.expired(ctx, walkCtx) {
+			return w.err
+		}
+		stop, err := w.visit(ctx, walkCtx, dirAbs, dirRel, entry)
+		if err != nil {
 			return err
 		}
-
-		entries, err := os.ReadDir(dirAbs)
-		if err != nil {
+		if stop {
 			return nil
 		}
-		for _, entry := range entries {
-			if err := walkCtx.Err(); err != nil {
-				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					timedOut = true
-					return nil
-				}
-				return err
-			}
-			name := entry.Name()
-			if isSpecialFile(entry.Type()) {
-				continue
-			}
-			var rel string
-			if dirRel == "" {
-				rel = name
-			} else {
-				rel = dirRel + "/" + name
-			}
-			isDir := entry.IsDir()
-			if matcher.IsIgnored(rel, isDir) {
-				continue
-			}
-			if isDir {
-				if err := walkDir(filepath.Join(dirAbs, name), rel); err != nil {
-					return err
-				}
-				continue
-			}
-			if rel == want || strings.HasSuffix(rel, "/"+want) {
-				matches = append(matches, rel)
-				if len(matches) > 6 {
-					// Already ambiguous (>1); keep a small sample for the error message.
-					return nil
-				}
-			}
+	}
+	return nil
+}
+
+func (w *suffixWalk) visit(ctx, walkCtx context.Context, dirAbs, dirRel string, entry fs.DirEntry) (bool, error) {
+	name := entry.Name()
+	if isSpecialFile(entry.Type()) {
+		return false, nil
+	}
+	var rel string
+	if dirRel == "" {
+		rel = name
+	} else {
+		rel = dirRel + "/" + name
+	}
+	isDir := entry.IsDir()
+	if w.matcher.IsIgnored(rel, isDir) {
+		return false, nil
+	}
+	if isDir {
+		if err := w.walk(ctx, walkCtx, filepath.Join(dirAbs, name), rel); err != nil {
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
-
-	if err := walkDir(root, ""); err != nil {
-		return "", err
+	if rel == w.want || strings.HasSuffix(rel, "/"+w.want) {
+		w.matches = append(w.matches, rel)
+		if len(w.matches) > 6 {
+			// Already ambiguous (>1); keep a small sample for the error message.
+			return true, nil
+		}
 	}
+	return false, nil
+}
 
+func suffixResult(requested string, matches []string, timedOut bool) (string, error) {
 	if len(matches) == 1 && !timedOut {
 		return matches[0], nil
 	}
@@ -828,6 +891,27 @@ func (e *Engine) recoverUniqueSuffix(ctx context.Context, requested string) (str
 		return "", fmt.Errorf("file %q not found (%w); suffix recovery timed out", requested, os.ErrNotExist)
 	}
 	return "", fmt.Errorf("file %q: %w", requested, os.ErrNotExist)
+}
+
+func (e *Engine) recoverUniqueSuffix(ctx context.Context, requested string) (string, error) {
+	root := e.workspace.ActiveRootFor(chatctx.FromContext(ctx))
+	if root == "" {
+		return "", fmt.Errorf("file %q: %w", requested, os.ErrNotExist)
+	}
+
+	want := cleanRelSlash(requested)
+	if want == "" {
+		return "", fmt.Errorf("file %q: %w", requested, os.ErrNotExist)
+	}
+
+	walkCtx, cancel := context.WithTimeout(ctx, e.suffixTimeout)
+	defer cancel()
+
+	w := suffixWalk{want: want, matcher: newGitignoreMatcher(root, explicitDefaultsInPattern(want))}
+	if err := w.walk(ctx, walkCtx, root, ""); err != nil {
+		return "", err
+	}
+	return suffixResult(requested, w.matches, w.timedOut)
 }
 
 func floorUTF8Bytes(s string, maxBytes int) int {

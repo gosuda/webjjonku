@@ -103,60 +103,74 @@ func (v *Vault) MaskJSONValue(val any) (any, int) {
 	case string:
 		return v.MaskString(x)
 	case []string:
-		out := make([]string, len(x))
-		total := 0
-		for i, item := range x {
-			m, n := v.MaskString(item)
-			out[i] = m
-			total += n
-		}
-		return out, total
+		return v.jsonStringSlice(x)
 	case []any:
-		out := make([]any, len(x))
-		total := 0
-		for i, item := range x {
-			m, n := v.MaskJSONValue(item)
-			out[i] = m
-			total += n
-		}
-		return out, total
+		return v.jsonAnySlice(x)
 	case map[string]string:
-		out := make(map[string]string, len(x))
-		total := 0
-		for k, item := range x {
-			m, n := v.MaskString(item)
-			if isSecretKey(k) && !isPlaceholder(item) && !isCleanlyRedactedSecretValue(m) {
-				out[k] = v.maskRawSettingValue(item)
-				total++
-			} else {
-				out[k] = m
-				total += n
-			}
-		}
-		return out, total
+		return v.jsonStringMap(x)
 	case map[string]any:
-		out := make(map[string]any, len(x))
-		total := 0
-		for k, item := range x {
-			if str, ok := item.(string); ok {
-				m, n := v.MaskString(str)
-				if isSecretKey(k) && !isPlaceholder(str) && !isCleanlyRedactedSecretValue(m) {
-					out[k] = v.maskRawSettingValue(str)
-					total++
-				} else {
-					out[k] = m
-					total += n
-				}
-				continue
-			}
-			m, n := v.MaskJSONValue(item)
-			out[k] = m
-			total += n
-		}
-		return out, total
+		return v.jsonAnyMap(x)
 	default:
 		return val, 0
 	}
+}
+
+func (v *Vault) jsonStringSlice(x []string) ([]string, int) {
+	out := make([]string, len(x))
+	total := 0
+	for i, item := range x {
+		m, n := v.MaskString(item)
+		out[i] = m
+		total += n
+	}
+	return out, total
+}
+
+func (v *Vault) jsonAnySlice(x []any) ([]any, int) {
+	out := make([]any, len(x))
+	total := 0
+	for i, item := range x {
+		m, n := v.MaskJSONValue(item)
+		out[i] = m
+		total += n
+	}
+	return out, total
+}
+
+func (v *Vault) jsonStringMap(x map[string]string) (map[string]string, int) {
+	out := make(map[string]string, len(x))
+	total := 0
+	for k, item := range x {
+		m, n := v.maskSecretEntry(k, item)
+		out[k] = m
+		total += n
+	}
+	return out, total
+}
+
+func (v *Vault) jsonAnyMap(x map[string]any) (map[string]any, int) {
+	out := make(map[string]any, len(x))
+	total := 0
+	for k, item := range x {
+		if str, ok := item.(string); ok {
+			m, n := v.maskSecretEntry(k, str)
+			out[k] = m
+			total += n
+			continue
+		}
+		m, n := v.MaskJSONValue(item)
+		out[k] = m
+		total += n
+	}
+	return out, total
+}
+
+func (v *Vault) maskSecretEntry(key, raw string) (string, int) {
+	m, n := v.MaskString(raw)
+	if isSecretKey(key) && !isPlaceholder(raw) && !isCleanlyRedactedSecretValue(m) {
+		return v.maskRawSettingValue(raw), 1
+	}
+	return m, n
 }
 
 // UnmaskStrict restores every known secret placeholder in s in a single pass.

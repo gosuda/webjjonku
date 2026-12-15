@@ -93,12 +93,89 @@ func (p *provider) emit(ev tunnel.Event) {
 	p.opts.OnEvent(ev)
 }
 
+type runState struct {
+	identity     portalite.Identity
+	observer     portalite.CertObserverFactory
+	manualTLS    bool
+	initBackoff  time.Duration
+	maxBackoff   time.Duration
+	healthyReset time.Duration
+	backoff      time.Duration
+	avoid        []string
+	active       atomic.Value
+}
+
+func (s *runState) currentRelay() string {
+	if v, ok := s.active.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+func durationOr(d, fallback time.Duration) time.Duration {
+	if d <= 0 {
+		return fallback
+	}
+	return d
+}
+
+func certWarningText(w certmon.Warning) string {
+	summary := fmt.Sprintf("certmon [%s] %s: %s", w.Kind, w.Hostname, w.Message)
+	if w.SPKISHA256 != "" {
+		summary += " (spki=" + w.SPKISHA256[:min(16, len(w.SPKISHA256))] + "...)"
+	}
+	return summary
+}
+
+func (p *provider) certObserver(token string, relay func() string) (portalite.CertObserverFactory, error) {
+	if !p.portalCfg.Monitor.IsEnabled() {
+		return nil, nil
+	}
+	return certmon.NewFactory(certmon.Config{
+		StateDir:         filepath.Join(p.portalDir, "monitor"),
+		BaselineFile:     strings.TrimSpace(p.portalCfg.Monitor.BaselineFile),
+		DNSResolver:      strings.TrimSpace(p.portalCfg.Monitor.DNSResolver),
+		CertSpotterToken: token,
+		OnWarning: func(w certmon.Warning) {
+			p.emit(tunnel.Event{
+				Time:     w.ObservedAt,
+				State:    tunnel.StateWarning,
+				RelayURL: relay(),
+				Summary:  certWarningText(w),
+				Err:      w.Err,
+			})
+		},
+	})
+}
+
+func (p *provider) newRunState(identity portalite.Identity, token string) (*runState, error) {
+	st := &runState{
+		identity:     identity,
+		manualTLS:    strings.TrimSpace(p.portalCfg.TLSCertFile) != "",
+		initBackoff:  durationOr(p.initialBackoff, portalInitialBackoff),
+		maxBackoff:   durationOr(p.maxBackoff, portalMaxBackoff),
+		healthyReset: durationOr(p.healthyReset, portalHealthyReset),
+	}
+	st.backoff = st.initBackoff
+	observer, err := p.certObserver(token, st.currentRelay)
+	if err != nil {
+		cfgErr := fmt.Errorf("configure portal certmon: %w", err)
+		p.emit(tunnel.Event{
+			State:   tunnel.StateFailed,
+			Summary: "portal certmon configuration failed",
+			Err:     cfgErr,
+		})
+		return nil, cfgErr
+	}
+	st.observer = observer
+	return st, nil
+}
+
 func (p *provider) Run(ctx context.Context) error {
 	if err := os.MkdirAll(p.portalDir, 0o700); err != nil {
 		return fmt.Errorf("create portal state dir: %w", err)
 	}
 	_ = os.Chmod(p.portalDir, 0o700)
-
 	identity, err := loadOrCreateIdentity(p.portalDir, p.portalCfg.ServiceName)
 	if err != nil {
 		p.emit(tunnel.Event{
@@ -108,137 +185,100 @@ func (p *provider) Run(ctx context.Context) error {
 		})
 		return err
 	}
-
-	certSpotterToken := strings.TrimSpace(os.Getenv(CertSpotterTokenEnvVar))
-	if certSpotterToken != "" {
-		secretshield.RegisterDynamicSecret(certSpotterToken)
-		defer secretshield.UnregisterDynamicSecret(certSpotterToken)
+	certToken := strings.TrimSpace(os.Getenv(CertSpotterTokenEnvVar))
+	if certToken != "" {
+		secretshield.RegisterDynamicSecret(certToken)
+		defer secretshield.UnregisterDynamicSecret(certToken)
 	}
-
-	var activeRelay atomic.Value
-	currentRelay := func() string {
-		if v, ok := activeRelay.Load().(string); ok {
-			return v
-		}
-		return ""
+	st, err := p.newRunState(identity, certToken)
+	if err != nil {
+		return err
 	}
-
-	var observer portalite.CertObserverFactory
-	if p.portalCfg.Monitor.IsEnabled() {
-		monDir := filepath.Join(p.portalDir, "monitor")
-		observer, err = certmon.NewFactory(certmon.Config{
-			StateDir:         monDir,
-			BaselineFile:     strings.TrimSpace(p.portalCfg.Monitor.BaselineFile),
-			DNSResolver:      strings.TrimSpace(p.portalCfg.Monitor.DNSResolver),
-			CertSpotterToken: certSpotterToken,
-			OnWarning: func(w certmon.Warning) {
-				summary := fmt.Sprintf("certmon [%s] %s: %s", w.Kind, w.Hostname, w.Message)
-				if w.SPKISHA256 != "" {
-					summary += " (spki=" + w.SPKISHA256[:min(16, len(w.SPKISHA256))] + "...)"
-				}
-				p.emit(tunnel.Event{
-					Time:     w.ObservedAt,
-					State:    tunnel.StateWarning,
-					RelayURL: currentRelay(),
-					Summary:  summary,
-					Err:      w.Err,
-				})
-			},
-		})
-		if err != nil {
-			cfgErr := fmt.Errorf("configure portal certmon: %w", err)
-			p.emit(tunnel.Event{
-				State:   tunnel.StateFailed,
-				Summary: "portal certmon configuration failed",
-				Err:     cfgErr,
-			})
-			return cfgErr
-		}
-	}
-
-	manualTLS := strings.TrimSpace(p.portalCfg.TLSCertFile) != ""
-	initBackoff := p.initialBackoff
-	if initBackoff <= 0 {
-		initBackoff = portalInitialBackoff
-	}
-	maxBackoff := p.maxBackoff
-	if maxBackoff <= 0 {
-		maxBackoff = portalMaxBackoff
-	}
-	healthyReset := p.healthyReset
-	if healthyReset <= 0 {
-		healthyReset = portalHealthyReset
-	}
-
-	backoff := initBackoff
-	var avoidRelays []string
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-
-		startedAt := time.Now()
-		relayURL, selErr := selectRelayWithAvoid(ctx, p.portalDir, p.portalCfg.RelayURL, manualTLS, p.candidates, avoidRelays, p.httpClient)
-		if selErr != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if len(avoidRelays) > 0 {
-				avoidRelays = nil
-			}
-			p.emit(tunnel.Event{
-				State:   tunnel.StateDisconnected,
-				Summary: "portal relay selection failed; retrying...",
-				Err:     selErr,
-			})
-			if !sleepWithContext(ctx, backoff) {
-				return nil
-			}
-			backoff = min(backoff*2, maxBackoff)
-			continue
-		}
-		activeRelay.Store(relayURL)
-
-		runErr, becameReady := p.runOnce(ctx, relayURL, identity, observer, manualTLS)
-		if ctx.Err() != nil {
-			return nil
-		}
-
-		if becameReady && time.Since(startedAt) >= healthyReset {
-			backoff = initBackoff
-			avoidRelays = nil
-		} else if strings.TrimSpace(p.portalCfg.RelayURL) == "" {
-			// Auto mode: bypass the failing sticky relay on the next attempt so
-			// another healthy candidate can take over cleanly. If every candidate
-			// was already avoided, start a fresh failover cycle from this relay.
-			if slices.Contains(avoidRelays, relayURL) {
-				avoidRelays = []string{relayURL}
-			} else {
-				avoidRelays = append(avoidRelays, relayURL)
-			}
-		}
-
-		p.emit(tunnel.Event{
-			State:    tunnel.StateDisconnected,
-			RelayURL: relayURL,
-			Summary:  fmt.Sprintf("portal disconnected from %s; reconnecting...", relayURL),
-			Err:      runErr,
-		})
-		if !sleepWithContext(ctx, backoff) {
-			return nil
-		}
-		backoff = min(backoff*2, maxBackoff)
-	}
+	return p.runLoop(ctx, st)
 }
 
-func (p *provider) runOnce(ctx context.Context, relayURL string, identity portalite.Identity, observer portalite.CertObserverFactory, manualTLS bool) (error, bool) {
-	p.emit(tunnel.Event{
-		State:    tunnel.StateConnecting,
-		RelayURL: relayURL,
-		Summary:  fmt.Sprintf("portal connecting to %s (label=%s, Local TLS)", relayURL, identity.Name()),
-	})
+func (p *provider) runLoop(ctx context.Context, st *runState) error {
+	for ctx.Err() == nil {
+		startedAt := time.Now()
+		relayURL, selErr := selectRelayWithAvoid(ctx, relayPick{
+			dir:        p.portalDir,
+			explicit:   p.portalCfg.RelayURL,
+			manualTLS:  st.manualTLS,
+			candidates: p.candidates,
+			avoid:      st.avoid,
+			client:     p.httpClient,
+		})
+		if selErr != nil {
+			if p.pauseAfterSelectErr(ctx, st, selErr) {
+				return nil
+			}
+			continue
+		}
+		st.active.Store(relayURL)
+		if p.pauseAfterRun(ctx, st, relayURL, startedAt) {
+			return nil
+		}
+	}
+	return nil
+}
 
-	exposeCfg := portalite.ExposeConfig{
+func (p *provider) pauseAfterSelectErr(ctx context.Context, st *runState, selErr error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	if len(st.avoid) > 0 {
+		st.avoid = nil
+	}
+	p.emit(tunnel.Event{
+		State:   tunnel.StateDisconnected,
+		Summary: "portal relay selection failed; retrying...",
+		Err:     selErr,
+	})
+	if !sleepWithContext(ctx, st.backoff) {
+		return true
+	}
+	st.backoff = min(st.backoff*2, st.maxBackoff)
+	return false
+}
+
+func (st *runState) noteAttempt(relayURL string, becameReady bool, startedAt time.Time, auto bool) {
+	if becameReady && time.Since(startedAt) >= st.healthyReset {
+		st.backoff = st.initBackoff
+		st.avoid = nil
+		return
+	}
+	if !auto {
+		return
+	}
+	if slices.Contains(st.avoid, relayURL) {
+		st.avoid = []string{relayURL}
+		return
+	}
+	st.avoid = append(st.avoid, relayURL)
+}
+
+func (p *provider) pauseAfterRun(ctx context.Context, st *runState, relayURL string, startedAt time.Time) bool {
+	runErr, becameReady := p.runOnce(ctx, relayURL, st.identity, st.observer, st.manualTLS)
+	if ctx.Err() != nil {
+		return true
+	}
+	auto := strings.TrimSpace(p.portalCfg.RelayURL) == ""
+	st.noteAttempt(relayURL, becameReady, startedAt, auto)
+	p.emit(tunnel.Event{
+		State:    tunnel.StateDisconnected,
+		RelayURL: relayURL,
+		Summary:  fmt.Sprintf("portal disconnected from %s; reconnecting...", relayURL),
+		Err:      runErr,
+	})
+	if !sleepWithContext(ctx, st.backoff) {
+		return true
+	}
+	st.backoff = min(st.backoff*2, st.maxBackoff)
+	return false
+}
+
+func (p *provider) exposeConfig(relayURL string, identity portalite.Identity, observer portalite.CertObserverFactory, manualTLS bool) portalite.ExposeConfig {
+	cfg := portalite.ExposeConfig{
 		Relays:           []string{relayURL},
 		Identity:         identity,
 		TLSRequireLocal:  true,
@@ -247,75 +287,90 @@ func (p *provider) runOnce(ctx context.Context, relayURL string, identity portal
 		// Keyless and Datagram intentionally nil: Local TLS only, zero keyless_tls/quic-go.
 	}
 	if manualTLS {
-		exposeCfg.TLSCertFile = strings.TrimSpace(p.portalCfg.TLSCertFile)
-		exposeCfg.TLSKeyFile = strings.TrimSpace(p.portalCfg.TLSKeyFile)
+		cfg.TLSCertFile = strings.TrimSpace(p.portalCfg.TLSCertFile)
+		cfg.TLSKeyFile = strings.TrimSpace(p.portalCfg.TLSKeyFile)
 	} else {
-		exposeCfg.AutomaticTLS = true
-		exposeCfg.TLSStateDir = filepath.Join(p.portalDir, "tls")
+		cfg.AutomaticTLS = true
+		cfg.TLSStateDir = filepath.Join(p.portalDir, "tls")
 	}
+	return cfg
+}
 
+func (p *provider) handleRelayStatus(status portalite.RelayStatus, becameReady *atomic.Bool) {
+	switch status.State {
+	case portalite.RelayReady:
+		becameReady.Store(true)
+		if status.PublicURL != "" {
+			publicURL := strings.TrimRight(status.PublicURL, "/")
+			p.emit(tunnel.Event{
+				State:     tunnel.StateReady,
+				PublicURL: publicURL,
+				RelayURL:  status.RelayURL,
+				Summary:   "portal Local TLS ready (" + publicURL + "/mcp)",
+			})
+		}
+	case portalite.RelayConnecting:
+		p.connectingStatus(status)
+	case portalite.RelayFailed:
+		p.emit(tunnel.Event{
+			State:    tunnel.StateFailed,
+			RelayURL: status.RelayURL,
+			Summary:  "portal relay failed (" + status.RelayURL + ")",
+			Err:      status.Err,
+		})
+	}
+}
+
+func (p *provider) connectingStatus(status portalite.RelayStatus) {
+	if status.Approval == portalite.RelayApprovalPending {
+		p.emit(tunnel.Event{
+			State:    tunnel.StatePendingApproval,
+			RelayURL: status.RelayURL,
+			Summary:  "portal waiting for relay approval / Local TLS certificate (" + status.RelayURL + ")",
+		})
+		return
+	}
+	if status.CertificateErr != nil {
+		p.emit(tunnel.Event{
+			State:    tunnel.StateWarning,
+			RelayURL: status.RelayURL,
+			Summary:  "portal Local TLS certificate pending: " + status.CertificateErr.Error(),
+			Err:      status.CertificateErr,
+		})
+		return
+	}
+	p.emit(tunnel.Event{
+		State:    tunnel.StateConnecting,
+		RelayURL: status.RelayURL,
+		Summary:  "portal connecting to " + status.RelayURL,
+	})
+}
+
+func (p *provider) runOnce(ctx context.Context, relayURL string, identity portalite.Identity, observer portalite.CertObserverFactory, manualTLS bool) (error, bool) {
+	p.emit(tunnel.Event{
+		State:    tunnel.StateConnecting,
+		RelayURL: relayURL,
+		Summary:  fmt.Sprintf("portal connecting to %s (label=%s, Local TLS)", relayURL, identity.Name()),
+	})
+	exposeCfg := p.exposeConfig(relayURL, identity, observer, manualTLS)
 	expose := p.exposeFn
 	if expose == nil {
 		expose = func(c context.Context, cfg portalite.ExposeConfig) (portalExposure, error) {
 			return portalite.Expose(c, cfg)
 		}
 	}
-
 	exposure, err := expose(ctx, exposeCfg)
 	if err != nil {
 		return err, false
 	}
 	defer func() { _ = exposure.Close() }()
-
 	var becameReady atomic.Bool
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for status := range exposure.Updates() {
-			switch status.State {
-			case portalite.RelayReady:
-				becameReady.Store(true)
-				if status.PublicURL != "" {
-					p.emit(tunnel.Event{
-						State:     tunnel.StateReady,
-						PublicURL: strings.TrimRight(status.PublicURL, "/"),
-						RelayURL:  status.RelayURL,
-						Summary:   "portal Local TLS ready (" + strings.TrimRight(status.PublicURL, "/") + "/mcp)",
-					})
-				}
-			case portalite.RelayConnecting:
-				if status.Approval == portalite.RelayApprovalPending {
-					p.emit(tunnel.Event{
-						State:    tunnel.StatePendingApproval,
-						RelayURL: status.RelayURL,
-						Summary:  "portal waiting for relay approval / Local TLS certificate (" + status.RelayURL + ")",
-					})
-				} else if status.CertificateErr != nil {
-					p.emit(tunnel.Event{
-						State:    tunnel.StateWarning,
-						RelayURL: status.RelayURL,
-						Summary:  "portal Local TLS certificate pending: " + status.CertificateErr.Error(),
-						Err:      status.CertificateErr,
-					})
-				} else {
-					p.emit(tunnel.Event{
-						State:    tunnel.StateConnecting,
-						RelayURL: status.RelayURL,
-						Summary:  "portal connecting to " + status.RelayURL,
-					})
-				}
-			case portalite.RelayFailed:
-				p.emit(tunnel.Event{
-					State:    tunnel.StateFailed,
-					RelayURL: status.RelayURL,
-					Summary:  "portal relay failed (" + status.RelayURL + ")",
-					Err:      status.Err,
-				})
-			}
+			p.handleRelayStatus(status, &becameReady)
 		}
-	}()
-
+	})
 	serveErr := p.opts.ServeListener(exposure)
 	_ = exposure.Close()
 	wg.Wait()

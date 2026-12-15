@@ -77,8 +77,7 @@ func TestHubMultiAttachDetachEnvIsolationAndIdleAutoExit(t *testing.T) {
 	cfg.Port = 0 // ephemeral port for parallel tests
 	cfg.KeepAwake = false
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	h, err := hub.Start(ctx, hub.Options{
 		ConfigDir:   cfgDir,
@@ -98,6 +97,35 @@ func TestHubMultiAttachDetachEnvIsolationAndIdleAutoExit(t *testing.T) {
 	}()
 
 	// Attach two concurrent directories with distinct shell envs.
+	sessA, sessB := attachWorkSessions(t, ctx, cfgDir, dirA, dirB)
+
+	// Verify profile URL isolation (/work/m/<key>/mcp) and both mounts registered.
+	if !strings.Contains(sessA.Status.MagicURL, "/work/m/") || !strings.HasSuffix(sessA.Status.MagicURL, "/mcp") {
+		t.Fatalf("unexpected MagicURL: %q", sessA.Status.MagicURL)
+	}
+	requireWorkMounts(t, ctx, cfgDir)
+
+	// Per-directory env is isolated on the Hub's workspace manager.
+	requireWorkspaceEnvIsolation(t, h, dirA, dirB)
+
+	// Closing session A detaches only dirA while Hub stays alive for session B.
+	_ = sessA.Close()
+	requireOnlyFrontendMount(t, ctx, cfgDir)
+
+	// Closing session B drops active attachers to 0 -> Hub auto-exits after idleTimeout!
+	_ = sessB.Close()
+	select {
+	case err := <-doneWait:
+		if err != nil {
+			t.Fatalf("hub.Wait returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Hub did not auto-exit after all attachers disconnected")
+	}
+}
+
+func attachWorkSessions(t *testing.T, ctx context.Context, cfgDir, dirA, dirB string) (*hub.AttachSession, *hub.AttachSession) {
+	t.Helper()
 	sessA, err := hub.Attach(ctx, cfgDir, hub.AttachRequest{
 		Alias:    "backend",
 		Root:     dirA,
@@ -118,11 +146,11 @@ func TestHubMultiAttachDetachEnvIsolationAndIdleAutoExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Attach B: %v", err)
 	}
+	return sessA, sessB
+}
 
-	// Verify profile URL isolation (/work/m/<key>/mcp) and both mounts registered.
-	if !strings.Contains(sessA.Status.MagicURL, "/work/m/") || !strings.HasSuffix(sessA.Status.MagicURL, "/mcp") {
-		t.Fatalf("unexpected MagicURL: %q", sessA.Status.MagicURL)
-	}
+func requireWorkMounts(t *testing.T, ctx context.Context, cfgDir string) {
+	t.Helper()
 	st, err := hub.QueryStatus(ctx, cfgDir)
 	if err != nil {
 		t.Fatalf("QueryStatus: %v", err)
@@ -130,8 +158,10 @@ func TestHubMultiAttachDetachEnvIsolationAndIdleAutoExit(t *testing.T) {
 	if len(st.Mounts) != 2 {
 		t.Fatalf("len(Mounts) = %d, want 2", len(st.Mounts))
 	}
+}
 
-	// Per-directory env is isolated on the Hub's workspace manager.
+func requireWorkspaceEnvIsolation(t *testing.T, h *hub.Hub, dirA, dirB string) {
+	t.Helper()
 	envA := strings.Join(h.Runtime().Workspace().EnvForPath(dirA), "\n")
 	envB := strings.Join(h.Runtime().Workspace().EnvForPath(dirB), "\n")
 	if !strings.Contains(envA, "gh-backend") || strings.Contains(envA, "gh-frontend") {
@@ -140,11 +170,14 @@ func TestHubMultiAttachDetachEnvIsolationAndIdleAutoExit(t *testing.T) {
 	if !strings.Contains(envB, "gh-frontend") || strings.Contains(envB, "gh-backend") {
 		t.Fatalf("envB isolation broken: %s", envB)
 	}
+}
 
-	// Closing session A detaches only dirA while Hub stays alive for session B.
-	_ = sessA.Close()
+func requireOnlyFrontendMount(t *testing.T, ctx context.Context, cfgDir string) {
+	t.Helper()
+	var st *hub.Status
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
+		var err error
 		st, err = hub.QueryStatus(ctx, cfgDir)
 		if err == nil && len(st.Mounts) == 1 && st.Mounts[0].Alias == "frontend" {
 			break
@@ -153,17 +186,6 @@ func TestHubMultiAttachDetachEnvIsolationAndIdleAutoExit(t *testing.T) {
 	}
 	if len(st.Mounts) != 1 || st.Mounts[0].Alias != "frontend" {
 		t.Fatalf("after detaching A, mounts = %+v, want only frontend", st.Mounts)
-	}
-
-	// Closing session B drops active attachers to 0 -> Hub auto-exits after idleTimeout!
-	_ = sessB.Close()
-	select {
-	case err := <-doneWait:
-		if err != nil {
-			t.Fatalf("hub.Wait returned error: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatalf("Hub did not auto-exit after all attachers disconnected")
 	}
 }
 
@@ -324,8 +346,7 @@ func TestHubBroadcastsHTTPLogsAndLiveEditDiffs(t *testing.T) {
 	cfg.Port = 0
 	cfg.KeepAwake = false
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	h, err := hub.Start(ctx, hub.Options{
 		ConfigDir: cfgDir,
@@ -347,54 +368,72 @@ func TestHubBroadcastsHTTPLogsAndLiveEditDiffs(t *testing.T) {
 	}
 	defer func() { _ = sess.Close() }()
 
-	callMCP := func(name string, args map[string]any) {
-		t.Helper()
-		payload, _ := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      1,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name":      name,
-				"arguments": args,
-			},
-		})
-		req, _ := http.NewRequest(http.MethodPost, sess.Status.MagicURL, bytes.NewReader(payload))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("POST %s: %v", name, err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("POST %s status = %d, want 200", name, resp.StatusCode)
-		}
-	}
-
-	callMCP("read_file", map[string]any{"path": "main.go"})
+	callMCPTool(t, sess.Status.MagicURL, "read_file", map[string]any{"path": "main.go"})
 	tag := hashline.FileHash(orig)
-	callMCP("edit", map[string]any{
-		"input": "[main.go#" + tag + "]\nPUT 4:\n+\treturn \"new\"\n",
-	})
+	callMCPTool(t, sess.Status.MagicURL, "edit", map[string]any{"input": "[main.go#" + tag + "]\nPUT 4:\n+\treturn \"new\"\n"})
 
+	requireBroadcastEvents(t, sess, filePath)
+}
+
+func callMCPTool(t *testing.T, magicURL, name string, args map[string]any) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      name,
+			"arguments": args,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal %s: %v", name, err)
+	}
+	req, err := http.NewRequest(http.MethodPost, magicURL, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("new request %s: %v", name, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", name, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST %s status = %d, want 200", name, resp.StatusCode)
+	}
+}
+
+func requireBroadcastEvents(t *testing.T, sess *hub.AttachSession, filePath string) {
+	t.Helper()
 	var sawEditTool, sawRedactedHTTP bool
 	deadline := time.After(3 * time.Second)
 	for !(sawEditTool && sawRedactedHTTP) {
 		select {
 		case ev := <-sess.Events:
-			if ev.Kind == "http" && ev.Path == "/m/[REDACTED]/mcp" && ev.RPCMethod == "tools/call" && ev.VerboseOnly {
+			if redactedHTTPEvent(ev) {
 				sawRedactedHTTP = true
 			}
-			if ev.Kind == "tool" && ev.Tool == "edit" && len(ev.Diffs) == 1 {
-				fd := ev.Diffs[0]
-				if fd.AbsPath == filePath && fd.Added == 1 && fd.Deleted == 1 && len(fd.Hunks) == 1 {
-					sawEditTool = true
-				}
+			if editDiffEvent(ev, filePath) {
+				sawEditTool = true
 			}
 		case <-deadline:
 			t.Fatalf("timed out waiting for live events: sawEditTool=%v sawRedactedHTTP=%v", sawEditTool, sawRedactedHTTP)
 		}
 	}
+}
+
+func redactedHTTPEvent(ev hub.Event) bool {
+	return ev.Kind == "http" && ev.Path == "/m/[REDACTED]/mcp" && ev.RPCMethod == "tools/call" && ev.VerboseOnly
+}
+
+func editDiffEvent(ev hub.Event, filePath string) bool {
+	if len(ev.Diffs) != 1 {
+		return false
+	}
+	fd := ev.Diffs[0]
+	return ev.Kind == "tool" && ev.Tool == "edit" && fd.AbsPath == filePath && fd.Added == 1 && fd.Deleted == 1 && len(fd.Hunks) == 1
 }
 
 func TestHubConfigPatchPreservesShieldSecretsAndPortalOptions(t *testing.T) {
@@ -407,8 +446,7 @@ func TestHubConfigPatchPreservesShieldSecretsAndPortalOptions(t *testing.T) {
 	cfg.ShieldSecrets = true
 	cfg.Tunnel.Portal.ServiceName = "steady-otter"
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	h, err := hub.Start(ctx, hub.Options{
 		ConfigDir: cfgDir,

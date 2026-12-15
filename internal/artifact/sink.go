@@ -154,19 +154,8 @@ func (s *OutputSink) captureInline(p []byte) {
 	if s.inlineTruncated {
 		return
 	}
-
-	var combined []byte
-	if s.pendingLen > 0 {
-		combined = make([]byte, s.pendingLen+len(p))
-		copy(combined, s.pendingUTF8[:s.pendingLen])
-		copy(combined[s.pendingLen:], p)
-		s.pendingLen = 0
-	} else {
-		combined = p
-	}
-
-	i := 0
-	for i < len(combined) {
+	combined := s.combinedInput(p)
+	for i := 0; i < len(combined); {
 		if s.inlineTruncated {
 			return
 		}
@@ -174,46 +163,69 @@ func (s *OutputSink) captureInline(p []byte) {
 			s.inlineTruncated = true
 			return
 		}
-
-		if s.skipToNewline {
-			nl := bytes.IndexByte(combined[i:], '\n')
-			if nl < 0 {
-				return
-			}
-			i += nl + 1
-			s.skipToNewline = false
-			s.lineBytes = 0
-			s.appendInlineNewline()
-			continue
-		}
-
-		if combined[i] == '\n' {
-			i++
-			s.lineBytes = 0
-			s.appendInlineNewline()
-			continue
-		}
-
-		// Carry incomplete multi-byte UTF-8 rune across chunk boundaries.
-		if !utf8.FullRune(combined[i:]) && len(combined)-i < utf8.UTFMax {
-			s.pendingLen = copy(s.pendingUTF8[:], combined[i:])
+		next, ok := s.captureInlineStep(combined, i)
+		if !ok {
 			return
 		}
-
-		r, size := utf8.DecodeRune(combined[i:])
-		if size <= 0 {
-			size = 1
-		}
-		outBytes := combined[i : i+size]
-		if r == utf8.RuneError && size == 1 {
-			outBytes = []byte(utf8Replacement)
-		}
-
-		if !s.appendInlineRune(outBytes) {
-			return
-		}
-		i += size
+		i = next
 	}
+}
+
+func (s *OutputSink) combinedInput(p []byte) []byte {
+	if s.pendingLen == 0 {
+		return p
+	}
+	combined := make([]byte, s.pendingLen+len(p))
+	copy(combined, s.pendingUTF8[:s.pendingLen])
+	copy(combined[s.pendingLen:], p)
+	s.pendingLen = 0
+	return combined
+}
+
+func (s *OutputSink) captureInlineStep(combined []byte, i int) (int, bool) {
+	if s.skipToNewline {
+		return s.skipInlineLine(combined, i)
+	}
+	if combined[i] == '\n' {
+		s.lineBytes = 0
+		s.appendInlineNewline()
+		return i + 1, true
+	}
+
+	// Carry incomplete multi-byte UTF-8 rune across chunk boundaries.
+	if !utf8.FullRune(combined[i:]) && len(combined)-i < utf8.UTFMax {
+		s.pendingLen = copy(s.pendingUTF8[:], combined[i:])
+		return i, false
+	}
+
+	outBytes, size := decodeInlineRune(combined[i:])
+	if !s.appendInlineRune(outBytes) {
+		return i, false
+	}
+	return i + size, true
+}
+
+func (s *OutputSink) skipInlineLine(combined []byte, i int) (int, bool) {
+	nl := bytes.IndexByte(combined[i:], '\n')
+	if nl < 0 {
+		return i, false
+	}
+	s.skipToNewline = false
+	s.lineBytes = 0
+	s.appendInlineNewline()
+	return i + nl + 1, true
+}
+
+func decodeInlineRune(b []byte) ([]byte, int) {
+	r, size := utf8.DecodeRune(b)
+	if size <= 0 {
+		size = 1
+	}
+	outBytes := b[:size]
+	if r == utf8.RuneError && size == 1 {
+		outBytes = []byte(utf8Replacement)
+	}
+	return outBytes, size
 }
 
 func (s *OutputSink) appendInlineRune(outBytes []byte) bool {

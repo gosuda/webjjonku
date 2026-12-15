@@ -11,7 +11,7 @@ import (
 	"gosuda.org/webjjonku/internal/relay"
 )
 
-func newRelayCmd(flags *cliFlags) *cobra.Command {
+func newRelayCmd() *cobra.Command {
 	var listenAddr string
 	var basePath string
 	var token string

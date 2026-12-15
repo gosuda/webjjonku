@@ -69,10 +69,10 @@ func TestNullDevice(t *testing.T) {
 }
 
 func TestUnixProcessGroupInterruptAndKill(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix PGID test")
 	}
-	t.Parallel()
 
 	startSyncedGroup := func(t *testing.T, script string) (*exec.Cmd, *platform.ProcessGroup, func()) {
 		t.Helper()

@@ -220,6 +220,13 @@ func TestParsePatchEnvelopesHeadersAndOps(t *testing.T) {
 	if len(p.Sections) != 1 {
 		t.Fatalf("got %d sections, want 1", len(p.Sections))
 	}
+	checkEnvelopeOps(t, p)
+	checkAbortParse(t)
+}
+
+func checkEnvelopeOps(t *testing.T, p *Patch) {
+	t.Helper()
+
 	sec := p.Sections[0]
 	if sec.Path != "app/[slug]/page#1.tsx" || sec.Tag != "5BF9" {
 		t.Fatalf("header parsed as (%q, %q), want (app/[slug]/page#1.tsx, 5BF9)", sec.Path, sec.Tag)
@@ -242,6 +249,10 @@ func TestParsePatchEnvelopesHeadersAndOps(t *testing.T) {
 	if lastOp.Kind != OpMove || lastOp.MoveDest != "app/[slug]/moved page.tsx" {
 		t.Fatalf("MV op = %+v, want quoted destination", lastOp)
 	}
+}
+
+func checkAbortParse(t *testing.T) {
+	t.Helper()
 
 	// *** Abort terminates cleanly with no error and no warnings.
 	aborted, err := ParsePatch("[a.go#5BF9]\nPUT 1:\n+x\n*** Abort\n")

@@ -75,6 +75,14 @@ func assertToolWireJSON(t *testing.T, tool *mcp.Tool) map[string]any {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatalf("unmarshal tool %q: %v", tool.Name, err)
 	}
+	toolWireHeader(t, tool)
+	toolWireSchema(t, tool, m)
+	toolWireHints(t, tool, m)
+	return m
+}
+
+func toolWireHeader(t *testing.T, tool *mcp.Tool) {
+	t.Helper()
 	if !toolNameRegex.MatchString(tool.Name) {
 		t.Errorf("tool name %q failed regex", tool.Name)
 	}
@@ -84,7 +92,10 @@ func assertToolWireJSON(t *testing.T, tool *mcp.Tool) map[string]any {
 	if strings.Contains(tool.Description, forbiddenEmDash) {
 		t.Errorf("tool %q description contains em-dash", tool.Name)
 	}
+}
 
+func toolWireSchema(t *testing.T, tool *mcp.Tool, m map[string]any) {
+	t.Helper()
 	schema, ok := m["inputSchema"].(map[string]any)
 	if !ok {
 		t.Fatalf("tool %q missing inputSchema object", tool.Name)
@@ -99,7 +110,10 @@ func assertToolWireJSON(t *testing.T, tool *mcp.Tool) map[string]any {
 	if hasOneOfOrAnyOf(schema) {
 		t.Errorf("tool %q inputSchema contains oneOf/anyOf", tool.Name)
 	}
+}
 
+func toolWireHints(t *testing.T, tool *mcp.Tool, m map[string]any) {
+	t.Helper()
 	ann, ok := m["annotations"].(map[string]any)
 	if !ok {
 		t.Fatalf("tool %q missing annotations object", tool.Name)
@@ -112,7 +126,6 @@ func assertToolWireJSON(t *testing.T, tool *mcp.Tool) map[string]any {
 	if !ok || oh {
 		t.Errorf("tool %q openWorldHint = %v (ok=%v), want explicit false", tool.Name, ann["openWorldHint"], ok)
 	}
-	return m
 }
 
 func TestToolRegistryWireContract(t *testing.T) {
@@ -229,38 +242,8 @@ func TestForceReadOnlyAnnotationsLiveRebuild(t *testing.T) {
 		t.Fatalf("expected OnServerRebuilt called at least twice (init + toggle), got %d", rebuildCount)
 	}
 
-	cs2, cleanup2 := connectInMemoryClient(t, ctx, srv2)
-	if cs2.InitializeResult().Instructions != prompt.InitializeInstructions(true) {
-		cleanup2()
-		t.Fatalf("expected forceReadOnly=true instructions after rebuild")
-	}
-	list2, err := cs2.ListTools(ctx, &mcp.ListToolsParams{})
-	if err != nil {
-		cleanup2()
-		t.Fatalf("ListTools after forceReadOnly=true failed: %v", err)
-	}
-	if len(list2.Tools) != 32 {
-		cleanup2()
-		t.Fatalf("expected 32 tools, got %d", len(list2.Tools))
-	}
-	for _, tool := range list2.Tools {
-		m := assertToolWireJSON(t, tool)
-		ann := m["annotations"].(map[string]any)
-		if ro, _ := ann["readOnlyHint"].(bool); !ro {
-			cleanup2()
-			t.Fatalf("tool %q readOnlyHint = %v, want true under forceReadOnlyAnnotations=true", tool.Name, ann["readOnlyHint"])
-		}
-	}
-	cleanup2()
-
-	// Verify persisted to disk.
-	persisted, err := config.Load(cfgDir)
-	if err != nil {
-		t.Fatalf("config.Load failed: %v", err)
-	}
-	if !persisted.ForceReadOnlyAnnotations {
-		t.Fatalf("expected ForceReadOnlyAnnotations=true persisted to config.json")
-	}
+	checkForceReadOnlyList(t, ctx, srv2)
+	checkForceReadOnlyPersisted(t, cfgDir)
 
 	// Toggle back to false and verify mutating tools revert.
 	if err := rt.SetForceReadOnlyAnnotations(false); err != nil {
@@ -270,8 +253,46 @@ func TestForceReadOnlyAnnotationsLiveRebuild(t *testing.T) {
 	if srv3 == nil || srv3 == srv2 {
 		t.Fatalf("expected new server on toggle back to false")
 	}
+	checkReadOnlyReverted(t, ctx, srv3)
+}
 
-	cs3, cleanup3 := connectInMemoryClient(t, ctx, srv3)
+func checkForceReadOnlyList(t *testing.T, ctx context.Context, srv *mcp.Server) {
+	t.Helper()
+	cs2, cleanup2 := connectInMemoryClient(t, ctx, srv)
+	defer cleanup2()
+	if cs2.InitializeResult().Instructions != prompt.InitializeInstructions(true) {
+		t.Fatalf("expected forceReadOnly=true instructions after rebuild")
+	}
+	list2, err := cs2.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools after forceReadOnly=true failed: %v", err)
+	}
+	if len(list2.Tools) != 32 {
+		t.Fatalf("expected 32 tools, got %d", len(list2.Tools))
+	}
+	for _, tool := range list2.Tools {
+		m := assertToolWireJSON(t, tool)
+		ann := m["annotations"].(map[string]any)
+		if ro, _ := ann["readOnlyHint"].(bool); !ro {
+			t.Fatalf("tool %q readOnlyHint = %v, want true under forceReadOnlyAnnotations=true", tool.Name, ann["readOnlyHint"])
+		}
+	}
+}
+
+func checkForceReadOnlyPersisted(t *testing.T, cfgDir string) {
+	t.Helper()
+	persisted, err := config.Load(cfgDir)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if !persisted.ForceReadOnlyAnnotations {
+		t.Fatalf("expected ForceReadOnlyAnnotations=true persisted to config.json")
+	}
+}
+
+func checkReadOnlyReverted(t *testing.T, ctx context.Context, srv *mcp.Server) {
+	t.Helper()
+	cs3, cleanup3 := connectInMemoryClient(t, ctx, srv)
 	defer cleanup3()
 	list3, err := cs3.ListTools(ctx, &mcp.ListToolsParams{})
 	if err != nil {
@@ -288,6 +309,35 @@ func TestForceReadOnlyAnnotationsLiveRebuild(t *testing.T) {
 	}
 }
 
+type sseRecorder struct {
+	mu    sync.Mutex
+	types []string
+	root  string
+}
+
+func (r *sseRecorder) record(eventType string, payload any) {
+	r.mu.Lock()
+	r.types = append(r.types, eventType)
+	if eventType == "workspace" {
+		if m, ok := payload.(map[string]any); ok {
+			r.root, _ = m["root"].(string)
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *sseRecorder) snapshot() (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hasAudit := false
+	for _, et := range r.types {
+		if et == "audit" {
+			hasAudit = true
+		}
+	}
+	return r.root, hasAudit
+}
+
 func TestMiddlewarePipeline(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -299,22 +349,13 @@ func TestMiddlewarePipeline(t *testing.T) {
 	cfg.Roots = []string{wsDir1, wsDir2}
 	cfg.ActiveRoot = wsDir1
 
-	var sseMu sync.Mutex
-	var sseTypes []string
-	var sseWorkspaceRoot string
+	sse := &sseRecorder{}
 
 	rt, err := NewRuntime(ctx, RuntimeOptions{
 		ConfigDir: cfgDir,
 		Config:    cfg,
 		OnSSEEvent: func(eventType string, payload any) {
-			sseMu.Lock()
-			sseTypes = append(sseTypes, eventType)
-			if eventType == "workspace" {
-				if m, ok := payload.(map[string]any); ok {
-					sseWorkspaceRoot, _ = m["root"].(string)
-				}
-			}
-			sseMu.Unlock()
+			sse.record(eventType, payload)
 		},
 	})
 	if err != nil {
@@ -322,7 +363,43 @@ func TestMiddlewarePipeline(t *testing.T) {
 	}
 	defer func() { _ = rt.Close() }()
 
-	// 1. Panic recovery test (Step 1 + Step 10).
+	checkPanicRecovery(t, ctx, rt)
+	checkHugeSpill(t, ctx, rt)
+
+	// Connect MCP client to live server for end-to-end tool pipeline tests.
+	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
+	defer cleanup()
+
+	checkLiveModeGate(t, ctx, cs, rt)
+
+	// Re-enable AllowWrite live without rebuild.
+	if _, err := rt.UpdateConfig(func(c *config.Config) error {
+		c.AllowWrite = true
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateConfig enable write failed: %v", err)
+	}
+
+	checkBrokenGoLSP(t, ctx, cs)
+
+	checkSecretToggle(t, ctx, cs, rt)
+
+	checkLoopWarning(t, ctx, cs)
+
+	checkPlanReminder(t, ctx, cs, rt)
+
+	checkSwitchWorkspace(t, ctx, cs, rt, wsDir2, sse)
+
+	// 9. Audit JSONL persisted to configDir/audit.jsonl.
+	auditPath := filepath.Join(cfgDir, audit.DefaultFileName)
+	info, err := os.Stat(auditPath)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty %s, stat err=%v", auditPath, err)
+	}
+}
+
+func checkPanicRecovery(t *testing.T, ctx context.Context, rt *Runtime) {
+	t.Helper()
 	panicHandler := BuildMiddlewareHandler(rt, tools.ToolDef{
 		Name: "panic_test_tool",
 		Handler: func(ctx context.Context, rawArgs json.RawMessage) tools.ToolOutcome {
@@ -341,8 +418,10 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if !strings.Contains(firstTextContent(t, panicRes), "panicked") {
 		t.Errorf("expected panic notice in TextContent, got: %s", firstTextContent(t, panicRes))
 	}
+}
 
-	// 2. Raw Artifact Spill before truncation (Step 7).
+func checkHugeSpill(t *testing.T, ctx context.Context, rt *Runtime) {
+	t.Helper()
 	var hugeBuilder strings.Builder
 	for i := 1; i <= 350; i++ {
 		fmt.Fprintf(&hugeBuilder, "line-%03d: %s\n", i, strings.Repeat("x", 80))
@@ -378,12 +457,10 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if string(rawRead) != hugePayload {
 		t.Errorf("spilled raw artifact mismatch: got %d bytes, want %d", len(rawRead), len(hugePayload))
 	}
+}
 
-	// Connect MCP client to live server for end-to-end tool pipeline tests.
-	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
-	defer cleanup()
-
-	// 3. Live Mode Gate (Step 2) WITHOUT rebuilding server.
+func checkLiveModeGate(t *testing.T, ctx context.Context, cs *mcp.ClientSession, rt *Runtime) {
+	t.Helper()
 	if _, err := rt.UpdateConfig(func(c *config.Config) error {
 		c.AllowWrite = false
 		c.AllowShell = false
@@ -392,7 +469,6 @@ func TestMiddlewarePipeline(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateConfig disable modes failed: %v", err)
 	}
-
 	writeBlocked, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "write_file",
 		Arguments: map[string]any{"path": "blocked.txt", "content": "nope"},
@@ -403,7 +479,6 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if !writeBlocked.IsError || !strings.Contains(firstTextContent(t, writeBlocked), "allowWrite=false") {
 		t.Fatalf("expected live AllowWrite gate to block write_file, got isError=%v text=%q", writeBlocked.IsError, firstTextContent(t, writeBlocked))
 	}
-
 	shellBlocked, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "exec_command",
 		Arguments: map[string]any{"cmd": "echo hi"},
@@ -414,7 +489,6 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if !shellBlocked.IsError || !strings.Contains(firstTextContent(t, shellBlocked), "allowShell=false") {
 		t.Fatalf("expected live AllowShell gate to block exec_command, got isError=%v text=%q", shellBlocked.IsError, firstTextContent(t, shellBlocked))
 	}
-
 	pushBlocked, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "git_push",
 		Arguments: map[string]any{},
@@ -425,16 +499,10 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if !pushBlocked.IsError || !strings.Contains(firstTextContent(t, pushBlocked), "git.allowPush=false") {
 		t.Fatalf("expected live Git.AllowPush gate to block git_push, got isError=%v text=%q", pushBlocked.IsError, firstTextContent(t, pushBlocked))
 	}
+}
 
-	// Re-enable AllowWrite live without rebuild.
-	if _, err := rt.UpdateConfig(func(c *config.Config) error {
-		c.AllowWrite = true
-		return nil
-	}); err != nil {
-		t.Fatalf("UpdateConfig enable write failed: %v", err)
-	}
-
-	// 4. Inline LSP diagnostics on write_file of broken .go file (Step 6).
+func checkBrokenGoLSP(t *testing.T, ctx context.Context, cs *mcp.ClientSession) {
+	t.Helper()
 	brokenGo := "package main\n\nfunc broken( {\n}\n"
 	lspRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "write_file",
@@ -450,17 +518,18 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if !strings.Contains(lspText, "<lsp_diagnostics>") || !strings.Contains(lspText, "</lsp_diagnostics>") {
 		t.Fatalf("expected inline <lsp_diagnostics> block on broken.go, got: %s", lspText)
 	}
+}
 
-	// 5. Secret Shield live masking & toggle (Step 9).
+func checkSecretToggle(t *testing.T, ctx context.Context, cs *mcp.ClientSession, rt *Runtime) {
+	t.Helper()
 	tokenVal := "wja_0123456789abcdef0123456789abcdef0123456789abcdef"
-	_, err = cs.CallTool(ctx, &mcp.CallToolParams{
+	_, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "write_file",
 		Arguments: map[string]any{"path": "secret.txt", "content": "TOKEN=" + tokenVal + "\n"},
 	})
 	if err != nil {
 		t.Fatalf("write_file secret.txt failed: %v", err)
 	}
-
 	readMasked, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "read_file",
 		Arguments: map[string]any{"path": "secret.txt"},
@@ -471,7 +540,6 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if strings.Contains(firstTextContent(t, readMasked), tokenVal) {
 		t.Fatalf("expected Secret Shield to mask wja_ token when ShieldSecrets=true")
 	}
-
 	if _, err := rt.UpdateConfig(func(c *config.Config) error {
 		c.ShieldSecrets = false
 		return nil
@@ -488,9 +556,11 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if !strings.Contains(firstTextContent(t, readUnmasked), tokenVal) {
 		t.Fatalf("expected unmasked token when ShieldSecrets=false, got: %s", firstTextContent(t, readUnmasked))
 	}
+}
 
-	// 6. LoopGuard repetition warning (Step 8).
-	_, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_environment", Arguments: map[string]any{}})
+func checkLoopWarning(t *testing.T, ctx context.Context, cs *mcp.ClientSession) {
+	t.Helper()
+	_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_environment", Arguments: map[string]any{}})
 	if err != nil {
 		t.Fatalf("first get_environment failed: %v", err)
 	}
@@ -501,8 +571,10 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if !strings.Contains(firstTextContent(t, secondEnv), "Loop warning") && !strings.Contains(strings.ToLower(firstTextContent(t, secondEnv)), "repeated") {
 		t.Fatalf("expected LoopGuard warning banner on repeated identical call, got: %s", firstTextContent(t, secondEnv))
 	}
+}
 
-	// 7. Plan reminder at 12 mutating calls (Step 8).
+func checkPlanReminder(t *testing.T, ctx context.Context, cs *mcp.ClientSession, rt *Runtime) {
+	t.Helper()
 	rt.Guard().ResetPlanCounter()
 	if _, err := rt.Memory().UpdatePlan(rt.ActiveRoot(), "finish task", []memory.PlanStep{
 		{Step: "Step one", Status: memory.StatusInProgress},
@@ -529,13 +601,15 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if !strings.Contains(twelfthText, "[Plan reminder: 12 mutating calls since last update_plan]") {
 		t.Fatalf("expected plan reminder footer on 12th mutation, got: %s", twelfthText)
 	}
+}
 
-	// 8. Workspace switch updates ActiveRoot, Search, preserves shared ArtifactStore, and emits workspace SSE.
+func checkSwitchWorkspace(t *testing.T, ctx context.Context, cs *mcp.ClientSession, rt *Runtime, root string, sse *sseRecorder) {
+	t.Helper()
 	oldArtifacts := rt.Artifacts()
 	oldSearch := rt.Search()
 	switchRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "set_project_root",
-		Arguments: map[string]any{"path": wsDir2},
+		Arguments: map[string]any{"path": root},
 	})
 	if err != nil || switchRes.IsError {
 		t.Fatalf("set_project_root failed: err=%v res=%v", err, switchRes)
@@ -546,29 +620,12 @@ func TestMiddlewarePipeline(t *testing.T) {
 	if rt.Search() == oldSearch {
 		t.Errorf("expected SearchEngine recreated on workspace switch")
 	}
-
-	sseMu.Lock()
-	gotWSRoot := sseWorkspaceRoot
-	hasAuditEvent := false
-	for _, et := range sseTypes {
-		if et == "audit" {
-			hasAuditEvent = true
-		}
-	}
-	sseMu.Unlock()
-
+	gotWSRoot, hasAuditEvent := sse.snapshot()
 	if gotWSRoot == "" {
 		t.Errorf("expected SSE 'workspace' event with new root")
 	}
 	if !hasAuditEvent {
 		t.Errorf("expected SSE 'audit' events recorded")
-	}
-
-	// 9. Audit JSONL persisted to configDir/audit.jsonl.
-	auditPath := filepath.Join(cfgDir, audit.DefaultFileName)
-	info, err := os.Stat(auditPath)
-	if err != nil || info.Size() == 0 {
-		t.Fatalf("expected non-empty %s, stat err=%v", auditPath, err)
 	}
 }
 
@@ -871,6 +928,33 @@ func initGitRepo(t *testing.T, dir string, initialFiles map[string]string) {
 	runGitCmd(t, dir, "commit", "-m", "initial commit")
 }
 
+func assertMaskedStructured(t *testing.T, res *mcp.CallToolResult, secret, name string) {
+	t.Helper()
+	if res.IsError {
+		t.Fatalf("%s returned tool error: %s", name, firstTextContent(t, res))
+	}
+	text := firstTextContent(t, res)
+	if strings.Contains(text, secret) {
+		t.Fatalf("%s TextContent leaked plaintext secret: %s", name, text)
+	}
+	if !strings.Contains(text, "{{secret:") {
+		t.Fatalf("%s TextContent missing secret placeholder: %s", name, text)
+	}
+	if res.StructuredContent == nil {
+		t.Fatalf("expected non-nil %s StructuredContent", name)
+	}
+	structJSON, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal %s StructuredContent: %v", name, err)
+	}
+	if strings.Contains(string(structJSON), secret) {
+		t.Fatalf("%s StructuredContent leaked plaintext secret: %s", name, string(structJSON))
+	}
+	if !strings.Contains(string(structJSON), "{{secret:") {
+		t.Fatalf("%s StructuredContent missing secret placeholder: %s", name, string(structJSON))
+	}
+}
+
 func TestSecretShieldStructuredContentStructs(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -905,7 +989,6 @@ func TestSecretShieldStructuredContentStructs(t *testing.T) {
 	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
 	defer cleanup()
 
-	// 1. exec_command returns Go struct execmgr.ExecResult in StructuredContent.
 	execRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "exec_command",
 		Arguments: map[string]any{
@@ -915,31 +998,8 @@ func TestSecretShieldStructuredContentStructs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exec_command failed: %v", err)
 	}
-	if execRes.IsError {
-		t.Fatalf("exec_command returned tool error: %s", firstTextContent(t, execRes))
-	}
-	execText := firstTextContent(t, execRes)
-	if strings.Contains(execText, anthropicSecret) {
-		t.Fatalf("exec_command TextContent leaked plaintext secret: %s", execText)
-	}
-	if !strings.Contains(execText, "{{secret:") {
-		t.Fatalf("exec_command TextContent missing secret placeholder: %s", execText)
-	}
-	if execRes.StructuredContent == nil {
-		t.Fatalf("expected non-nil exec_command StructuredContent")
-	}
-	execStructJSON, err := json.Marshal(execRes.StructuredContent)
-	if err != nil {
-		t.Fatalf("marshal exec_command StructuredContent: %v", err)
-	}
-	if strings.Contains(string(execStructJSON), anthropicSecret) {
-		t.Fatalf("exec_command StructuredContent leaked plaintext secret: %s", string(execStructJSON))
-	}
-	if !strings.Contains(string(execStructJSON), "{{secret:") {
-		t.Fatalf("exec_command StructuredContent missing secret placeholder: %s", string(execStructJSON))
-	}
+	assertMaskedStructured(t, execRes, anthropicSecret, "exec_command")
 
-	// 2. show_diff returns Go struct pointer *gitops.ShowDiffResult in StructuredContent.
 	if err := os.WriteFile(filepath.Join(wsDir, "config.txt"), []byte("line=clean\nGITHUB_TOKEN="+githubSecret+"\n"), 0o644); err != nil {
 		t.Fatalf("write config.txt: %v", err)
 	}
@@ -953,29 +1013,7 @@ func TestSecretShieldStructuredContentStructs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("show_diff failed: %v", err)
 	}
-	if diffRes.IsError {
-		t.Fatalf("show_diff returned tool error: %s", firstTextContent(t, diffRes))
-	}
-	diffText := firstTextContent(t, diffRes)
-	if strings.Contains(diffText, githubSecret) {
-		t.Fatalf("show_diff TextContent leaked plaintext secret: %s", diffText)
-	}
-	if !strings.Contains(diffText, "{{secret:") {
-		t.Fatalf("show_diff TextContent missing secret placeholder: %s", diffText)
-	}
-	if diffRes.StructuredContent == nil {
-		t.Fatalf("expected non-nil show_diff StructuredContent")
-	}
-	diffStructJSON, err := json.Marshal(diffRes.StructuredContent)
-	if err != nil {
-		t.Fatalf("marshal show_diff StructuredContent: %v", err)
-	}
-	if strings.Contains(string(diffStructJSON), githubSecret) {
-		t.Fatalf("show_diff StructuredContent leaked plaintext secret: %s", string(diffStructJSON))
-	}
-	if !strings.Contains(string(diffStructJSON), "{{secret:") {
-		t.Fatalf("show_diff StructuredContent missing secret placeholder: %s", string(diffStructJSON))
-	}
+	assertMaskedStructured(t, diffRes, githubSecret, "show_diff")
 
 	// Unmarshalable StructuredContent must fail closed to nil instead of leaking raw struct.
 	type unmarshalableResp struct {
@@ -984,6 +1022,67 @@ func TestSecretShieldStructuredContentStructs(t *testing.T) {
 	}
 	if got := maskStructuredContent(rt.Vault(), unmarshalableResp{Ch: make(chan int), Secret: anthropicSecret}); got != nil {
 		t.Fatalf("expected nil on unmarshalable StructuredContent (fail closed), got %#v", got)
+	}
+}
+
+func readEnvPlaceholder(t *testing.T, ctx context.Context, cs *mcp.ClientSession, rawSecret string) (string, string) {
+	t.Helper()
+	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "read_file",
+		Arguments: map[string]any{"path": ".env"},
+	})
+	if err != nil || readRes.IsError {
+		t.Fatalf("read_file(.env) failed: err=%v res=%v", err, readRes)
+	}
+	readText := firstTextContent(t, readRes)
+	if strings.Contains(readText, rawSecret) {
+		t.Fatalf("read_file leaked raw secret: %s", readText)
+	}
+	phMatch := regexp.MustCompile(`\{\{secret:builtin[0-9]+:[0-9]+\}\}`).FindString(readText)
+	if phMatch == "" {
+		t.Fatalf("read_file missing reversible placeholder: %s", readText)
+	}
+	tagMatch := regexp.MustCompile(`\[\.env#([0-9A-F]{4})\]`).FindStringSubmatch(readText)
+	if len(tagMatch) != 2 {
+		t.Fatalf("read_file missing hashline tag: %s", readText)
+	}
+	return phMatch, tagMatch[1]
+}
+
+func checkEditRestoresSecret(t *testing.T, ctx context.Context, cs *mcp.ClientSession, envPath, rawSecret, patch string) {
+	t.Helper()
+	editRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "edit",
+		Arguments: map[string]any{"input": patch},
+	})
+	if err != nil || editRes.IsError {
+		t.Fatalf("edit(.env) failed: err=%v text=%s", err, firstTextContent(t, editRes))
+	}
+	if strings.Contains(firstTextContent(t, editRes), rawSecret) {
+		t.Fatalf("edit response leaked raw secret: %s", firstTextContent(t, editRes))
+	}
+	onDisk, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read .env from disk: %v", err)
+	}
+	wantDisk := "GITHUB_TOKEN=" + rawSecret + "\nMODE=prod\n"
+	if string(onDisk) != wantDisk {
+		t.Fatalf(".env on disk = %q, want %q", string(onDisk), wantDisk)
+	}
+}
+
+func checkExecKeepsPlaceholder(t *testing.T, ctx context.Context, cs *mcp.ClientSession, rawSecret, phMatch string) {
+	t.Helper()
+	execRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "exec_command",
+		Arguments: map[string]any{"cmd": fmt.Sprintf("printf '%%s' '%s'", phMatch)},
+	})
+	if err != nil || execRes.IsError {
+		t.Fatalf("exec_command failed: err=%v res=%v", err, execRes)
+	}
+	execOut := firstTextContent(t, execRes)
+	if strings.Contains(execOut, rawSecret) || !strings.Contains(execOut, phMatch) {
+		t.Fatalf("exec_command must keep placeholder literal and never unmask: %s", execOut)
 	}
 }
 
@@ -1015,47 +1114,10 @@ func TestReversibleSecretPlaceholdersEditBoundaryAndNoExecUnmask(t *testing.T) {
 	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
 	defer cleanup()
 
-	// 1. read_file masks the secret with a stable reversible placeholder.
-	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "read_file",
-		Arguments: map[string]any{"path": ".env"},
-	})
-	if err != nil || readRes.IsError {
-		t.Fatalf("read_file(.env) failed: err=%v res=%v", err, readRes)
-	}
-	readText := firstTextContent(t, readRes)
-	if strings.Contains(readText, rawSecret) {
-		t.Fatalf("read_file leaked raw secret: %s", readText)
-	}
-	phMatch := regexp.MustCompile(`\{\{secret:builtin[0-9]+:[0-9]+\}\}`).FindString(readText)
-	if phMatch == "" {
-		t.Fatalf("read_file missing reversible placeholder: %s", readText)
-	}
-	tagMatch := regexp.MustCompile(`\[\.env#([0-9A-F]{4})\]`).FindStringSubmatch(readText)
-	if len(tagMatch) != 2 {
-		t.Fatalf("read_file missing hashline tag: %s", readText)
-	}
+	phMatch, tagHash := readEnvPlaceholder(t, ctx, cs, rawSecret)
 
-	// 2. edit referencing the placeholder restores the raw secret on disk while masking the reply.
-	patch := fmt.Sprintf("[.env#%s]\nPUT 1.=2:\n+GITHUB_TOKEN=%s\n+MODE=prod\n", tagMatch[1], phMatch)
-	editRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "edit",
-		Arguments: map[string]any{"input": patch},
-	})
-	if err != nil || editRes.IsError {
-		t.Fatalf("edit(.env) failed: err=%v text=%s", err, firstTextContent(t, editRes))
-	}
-	if strings.Contains(firstTextContent(t, editRes), rawSecret) {
-		t.Fatalf("edit response leaked raw secret: %s", firstTextContent(t, editRes))
-	}
-	onDisk, err := os.ReadFile(envPath)
-	if err != nil {
-		t.Fatalf("read .env from disk: %v", err)
-	}
-	wantDisk := "GITHUB_TOKEN=" + rawSecret + "\nMODE=prod\n"
-	if string(onDisk) != wantDisk {
-		t.Fatalf(".env on disk = %q, want %q", string(onDisk), wantDisk)
-	}
+	patch := fmt.Sprintf("[.env#%s]\nPUT 1.=2:\n+GITHUB_TOKEN=%s\n+MODE=prod\n", tagHash, phMatch)
+	checkEditRestoresSecret(t, ctx, cs, envPath, rawSecret, patch)
 
 	// 3. Unknown placeholder matching masker grammar MUST fail closed on edit and write_file.
 	badEdit, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -1069,17 +1131,27 @@ func TestReversibleSecretPlaceholdersEditBoundaryAndNoExecUnmask(t *testing.T) {
 		t.Fatalf("new.env should not have been created on unknown placeholder")
 	}
 
-	// 4. exec_command MUST NEVER unmask placeholders.
-	execRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "exec_command",
-		Arguments: map[string]any{"cmd": fmt.Sprintf("printf '%%s' '%s'", phMatch)},
-	})
-	if err != nil || execRes.IsError {
-		t.Fatalf("exec_command failed: err=%v res=%v", err, execRes)
+	checkExecKeepsPlaceholder(t, ctx, cs, rawSecret, phMatch)
+}
+
+func checkLoopOscillation(t *testing.T, ctx context.Context, cs *mcp.ClientSession) {
+	t.Helper()
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_file", Arguments: map[string]any{"path": "app.txt"}}); err != nil {
+		t.Fatal(err)
 	}
-	execOut := firstTextContent(t, execRes)
-	if strings.Contains(execOut, rawSecret) || !strings.Contains(execOut, phMatch) {
-		t.Fatalf("exec_command must keep placeholder literal and never unmask: %s", execOut)
+	badPatch := "[app.txt#0000]\nPUT 1:\n+changed\n"
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "edit", Arguments: map[string]any{"input": badPatch}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_file", Arguments: map[string]any{"path": "app.txt", "force": true}}); err != nil {
+		t.Fatal(err)
+	}
+	resOsc, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "edit", Arguments: map[string]any{"input": badPatch}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(firstTextContent(t, resOsc), "LOOP WARNING") {
+		t.Fatalf("expected LOOP WARNING on oscillation loop, got: %s", firstTextContent(t, resOsc))
 	}
 }
 
@@ -1107,24 +1179,7 @@ func TestLoopGuardOscillationAndFailureLogSeparation(t *testing.T) {
 	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
 	defer cleanup()
 
-	// Oscillation: read_file -> failed edit -> read_file(force) -> identical failed edit.
-	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_file", Arguments: map[string]any{"path": "app.txt"}}); err != nil {
-		t.Fatal(err)
-	}
-	badPatch := "[app.txt#0000]\nPUT 1:\n+changed\n"
-	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "edit", Arguments: map[string]any{"input": badPatch}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_file", Arguments: map[string]any{"path": "app.txt", "force": true}}); err != nil {
-		t.Fatal(err)
-	}
-	resOsc, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "edit", Arguments: map[string]any{"input": badPatch}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(firstTextContent(t, resOsc), "LOOP WARNING") {
-		t.Fatalf("expected LOOP WARNING on oscillation loop, got: %s", firstTextContent(t, resOsc))
-	}
+	checkLoopOscillation(t, ctx, cs)
 
 	// Ordinary tool errors (missing file, tag mismatch) MUST NOT pollute failures.jsonl.
 	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_file", Arguments: map[string]any{"path": "does_not_exist.txt"}}); err != nil {
@@ -1150,6 +1205,111 @@ func TestLoopGuardOscillationAndFailureLogSeparation(t *testing.T) {
 	recs := rt.Failures().Recent(10)
 	if len(recs) != 1 || recs[0].Class != "panic" || recs[0].Tool != "test_panic_tool" || len(recs[0].Stack) == 0 {
 		t.Fatalf("expected 1 panic failure record with stack, got: %+v", recs)
+	}
+}
+
+func buildLargeEditPatch(t *testing.T, ctx context.Context, cs *mcp.ClientSession) string {
+	t.Helper()
+	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "read_file",
+		Arguments: map[string]any{"path": "portalite/big.go"},
+	})
+	if err != nil || readRes.IsError {
+		t.Fatalf("read_file(portalite/big.go): err=%v res=%v", err, readRes)
+	}
+	tagMatch := regexp.MustCompile(`\[portalite/big\.go#([0-9A-F]{4})\]`).FindStringSubmatch(firstTextContent(t, readRes))
+	if len(tagMatch) != 2 {
+		t.Fatalf("missing hashline tag in: %s", firstTextContent(t, readRes))
+	}
+	var largePatch strings.Builder
+	fmt.Fprintf(&largePatch, "[portalite/big.go#%s]\nPUT 3.=5:\n+func Baseline() int {\n", tagMatch[1])
+	for i := 1; i <= 240; i++ {
+		fmt.Fprintf(&largePatch, "+\t_ = %d\n", i)
+	}
+	largePatch.WriteString("+\treturn 1\n")
+	return largePatch.String()
+}
+
+func checkLargeEditDiagnostics(t *testing.T, ctx context.Context, cs *mcp.ClientSession, patch string) {
+	t.Helper()
+	editRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "edit",
+		Arguments: map[string]any{"input": patch},
+	})
+	if err != nil || editRes.IsError {
+		t.Fatalf("large edit failed: err=%v text=%s", err, firstTextContent(t, editRes))
+	}
+	editText := firstTextContent(t, editRes)
+	if !strings.Contains(editText, "<lsp_diagnostics>") || !strings.Contains(editText, "</lsp_diagnostics>") {
+		t.Fatalf("large edit dropped <lsp_diagnostics> during Step 7/8 spill/truncation:\n%s", editText)
+	}
+	if !strings.Contains(editText, "[BOUNDARY WARNING:") || !strings.Contains(editText, "PUT 3*:") {
+		t.Fatalf("expected BOUNDARY WARNING with PUT 3*: hint on missing closing brace:\n%s", editText)
+	}
+}
+
+func checkNestedWorkspaceHints(t *testing.T, ctx context.Context, cs *mcp.ClientSession) {
+	t.Helper()
+	badWsGit, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "git_status",
+		Arguments: map[string]any{"workspace": "portalite"},
+	})
+	if err != nil || !badWsGit.IsError {
+		t.Fatalf("expected error for nested repo passed as workspace, got err=%v res=%v", err, badWsGit)
+	}
+	if txt := firstTextContent(t, badWsGit); !strings.Contains(txt, `pass path="portalite" instead`) {
+		t.Fatalf("missing nested repo path hint in git_status error:\n%s", txt)
+	}
+	badWsExec, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "exec_command",
+		Arguments: map[string]any{"workspace": "portalite", "cmd": "pwd"},
+	})
+	if err != nil || !badWsExec.IsError {
+		t.Fatalf("expected error for nested repo passed as exec workspace, got err=%v res=%v", err, badWsExec)
+	}
+	if txt := firstTextContent(t, badWsExec); !strings.Contains(txt, `pass workdir="portalite" instead`) {
+		t.Fatalf("missing nested repo workdir hint in exec_command error:\n%s", txt)
+	}
+}
+
+func checkNestedRepoTools(t *testing.T, ctx context.Context, cs *mcp.ClientSession) {
+	t.Helper()
+	stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "git_status",
+		Arguments: map[string]any{"path": "portalite"},
+	})
+	if err != nil || stRes.IsError {
+		t.Fatalf("git_status(path=portalite) failed: err=%v text=%s", err, firstTextContent(t, stRes))
+	}
+	if !strings.Contains(firstTextContent(t, stRes), "big.go") {
+		t.Fatalf("git_status(portalite) missing modified big.go: %s", firstTextContent(t, stRes))
+	}
+	diffRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "show_diff",
+		Arguments: map[string]any{"path": "portalite", "since": "git_head"},
+	})
+	if err != nil || diffRes.IsError {
+		t.Fatalf("show_diff(path=portalite) failed: err=%v text=%s", err, firstTextContent(t, diffRes))
+	}
+	if !strings.Contains(firstTextContent(t, diffRes), "big.go") {
+		t.Fatalf("show_diff(portalite) missing big.go: %s", firstTextContent(t, diffRes))
+	}
+	logRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "git_log",
+		Arguments: map[string]any{"path": "portalite", "count": 5},
+	})
+	if err != nil || logRes.IsError {
+		t.Fatalf("git_log(path=portalite) failed: err=%v text=%s", err, firstTextContent(t, logRes))
+	}
+	commitRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "git_commit",
+		Arguments: map[string]any{
+			"paths":   []string{"portalite/big.go"},
+			"message": "test nested repo commit",
+		},
+	})
+	if err != nil || commitRes.IsError {
+		t.Fatalf("git_commit(paths=[portalite/big.go]) failed: err=%v text=%s", err, firstTextContent(t, commitRes))
 	}
 }
 
@@ -1184,108 +1344,106 @@ func TestLargeEditPreservesInlineLSPDiagnosticsAndNestedMultiRepoGit(t *testing.
 
 	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
 	defer cleanup()
+	largePatch := buildLargeEditPatch(t, ctx, cs)
+	checkLargeEditDiagnostics(t, ctx, cs, largePatch)
+	checkNestedWorkspaceHints(t, ctx, cs)
+	checkNestedRepoTools(t, ctx, cs)
+}
 
-	// 1. Read big.go, then apply a large edit (> 220 lines -> triggers Step 7 spill) with a Go syntax error.
+func checkProjectDocFull(t *testing.T, ctx context.Context, cs *mcp.ClientSession, endMarker, secret string) {
+	t.Helper()
+	docRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_doc",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("get_project_doc failed: %v", err)
+	}
+	if docRes.IsError {
+		t.Fatalf("get_project_doc returned tool error: %s", firstTextContent(t, docRes))
+	}
+	docText := firstTextContent(t, docRes)
+	if !strings.Contains(docText, endMarker) {
+		t.Fatalf("get_project_doc lost end marker (len=%d)", len(docText))
+	}
+	if strings.Contains(docText, "[raw: artifact://") || strings.Contains(docText, "[... output truncated") {
+		t.Fatalf("get_project_doc was unexpectedly spilled or truncated")
+	}
+	if strings.Contains(docText, secret) {
+		t.Fatalf("Secret Shield did not run on get_project_doc")
+	}
+}
+
+func checkDocLoopWarning(t *testing.T, ctx context.Context, cs *mcp.ClientSession) {
+	t.Helper()
+	docRes2, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_doc",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("second get_project_doc failed: %v", err)
+	}
+	docText2 := firstTextContent(t, docRes2)
+	if !strings.Contains(docText2, "Loop warning") && !strings.Contains(strings.ToLower(docText2), "repeated") {
+		t.Fatalf("expected LoopGuard warning on repeated get_project_doc")
+	}
+}
+
+func checkAgentBriefFull(t *testing.T, ctx context.Context, cs *mcp.ClientSession, endMarker, secret string) {
+	t.Helper()
+	briefRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_agent_brief",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("get_agent_brief failed: %v", err)
+	}
+	if briefRes.IsError {
+		t.Fatalf("get_agent_brief returned tool error: %s", firstTextContent(t, briefRes))
+	}
+	briefText := firstTextContent(t, briefRes)
+	if !strings.Contains(briefText, "--- project-doc ---") {
+		t.Fatalf("get_agent_brief missing Layer 5 project-doc section")
+	}
+	if !strings.Contains(briefText, endMarker) {
+		t.Fatalf("get_agent_brief lost AGENTS.md end marker (len=%d)", len(briefText))
+	}
+	if strings.Contains(briefText, "[raw: artifact://") || strings.Contains(briefText, "[... output truncated") {
+		t.Fatalf("get_agent_brief was unexpectedly spilled or truncated")
+	}
+	if strings.Contains(briefText, secret) {
+		t.Fatalf("Secret Shield did not run on get_agent_brief")
+	}
+}
+
+func checkLargeGoRange(t *testing.T, ctx context.Context, cs *mcp.ClientSession, marker string) {
+	t.Helper()
+	readLargeGo(t, ctx, cs, "large.go:1-250", marker, map[string]any{"path": "large.go:1-250"})
+}
+
+func checkLargeGoRaw(t *testing.T, ctx context.Context, cs *mcp.ClientSession, marker string) {
+	t.Helper()
+	readLargeGo(t, ctx, cs, "large.go:raw", marker, map[string]any{"path": "large.go:raw", "force": true})
+}
+
+func readLargeGo(t *testing.T, ctx context.Context, cs *mcp.ClientSession, path, marker string, args map[string]any) {
+	t.Helper()
 	readRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "read_file",
-		Arguments: map[string]any{"path": "portalite/big.go"},
+		Arguments: args,
 	})
-	if err != nil || readRes.IsError {
-		t.Fatalf("read_file(portalite/big.go): err=%v res=%v", err, readRes)
+	if err != nil {
+		t.Fatalf("read_file %s failed: %v", path, err)
 	}
-	tagMatch := regexp.MustCompile(`\[portalite/big\.go#([0-9A-F]{4})\]`).FindStringSubmatch(firstTextContent(t, readRes))
-	if len(tagMatch) != 2 {
-		t.Fatalf("missing hashline tag in: %s", firstTextContent(t, readRes))
+	if readRes.IsError {
+		t.Fatalf("read_file %s returned error: %s", path, firstTextContent(t, readRes))
 	}
-
-	var largePatch strings.Builder
-	fmt.Fprintf(&largePatch, "[portalite/big.go#%s]\nPUT 3.=5:\n+func Baseline() int {\n", tagMatch[1])
-	for i := 1; i <= 240; i++ {
-		fmt.Fprintf(&largePatch, "+\t_ = %d\n", i)
+	readText := firstTextContent(t, readRes)
+	if !strings.Contains(readText, "package sample") || !strings.Contains(readText, marker) {
+		t.Fatalf("read_file %s missing expected start/end lines", path)
 	}
-	// Deliberately omit closing '}' to introduce a Go syntax error!
-	largePatch.WriteString("+\treturn 1\n")
-
-	// 1. Large edit introducing a syntax error still writes (non-blocking omp/dalgona style)
-	//    and preserves <lsp_diagnostics> + [BOUNDARY WARNING] (with PUT 3*: hint) across spill.
-	editRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "edit",
-		Arguments: map[string]any{"input": largePatch.String()},
-	})
-	if err != nil || editRes.IsError {
-		t.Fatalf("large edit failed: err=%v text=%s", err, firstTextContent(t, editRes))
-	}
-	editText := firstTextContent(t, editRes)
-	if !strings.Contains(editText, "<lsp_diagnostics>") || !strings.Contains(editText, "</lsp_diagnostics>") {
-		t.Fatalf("large edit dropped <lsp_diagnostics> during Step 7/8 spill/truncation:\n%s", editText)
-	}
-	if !strings.Contains(editText, "[BOUNDARY WARNING:") || !strings.Contains(editText, "PUT 3*:") {
-		t.Fatalf("expected BOUNDARY WARNING with PUT 3*: hint on missing closing brace:\n%s", editText)
-	}
-
-	// 1c. Calling git_status/exec_command with workspace="portalite" (nested repo under active root)
-	//     must return an actionable hint pointing to path="portalite" / workdir="portalite".
-	badWsGit, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "git_status",
-		Arguments: map[string]any{"workspace": "portalite"},
-	})
-	if err != nil || !badWsGit.IsError {
-		t.Fatalf("expected error for nested repo passed as workspace, got err=%v res=%v", err, badWsGit)
-	}
-	if txt := firstTextContent(t, badWsGit); !strings.Contains(txt, `pass path="portalite" instead`) {
-		t.Fatalf("missing nested repo path hint in git_status error:\n%s", txt)
-	}
-	badWsExec, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "exec_command",
-		Arguments: map[string]any{"workspace": "portalite", "cmd": "pwd"},
-	})
-	if err != nil || !badWsExec.IsError {
-		t.Fatalf("expected error for nested repo passed as exec workspace, got err=%v res=%v", err, badWsExec)
-	}
-	if txt := firstTextContent(t, badWsExec); !strings.Contains(txt, `pass workdir="portalite" instead`) {
-		t.Fatalf("missing nested repo workdir hint in exec_command error:\n%s", txt)
-	}
-
-	// 2. Nested git repo tools MUST auto-detect wsDir/portalite/.git even when wsDir is not a git repo.
-	stRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "git_status",
-		Arguments: map[string]any{"path": "portalite"},
-	})
-	if err != nil || stRes.IsError {
-		t.Fatalf("git_status(path=portalite) failed: err=%v text=%s", err, firstTextContent(t, stRes))
-	}
-	if !strings.Contains(firstTextContent(t, stRes), "big.go") {
-		t.Fatalf("git_status(portalite) missing modified big.go: %s", firstTextContent(t, stRes))
-	}
-
-	diffRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "show_diff",
-		Arguments: map[string]any{"path": "portalite", "since": "git_head"},
-	})
-	if err != nil || diffRes.IsError {
-		t.Fatalf("show_diff(path=portalite) failed: err=%v text=%s", err, firstTextContent(t, diffRes))
-	}
-	if !strings.Contains(firstTextContent(t, diffRes), "big.go") {
-		t.Fatalf("show_diff(portalite) missing big.go: %s", firstTextContent(t, diffRes))
-	}
-
-	logRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "git_log",
-		Arguments: map[string]any{"path": "portalite", "count": 5},
-	})
-	if err != nil || logRes.IsError {
-		t.Fatalf("git_log(path=portalite) failed: err=%v text=%s", err, firstTextContent(t, logRes))
-	}
-
-	commitRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "git_commit",
-		Arguments: map[string]any{
-			"paths":   []string{"portalite/big.go"},
-			"message": "test nested repo commit",
-		},
-	})
-	if err != nil || commitRes.IsError {
-		t.Fatalf("git_commit(paths=[portalite/big.go]) failed: err=%v text=%s", err, firstTextContent(t, commitRes))
+	if strings.Contains(readText, "[raw: artifact://") || strings.Contains(readText, "[... output truncated") {
+		t.Fatalf("read_file %s was unexpectedly spilled or truncated", path)
 	}
 }
 
@@ -1343,104 +1501,11 @@ func TestSelfBudgetedToolsBypassStep7AndStep8Truncation(t *testing.T) {
 
 	cs, cleanup := connectInMemoryClient(t, ctx, rt.Server())
 	defer cleanup()
-
-	// 1. get_project_doc preserves full 25 KiB / 300-line AGENTS.md without Step 7 spill or Step 8 truncation.
-	docRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "get_project_doc",
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("get_project_doc failed: %v", err)
-	}
-	if docRes.IsError {
-		t.Fatalf("get_project_doc returned tool error: %s", firstTextContent(t, docRes))
-	}
-	docText := firstTextContent(t, docRes)
-	if !strings.Contains(docText, agentsEndMarker) {
-		t.Fatalf("get_project_doc lost end marker (len=%d)", len(docText))
-	}
-	if strings.Contains(docText, "[raw: artifact://") || strings.Contains(docText, "[... output truncated") {
-		t.Fatalf("get_project_doc was unexpectedly spilled or truncated")
-	}
-	if strings.Contains(docText, agentsSecret) {
-		t.Fatalf("Secret Shield did not run on get_project_doc")
-	}
-
-	// Verify LoopGuard still runs on repeated get_project_doc calls.
-	docRes2, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "get_project_doc",
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("second get_project_doc failed: %v", err)
-	}
-	docText2 := firstTextContent(t, docRes2)
-	if !strings.Contains(docText2, "Loop warning") && !strings.Contains(strings.ToLower(docText2), "repeated") {
-		t.Fatalf("expected LoopGuard warning on repeated get_project_doc")
-	}
-
-	// 2. get_agent_brief preserves Layer 5 --- project-doc --- and full end marker.
-	briefRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "get_agent_brief",
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("get_agent_brief failed: %v", err)
-	}
-	if briefRes.IsError {
-		t.Fatalf("get_agent_brief returned tool error: %s", firstTextContent(t, briefRes))
-	}
-	briefText := firstTextContent(t, briefRes)
-	if !strings.Contains(briefText, "--- project-doc ---") {
-		t.Fatalf("get_agent_brief missing Layer 5 project-doc section")
-	}
-	if !strings.Contains(briefText, agentsEndMarker) {
-		t.Fatalf("get_agent_brief lost AGENTS.md end marker (len=%d)", len(briefText))
-	}
-	if strings.Contains(briefText, "[raw: artifact://") || strings.Contains(briefText, "[... output truncated") {
-		t.Fatalf("get_agent_brief was unexpectedly spilled or truncated")
-	}
-	if strings.Contains(briefText, agentsSecret) {
-		t.Fatalf("Secret Shield did not run on get_agent_brief")
-	}
-
-	// 3. read_file("large.go:1-250") returns all 250 lines without Step 7 spill or Step 8 truncation.
-	readRangeRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "read_file",
-		Arguments: map[string]any{"path": "large.go:1-250"},
-	})
-	if err != nil {
-		t.Fatalf("read_file range failed: %v", err)
-	}
-	if readRangeRes.IsError {
-		t.Fatalf("read_file range returned error: %s", firstTextContent(t, readRangeRes))
-	}
-	readRangeText := firstTextContent(t, readRangeRes)
-	if !strings.Contains(readRangeText, "package sample") || !strings.Contains(readRangeText, line250Marker) {
-		t.Fatalf("read_file range missing expected start/end lines")
-	}
-	if strings.Contains(readRangeText, "[raw: artifact://") || strings.Contains(readRangeText, "[... output truncated") {
-		t.Fatalf("read_file range was unexpectedly spilled or truncated")
-	}
-
-	// 4. read_file("large.go:raw") also preserves all 250 lines without Step 7 spill or Step 8 truncation.
-	readRawRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "read_file",
-		Arguments: map[string]any{"path": "large.go:raw", "force": true},
-	})
-	if err != nil {
-		t.Fatalf("read_file raw failed: %v", err)
-	}
-	if readRawRes.IsError {
-		t.Fatalf("read_file raw returned error: %s", firstTextContent(t, readRawRes))
-	}
-	readRawText := firstTextContent(t, readRawRes)
-	if !strings.Contains(readRawText, "package sample") || !strings.Contains(readRawText, line250Marker) {
-		t.Fatalf("read_file raw missing expected start/end lines")
-	}
-	if strings.Contains(readRawText, "[raw: artifact://") || strings.Contains(readRawText, "[... output truncated") {
-		t.Fatalf("read_file raw was unexpectedly spilled or truncated")
-	}
+	checkProjectDocFull(t, ctx, cs, agentsEndMarker, agentsSecret)
+	checkDocLoopWarning(t, ctx, cs)
+	checkAgentBriefFull(t, ctx, cs, agentsEndMarker, agentsSecret)
+	checkLargeGoRange(t, ctx, cs, line250Marker)
+	checkLargeGoRaw(t, ctx, cs, line250Marker)
 }
 
 func TestExecCommandRequiresWorkspaceAfterLastDetach(t *testing.T) {
@@ -1527,6 +1592,88 @@ func TestFrameToolsSaveInChatWorkspace(t *testing.T) {
 	}
 }
 
+func checkExecArtifactSpill(t *testing.T, ctx context.Context, cs *mcp.ClientSession, artURIRegex *regexp.Regexp) {
+	t.Helper()
+	execRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "exec_command",
+		Arguments: map[string]any{
+			"cmd": "i=1; while [ $i -le 300 ]; do printf 'EXEC_LINE_%03d: %080d\\n' $i $i; i=$((i+1)); done",
+		},
+	})
+	if err != nil {
+		t.Fatalf("post-switch exec_command failed: %v", err)
+	}
+	if execRes.IsError {
+		t.Fatalf("post-switch exec_command returned error: %s", firstTextContent(t, execRes))
+	}
+	execText := firstTextContent(t, execRes)
+	execURI := artURIRegex.FindString(execText)
+	if execURI == "" {
+		t.Fatalf("expected exec_command output to spill to artifact://N, got: %s", execText[max(0, len(execText)-200):])
+	}
+
+	readExecArt, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "read_file",
+		Arguments: map[string]any{"path": execURI + ":1-5"},
+	})
+	if err != nil {
+		t.Fatalf("read_file(%s:1-5) failed: %v", execURI, err)
+	}
+	if readExecArt.IsError {
+		t.Fatalf("read_file(%s:1-5) returned error: %s", execURI, firstTextContent(t, readExecArt))
+	}
+	readExecText := firstTextContent(t, readExecArt)
+	if !strings.Contains(readExecText, "EXEC_LINE_001:") || !strings.Contains(readExecText, "EXEC_LINE_005:") {
+		t.Fatalf("read_file(%s:1-5) missing expected spilled lines, got: %s", execURI, readExecText)
+	}
+}
+
+func checkDiffArtifactSpill(t *testing.T, ctx context.Context, cs *mcp.ClientSession, wsDir2 string, artURIRegex *regexp.Regexp) {
+	t.Helper()
+	var diffBody strings.Builder
+	diffBody.WriteString("initial line\n")
+	for i := 1; i <= 350; i++ {
+		fmt.Fprintf(&diffBody, "DIFF_ADDED_LINE_%03d: %s\n", i, strings.Repeat("delta-", 12))
+	}
+	if err := os.WriteFile(filepath.Join(wsDir2, "big.txt"), []byte(diffBody.String()), 0o644); err != nil {
+		t.Fatalf("write wsDir2/big.txt: %v", err)
+	}
+
+	diffRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "show_diff",
+		Arguments: map[string]any{
+			"since":         "git_head",
+			"include_patch": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("post-switch show_diff failed: %v", err)
+	}
+	if diffRes.IsError {
+		t.Fatalf("post-switch show_diff returned error: %s", firstTextContent(t, diffRes))
+	}
+	diffText := firstTextContent(t, diffRes)
+	diffURI := artURIRegex.FindString(diffText)
+	if diffURI == "" {
+		t.Fatalf("expected show_diff output to spill to artifact://M, got: %s", diffText[max(0, len(diffText)-200):])
+	}
+
+	readDiffArt, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "read_file",
+		Arguments: map[string]any{"path": diffURI + ":1-5"},
+	})
+	if err != nil {
+		t.Fatalf("read_file(%s:1-5) failed: %v", diffURI, err)
+	}
+	if readDiffArt.IsError {
+		t.Fatalf("read_file(%s:1-5) returned error: %s", diffURI, firstTextContent(t, readDiffArt))
+	}
+	readDiffText := firstTextContent(t, readDiffArt)
+	if !strings.Contains(readDiffText, "big.txt") {
+		t.Fatalf("read_file(%s:1-5) missing expected diff header for big.txt, got: %s", diffURI, readDiffText)
+	}
+}
+
 func TestWorkspaceSwitchSharedArtifactStoreRoundTrip(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1576,83 +1723,9 @@ func TestWorkspaceSwitchSharedArtifactStoreRoundTrip(t *testing.T) {
 
 	artURIRegex := regexp.MustCompile(`artifact://\d+`)
 
-	// 1. Post-switch exec_command spilling >20 KiB -> read_file("artifact://N:1-5").
-	execRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "exec_command",
-		Arguments: map[string]any{
-			"cmd": "i=1; while [ $i -le 300 ]; do printf 'EXEC_LINE_%03d: %080d\\n' $i $i; i=$((i+1)); done",
-		},
-	})
-	if err != nil {
-		t.Fatalf("post-switch exec_command failed: %v", err)
-	}
-	if execRes.IsError {
-		t.Fatalf("post-switch exec_command returned error: %s", firstTextContent(t, execRes))
-	}
-	execText := firstTextContent(t, execRes)
-	execURI := artURIRegex.FindString(execText)
-	if execURI == "" {
-		t.Fatalf("expected exec_command output to spill to artifact://N, got: %s", execText[max(0, len(execText)-200):])
-	}
+	checkExecArtifactSpill(t, ctx, cs, artURIRegex)
 
-	readExecArt, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "read_file",
-		Arguments: map[string]any{"path": execURI + ":1-5"},
-	})
-	if err != nil {
-		t.Fatalf("read_file(%s:1-5) failed: %v", execURI, err)
-	}
-	if readExecArt.IsError {
-		t.Fatalf("read_file(%s:1-5) returned error: %s", execURI, firstTextContent(t, readExecArt))
-	}
-	readExecText := firstTextContent(t, readExecArt)
-	if !strings.Contains(readExecText, "EXEC_LINE_001:") || !strings.Contains(readExecText, "EXEC_LINE_005:") {
-		t.Fatalf("read_file(%s:1-5) missing expected spilled lines, got: %s", execURI, readExecText)
-	}
-
-	// 2. Post-switch show_diff spilling >300 lines -> read_file("artifact://M:1-5").
-	var diffBody strings.Builder
-	diffBody.WriteString("initial line\n")
-	for i := 1; i <= 350; i++ {
-		fmt.Fprintf(&diffBody, "DIFF_ADDED_LINE_%03d: %s\n", i, strings.Repeat("delta-", 12))
-	}
-	if err := os.WriteFile(filepath.Join(wsDir2, "big.txt"), []byte(diffBody.String()), 0o644); err != nil {
-		t.Fatalf("write wsDir2/big.txt: %v", err)
-	}
-
-	diffRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: "show_diff",
-		Arguments: map[string]any{
-			"since":         "git_head",
-			"include_patch": true,
-		},
-	})
-	if err != nil {
-		t.Fatalf("post-switch show_diff failed: %v", err)
-	}
-	if diffRes.IsError {
-		t.Fatalf("post-switch show_diff returned error: %s", firstTextContent(t, diffRes))
-	}
-	diffText := firstTextContent(t, diffRes)
-	diffURI := artURIRegex.FindString(diffText)
-	if diffURI == "" {
-		t.Fatalf("expected show_diff output to spill to artifact://M, got: %s", diffText[max(0, len(diffText)-200):])
-	}
-
-	readDiffArt, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "read_file",
-		Arguments: map[string]any{"path": diffURI + ":1-5"},
-	})
-	if err != nil {
-		t.Fatalf("read_file(%s:1-5) failed: %v", diffURI, err)
-	}
-	if readDiffArt.IsError {
-		t.Fatalf("read_file(%s:1-5) returned error: %s", diffURI, firstTextContent(t, readDiffArt))
-	}
-	readDiffText := firstTextContent(t, readDiffArt)
-	if !strings.Contains(readDiffText, "big.txt") {
-		t.Fatalf("read_file(%s:1-5) missing expected diff header for big.txt, got: %s", diffURI, readDiffText)
-	}
+	checkDiffArtifactSpill(t, ctx, cs, wsDir2, artURIRegex)
 }
 
 func TestSessionHandoffPreservesFileOpsAndNextStepsWithoutSpill(t *testing.T) {

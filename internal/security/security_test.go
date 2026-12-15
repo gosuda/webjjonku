@@ -1202,14 +1202,14 @@ func TestCheckCommandBoundedComplexity(t *testing.T) {
 
 	// Build a 14-deep nested cmd /c chain containing Windows backslashes and quotes.
 	nested := `echo "C:\Temp\ok"`
-	for i := 0; i < 14; i++ {
+	for range 14 {
 		nested = `cmd /c ` + nested
 	}
 	if err := CheckCommand(nested); err != nil {
 		t.Errorf("benign 14-deep cmd /c chain falsely blocked: %v", err)
 	}
 	nestedBlocked := `rd "C:\Windows\" /s /q`
-	for i := 0; i < 14; i++ {
+	for range 14 {
 		nestedBlocked = `cmd /c ` + nestedBlocked
 	}
 	if err := CheckCommand(nestedBlocked); !errors.Is(err, ErrBlockedCommand) {
@@ -1227,12 +1227,18 @@ func TestCheckCommandBoundedComplexity(t *testing.T) {
 
 	// 12-deep PowerShell backtick-newline continuation chain.
 	btChain := "echo ok"
-	for i := 0; i < 12; i++ {
+	for range 12 {
 		btChain = "pwsh -c `\n" + btChain
 	}
 	if err := CheckCommand(btChain); err != nil {
 		t.Errorf("benign 12-deep backtick-newline chain falsely blocked: %v", err)
 	}
+
+	checkBoundedNestedWork(t)
+}
+
+func checkBoundedNestedWork(t *testing.T) {
+	t.Helper()
 
 	// Deterministic bounded-work + latency assertions for adversarial nested quoting / continuation chains.
 	runBounded := func(label, cmd string) {
@@ -1257,19 +1263,19 @@ func TestCheckCommandBoundedComplexity(t *testing.T) {
 	}
 
 	cmdNestedEsc := `echo C:\a\b\c`
-	for i := 0; i < 16; i++ {
+	for range 16 {
 		cmdNestedEsc = `cmd /c "` + strings.ReplaceAll(cmdNestedEsc, `"`, `\"`) + `"`
 	}
 	runBounded(`16-deep cmd /c with \"`, cmdNestedEsc)
 
 	pwshNestedEsc := `echo C:\temp\ok`
-	for i := 0; i < 15; i++ {
+	for range 15 {
 		pwshNestedEsc = `pwsh -c "` + strings.ReplaceAll(pwshNestedEsc, `"`, `\"`) + `"`
 	}
 	runBounded(`15-deep pwsh -c with \"`, pwshNestedEsc)
 
 	cmdNestedBT12 := `echo ok`
-	for i := 0; i < 12; i++ {
+	for range 12 {
 		esc := strings.ReplaceAll(cmdNestedBT12, `\`, `\\`)
 		esc = strings.ReplaceAll(esc, `"`, `\"`)
 		cmdNestedBT12 = "cmd /c \"`\n" + esc + "\""
@@ -1277,7 +1283,7 @@ func TestCheckCommandBoundedComplexity(t *testing.T) {
 	runBounded(`12-deep cmd /c with backtick-newline + \\ + \"`, cmdNestedBT12)
 
 	cmdNestedBT16 := `echo ok`
-	for i := 0; i < 16; i++ {
+	for range 16 {
 		esc := strings.ReplaceAll(cmdNestedBT16, `\`, `\\`)
 		esc = strings.ReplaceAll(esc, `"`, `\"`)
 		cmdNestedBT16 = "cmd /c \"`\n" + esc + "\""

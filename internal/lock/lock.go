@@ -106,45 +106,61 @@ func (h *Handle) Update(info InstanceInfo) error {
 	if h.released {
 		return errors.New("lock handle already released")
 	}
-	if info.PID == 0 {
-		info.PID = h.info.PID
-	}
-	if info.InstanceID == "" {
-		info.InstanceID = h.info.InstanceID
-	}
-	if info.Profile == "" {
-		info.Profile = h.info.Profile
-	}
-	if info.IPCToken == "" {
-		info.IPCToken = h.info.IPCToken
-	}
-	if info.StartedAt == "" {
-		info.StartedAt = h.info.StartedAt
-	}
-	if info.Port == 0 {
-		info.Port = h.info.Port
-	}
-	if info.BasePath == "" {
-		info.BasePath = h.info.BasePath
-	}
-	if info.LocalBaseURL == "" {
-		if info.Port == h.info.Port && h.info.LocalBaseURL != "" {
-			info.LocalBaseURL = h.info.LocalBaseURL
-		} else if info.Port > 0 {
-			info.LocalBaseURL = fmt.Sprintf("http://127.0.0.1:%d", info.Port)
-		}
-	}
-	if info.IPCNetwork == "" {
-		info.IPCNetwork = h.info.IPCNetwork
-	}
-	if info.IPCAddress == "" {
-		info.IPCAddress = h.info.IPCAddress
-	}
+	info = preserveIdentity(h.info, info)
+	info = preserveListener(h.info, info)
 	if err := writeLockAtomic(h.configDir, h.lockPath, info); err != nil {
 		return err
 	}
 	h.info = info
 	return nil
+}
+
+func preserveIdentity(current, info InstanceInfo) InstanceInfo {
+	if info.PID == 0 {
+		info.PID = current.PID
+	}
+	if info.InstanceID == "" {
+		info.InstanceID = current.InstanceID
+	}
+	if info.Profile == "" {
+		info.Profile = current.Profile
+	}
+	if info.IPCToken == "" {
+		info.IPCToken = current.IPCToken
+	}
+	if info.StartedAt == "" {
+		info.StartedAt = current.StartedAt
+	}
+	return info
+}
+
+func preserveListener(current, info InstanceInfo) InstanceInfo {
+	if info.Port == 0 {
+		info.Port = current.Port
+	}
+	if info.BasePath == "" {
+		info.BasePath = current.BasePath
+	}
+	if info.LocalBaseURL == "" {
+		info.LocalBaseURL = preservedLocalURL(current, info)
+	}
+	if info.IPCNetwork == "" {
+		info.IPCNetwork = current.IPCNetwork
+	}
+	if info.IPCAddress == "" {
+		info.IPCAddress = current.IPCAddress
+	}
+	return info
+}
+
+func preservedLocalURL(current, info InstanceInfo) string {
+	if info.Port == current.Port && current.LocalBaseURL != "" {
+		return current.LocalBaseURL
+	}
+	if info.Port > 0 {
+		return fmt.Sprintf("http://127.0.0.1:%d", info.Port)
+	}
+	return ""
 }
 
 // Release removes instance.lock and unlocks instance.flock. Safe to call multiple times.

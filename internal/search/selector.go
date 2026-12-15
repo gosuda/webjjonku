@@ -190,7 +190,7 @@ func ParseSelector(input string) (ParsedSelector, error) {
 	selPart := trimmed[colonIdx+1:]
 	rawMode, ranges, err := parseSelectorSpec(selPart)
 	if err != nil {
-		return ParsedSelector{}, fmt.Errorf("%w in %q: %v", ErrInvalidSelector, input, err)
+		return ParsedSelector{}, fmt.Errorf("%w in %q: %w", ErrInvalidSelector, input, err)
 	}
 
 	return ParsedSelector{
@@ -233,7 +233,7 @@ func parseArtifactSelector(input string) (ParsedSelector, error) {
 
 	rawMode, ranges, err := parseSelectorSpec(selPart)
 	if err != nil {
-		return ParsedSelector{}, fmt.Errorf("%w in %q: %v", ErrInvalidSelector, input, err)
+		return ParsedSelector{}, fmt.Errorf("%w in %q: %w", ErrInvalidSelector, input, err)
 	}
 	res.Raw = rawMode
 	res.Ranges = ranges

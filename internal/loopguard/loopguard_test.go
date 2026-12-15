@@ -64,45 +64,59 @@ func TestRecordCallOscillationDetectedAndOnlySuccessfulMutationResets(t *testing
 	badEditArgs := map[string]any{"input": "[a.go#1111]\nPUT 1:\n+x\n"}
 	readArgs := map[string]any{"path": "a.go"}
 
-	// Oscillation: read_file -> failed edit -> read_file -> identical failed edit.
-	if warn, cnt := g.RecordCall("read_file", readArgs, "1:old", false, true); warn != "" || cnt != 1 {
+	oscillationSteps(t, g, badEditArgs, readArgs)
+	failedExecKeepsHistory(t, g, badEditArgs)
+	successfulEditResets(t, g)
+	identicalSuccessWarns(t)
+}
+
+func oscillationSteps(t *testing.T, g *Guard, bad, read map[string]any) {
+	t.Helper()
+
+	if warn, cnt := g.RecordCall("read_file", read, "1:old", false, true); warn != "" || cnt != 1 {
 		t.Fatalf("step 1: got (%q, %d), want (\"\", 1)", warn, cnt)
 	}
-	if warn, cnt := g.RecordCall("edit", badEditArgs, "tag mismatch", true, false); warn != "" || cnt != 1 {
+	if warn, cnt := g.RecordCall("edit", bad, "tag mismatch", true, false); warn != "" || cnt != 1 {
 		t.Fatalf("step 2: got (%q, %d), want (\"\", 1)", warn, cnt)
 	}
-	if warn, cnt := g.RecordCall("read_file", readArgs, "[Unchanged stub]", false, true); warn != "" || cnt != 1 {
+	if warn, cnt := g.RecordCall("read_file", read, "[Unchanged stub]", false, true); warn != "" || cnt != 1 {
 		t.Fatalf("step 3: got (%q, %d), want (\"\", 1)", warn, cnt)
 	}
-	// Step 4 repeats step 2 despite intervening read_file -> must trigger loop warning!
-	warn, cnt := g.RecordCall("edit", badEditArgs, "tag mismatch", true, false)
+	warn, cnt := g.RecordCall("edit", bad, "tag mismatch", true, false)
 	if cnt != 2 || warn == "" {
 		t.Fatalf("step 4 oscillation must warn: got (%q, %d)", warn, cnt)
 	}
+}
 
-	// A failed exec_command must NOT reset prior failure history either.
+func failedExecKeepsHistory(t *testing.T, g *Guard, bad map[string]any) {
+	t.Helper()
+
 	if w, c := g.RecordCall("exec_command", map[string]any{"cmd": "go test"}, "FAIL", true, false); w != "" || c != 1 {
 		t.Fatalf("step 5: got (%q, %d)", w, c)
 	}
-	if w, c := g.RecordCall("edit", badEditArgs, "tag mismatch", true, false); c != 3 || w == "" {
+	if w, c := g.RecordCall("edit", bad, "tag mismatch", true, false); c != 3 || w == "" {
 		t.Fatalf("step 6 after failed exec must still count 3: got (%q, %d)", w, c)
 	}
+}
 
-	// A successful state mutation resets the epoch cleanly.
+func successfulEditResets(t *testing.T, g *Guard) {
+	t.Helper()
+
 	goodEditArgs := map[string]any{"input": "[a.go#2222]\nPUT 1:\n+fixed\n"}
 	if w, c := g.RecordCall("edit", goodEditArgs, "[a.go#3333]\n1:fixed", true, true); w != "" || c != 1 {
 		t.Fatalf("step 7 successful edit: got (%q, %d)", w, c)
 	}
-	// Re-running go test after a real edit is NOT a loop on first run.
 	if w, c := g.RecordCall("exec_command", map[string]any{"cmd": "go test"}, "FAIL", true, false); w != "" || c != 1 {
 		t.Fatalf("step 8 after successful edit should reset to 1: got (%q, %d)", w, c)
 	}
-	// Repeating go test without another successful mutation warns immediately.
 	if w, c := g.RecordCall("exec_command", map[string]any{"cmd": "go test"}, "FAIL", true, false); c != 2 || w == "" {
 		t.Fatalf("step 9 repeat should warn: got (%q, %d)", w, c)
 	}
+}
 
-	// Repeating the exact same successful mutating call with identical output still warns.
+func identicalSuccessWarns(t *testing.T) {
+	t.Helper()
+
 	g2 := NewGuard()
 	if w, c := g2.RecordCall("exec_command", map[string]any{"cmd": "echo ok"}, "ok", true, true); w != "" || c != 1 {
 		t.Fatalf("g2 step 1: got (%q, %d)", w, c)
@@ -215,7 +229,14 @@ func TestPlanReminderThresholdsAndReset(t *testing.T) {
 
 	g := NewGuard()
 
-	// Non-mutating tools must not increment counter.
+	silentROTools(t, g)
+	thresholdReminders(t, g)
+	planResetSilent(t, g)
+}
+
+func silentROTools(t *testing.T, g *Guard) {
+	t.Helper()
+
 	for _, ro := range []string{"read_file", "grep", "glob", "git_status", "recall"} {
 		if rem := g.RecordMutation(ro, true); rem != "" {
 			t.Fatalf("non-mutating tool %q emitted reminder %q", ro, rem)
@@ -224,30 +245,49 @@ func TestPlanReminderThresholdsAndReset(t *testing.T) {
 	if g.MutationCount() != 0 {
 		t.Fatalf("MutationCount after read-only tools: got %d, want 0", g.MutationCount())
 	}
+}
 
-	thresholds := map[int]bool{12: true, 24: true, 48: true, 96: true}
+func thresholdReminders(t *testing.T, g *Guard) {
+	t.Helper()
+
 	tools := []string{"edit", "write_file", "exec_command", "git_commit", "write_stdin", "git_push", "lsp"}
-
 	for i := 1; i <= 100; i++ {
 		rem := g.RecordMutation(tools[i%len(tools)], true)
-		if thresholds[i] {
-			want := fmt.Sprintf("[Plan reminder: %d mutating calls since last update_plan]", i)
-			if rem != want {
-				t.Fatalf("mutation %d: got %q, want %q", i, rem, want)
-			}
-			if strings.Contains(rem, "\u2014") {
-				t.Fatalf("plan reminder contains em-dash: %q", rem)
-			}
-		} else if rem != "" {
-			t.Fatalf("mutation %d: unexpected reminder %q", i, rem)
-		}
+		planReminderAt(t, i, rem)
 	}
-
 	if g.MutationCount() != 100 {
 		t.Fatalf("MutationCount: got %d, want 100", g.MutationCount())
 	}
+}
 
-	// Reset and verify no reminder when hasIncompletePlan == false.
+func planReminderAt(t *testing.T, i int, rem string) {
+	t.Helper()
+
+	switch i {
+	case 12, 24, 48, 96:
+		planThresholdReminder(t, i, rem)
+	default:
+		if rem != "" {
+			t.Fatalf("mutation %d: unexpected reminder %q", i, rem)
+		}
+	}
+}
+
+func planThresholdReminder(t *testing.T, i int, rem string) {
+	t.Helper()
+
+	want := fmt.Sprintf("[Plan reminder: %d mutating calls since last update_plan]", i)
+	if rem != want {
+		t.Fatalf("mutation %d: got %q, want %q", i, rem, want)
+	}
+	if strings.Contains(rem, "\u2014") {
+		t.Fatalf("plan reminder contains em-dash: %q", rem)
+	}
+}
+
+func planResetSilent(t *testing.T, g *Guard) {
+	t.Helper()
+
 	g.ResetPlanCounter()
 	if g.MutationCount() != 0 {
 		t.Fatalf("MutationCount after reset: got %d, want 0", g.MutationCount())

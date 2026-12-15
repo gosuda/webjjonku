@@ -175,7 +175,7 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		_ = s.Close()
@@ -363,10 +363,7 @@ func (s *Server) resolveProfileFromRelPath(relPath string) string {
 	if trimmed == "" {
 		return "default"
 	}
-	seg := trimmed
-	if slash := strings.IndexByte(trimmed, '/'); slash >= 0 {
-		seg = trimmed[:slash]
-	}
+	seg, _, _ := strings.Cut(trimmed, "/")
 	switch seg {
 	case "m", "mcp", "oauth", ".well-known", "authorize", "token", "register", "revoke", "healthz", "readyz":
 		return "default"

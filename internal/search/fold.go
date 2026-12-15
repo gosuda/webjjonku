@@ -89,46 +89,40 @@ func buildFoldedView(filename string, lines []string, byteSize int) ([]foldRende
 	}
 
 	spans, rendered := normalizeFoldSpans(spans, total)
-	if rendered < FoldUnfoldUntil {
-		kept := spans[:0]
-		for i, sp := range spans {
-			if rendered >= FoldUnfoldUntil {
-				kept = append(kept, spans[i:]...)
-				break
-			}
-			if next := rendered + sp.savedLines(); next <= FoldUnfoldLimit {
-				rendered = next
-				continue
-			}
-			kept = append(kept, sp)
-		}
-		spans = kept
-	}
+	spans, rendered = unfoldFoldSpans(spans, rendered)
 	if len(spans) == 0 {
 		return nil, false
 	}
+	return foldedViewRows(lines, spans, total, rendered), true
+}
 
+func unfoldFoldSpans(spans []foldSpan, rendered int) ([]foldSpan, int) {
+	if rendered >= FoldUnfoldUntil {
+		return spans, rendered
+	}
+	kept := spans[:0]
+	for i, sp := range spans {
+		if rendered >= FoldUnfoldUntil {
+			kept = append(kept, spans[i:]...)
+			break
+		}
+		if next := rendered + sp.savedLines(); next <= FoldUnfoldLimit {
+			rendered = next
+			continue
+		}
+		kept = append(kept, sp)
+	}
+	return kept, rendered
+}
+
+func foldedViewRows(lines []string, spans []foldSpan, total, rendered int) []foldRenderLine {
 	out := make([]foldRenderLine, 0, rendered)
 	for ln := 1; ln <= total; {
 		if len(spans) > 0 && ln == spans[0].startLine {
 			sp := spans[0]
 			spans = spans[1:]
 			ln = sp.endLine + 1
-			if sp.bracePair {
-				head := strings.TrimRight(lines[sp.startLine-1], " \t")
-				tail := strings.TrimSpace(lines[sp.endLine-1])
-				row := fmt.Sprintf("%d-%d:%s \u2026 %s", sp.startLine, sp.endLine, head, tail)
-				out = append(out, foldRenderLine{
-					text:      row,
-					seenLines: []int{sp.startLine, sp.endLine},
-				})
-				continue
-			}
-
-			out = append(out, foldRenderLine{
-				text:      fmt.Sprintf("%d:%s", sp.startLine, lines[sp.startLine-1]),
-				seenLines: []int{sp.startLine},
-			}, foldRenderLine{text: "\u2026"})
+			out = append(out, foldedSpanRows(lines, sp)...)
 			continue
 		}
 
@@ -138,8 +132,28 @@ func buildFoldedView(filename string, lines []string, byteSize int) ([]foldRende
 		})
 		ln++
 	}
+	return out
+}
 
-	return out, true
+func foldedSpanRows(lines []string, sp foldSpan) []foldRenderLine {
+	if sp.bracePair {
+		head := strings.TrimRight(lines[sp.startLine-1], " \t")
+		tail := strings.TrimSpace(lines[sp.endLine-1])
+		row := fmt.Sprintf("%d-%d:%s \u2026 %s", sp.startLine, sp.endLine, head, tail)
+		return []foldRenderLine{
+			{
+				text:      row,
+				seenLines: []int{sp.startLine, sp.endLine},
+			},
+		}
+	}
+	return []foldRenderLine{
+		{
+			text:      fmt.Sprintf("%d:%s", sp.startLine, lines[sp.startLine-1]),
+			seenLines: []int{sp.startLine},
+		},
+		{text: "\u2026"},
+	}
 }
 
 func collectGoFoldSpans(filename string, lines []string) []foldSpan {
@@ -211,9 +225,7 @@ func collectPythonFoldSpans(lines []string) []foldSpan {
 		trimmed := strings.TrimLeft(lines[i], " \t")
 		if strings.HasPrefix(trimmed, "#") {
 			start := i
-			for i+1 < total && strings.HasPrefix(strings.TrimLeft(lines[i+1], " \t"), "#") {
-				i++
-			}
+			i = pythonCommentRunEnd(lines, i)
 			spans = appendCommentFold(spans, start, i+1)
 			continue
 		}
@@ -223,26 +235,13 @@ func collectPythonFoldSpans(lines []string) []foldSpan {
 		headerIndent := leadingIndentWidth(lines[i])
 
 		// Advance past multi-line signature until ':' ending line.
-		sigEnd := i
-		for sigEnd < total && !strings.HasSuffix(strings.TrimSpace(stripPythonComment(lines[sigEnd])), ":") {
-			sigEnd++
-		}
+		sigEnd := pythonSignatureEnd(lines, i)
 		if sigEnd >= total {
 			continue
 		}
 
 		// Find end of indented block.
-		lastBody := sigEnd
-		for j := sigEnd + 1; j < total; j++ {
-			t := strings.TrimSpace(lines[j])
-			if t == "" {
-				continue
-			}
-			if leadingIndentWidth(lines[j]) <= headerIndent {
-				break
-			}
-			lastBody = j
-		}
+		lastBody := pythonBodyEnd(lines, sigEnd, headerIndent)
 
 		interior := lastBody - sigEnd
 		if interior >= FoldMinBodyLines {
@@ -257,113 +256,189 @@ func collectPythonFoldSpans(lines []string) []foldSpan {
 	return spans
 }
 
-func collectBraceFoldSpans(lines []string) []foldSpan {
-	total := len(lines)
-	var spans []foldSpan
+func pythonCommentRunEnd(lines []string, i int) int {
+	for i+1 < len(lines) && strings.HasPrefix(strings.TrimLeft(lines[i+1], " \t"), "#") {
+		i++
+	}
+	return i
+}
 
-	for i := 0; i < total; i++ {
-		start := i
-		trimmed := strings.TrimSpace(lines[i])
-		switch {
-		case strings.HasPrefix(trimmed, "//"):
-			for i+1 < total && strings.HasPrefix(strings.TrimSpace(lines[i+1]), "//") {
-				i++
-			}
-		case strings.HasPrefix(trimmed, "/*") && !strings.Contains(trimmed[2:], "*/"):
-			i++
-			for i < total && !strings.Contains(lines[i], "*/") {
-				i++
-			}
-			if i == total {
-				continue
-			}
-		default:
+func pythonSignatureEnd(lines []string, i int) int {
+	for i < len(lines) && !strings.HasSuffix(strings.TrimSpace(stripPythonComment(lines[i])), ":") {
+		i++
+	}
+	return i
+}
+
+func pythonBodyEnd(lines []string, sigEnd, headerIndent int) int {
+	lastBody := sigEnd
+	for j := sigEnd + 1; j < len(lines); j++ {
+		if strings.TrimSpace(lines[j]) == "" {
 			continue
 		}
-		spans = appendCommentFold(spans, start, i+1)
+		if leadingIndentWidth(lines[j]) <= headerIndent {
+			break
+		}
+		lastBody = j
 	}
+	return lastBody
+}
 
-	// Lexical brace scanner skipping strings and comments.
-	type braceEntry struct {
-		line     int
-		depth    int
-		isFunc   bool
-		isStruct bool
-	}
-	var stack []braceEntry
-	inBlock := false
-	var stringQuote byte
+type braceEntry struct {
+	line     int
+	depth    int
+	isFunc   bool
+	isStruct bool
+}
 
+// Lexical brace scanner skipping strings and comments.
+type braceScanner struct {
+	spans   []foldSpan
+	stack   []braceEntry
+	inBlock bool
+	quote   byte
+	escaped bool
+}
+
+func collectBraceFoldSpans(lines []string) []foldSpan {
+	scanner := &braceScanner{spans: braceCommentSpans(lines)}
 	for i, raw := range lines {
-		lineNum := i + 1
-		escaped := false
-		for j := 0; j < len(raw); j++ {
-			ch := raw[j]
-			if inBlock {
-				if ch == '*' && j+1 < len(raw) && raw[j+1] == '/' {
-					inBlock = false
-					j++
-				}
-				continue
-			}
-			if stringQuote != 0 {
-				if escaped {
-					escaped = false
-					continue
-				}
-				if ch == '\\' && stringQuote != '`' {
-					escaped = true
-					continue
-				}
-				if ch == stringQuote {
-					stringQuote = 0
-				}
-				continue
-			}
-
-			if ch == '/' && j+1 < len(raw) {
-				if raw[j+1] == '/' {
-					break
-				}
-				if raw[j+1] == '*' {
-					inBlock = true
-					j++
-					continue
-				}
-			}
-			if ch == '"' || ch == '\'' || ch == '`' {
-				stringQuote = ch
-				continue
-			}
-			if ch == '{' {
-				isClassOrContainer := looksLikeContainerHeader(raw)
-				isFuncLike := !isClassOrContainer && looksLikeFunctionHeader(raw)
-				stack = append(stack, braceEntry{
-					line:     lineNum,
-					depth:    len(stack),
-					isFunc:   isFuncLike,
-					isStruct: isClassOrContainer,
-				})
-			} else if ch == '}' && len(stack) > 0 {
-				top := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if top.isFunc || (top.depth == 0 && !top.isStruct) {
-					if lineNum-top.line-1 >= FoldMinBodyLines && isBracePairLines(lines, top.line, lineNum) {
-						spans = append(spans, foldSpan{
-							startLine: top.line,
-							endLine:   lineNum,
-							bracePair: true,
-						})
-					}
-				}
-			}
-		}
-		if stringQuote != '`' {
-			stringQuote = 0
-		}
+		scanner.scanLine(raw, i+1, lines)
 	}
+	return scanner.spans
+}
 
+func braceCommentSpans(lines []string) []foldSpan {
+	var spans []foldSpan
+	for i := 0; i < len(lines); {
+		end, complete := braceCommentEnd(lines, i)
+		if complete {
+			spans = appendCommentFold(spans, i, end)
+		}
+		i = end
+	}
 	return spans
+}
+
+func braceCommentEnd(lines []string, i int) (int, bool) {
+	trimmed := strings.TrimSpace(lines[i])
+	if strings.HasPrefix(trimmed, "//") {
+		last := i
+		for last+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[last+1]), "//") {
+			last++
+		}
+		return last + 1, true
+	}
+	if strings.HasPrefix(trimmed, "/*") && !strings.Contains(trimmed[2:], "*/") {
+		j := i + 1
+		for j < len(lines) && !strings.Contains(lines[j], "*/") {
+			j++
+		}
+		if j == len(lines) {
+			return j, false
+		}
+		return j + 1, true
+	}
+	return i + 1, false
+}
+
+func (s *braceScanner) scanLine(raw string, lineNum int, lines []string) {
+	s.escaped = false
+	for j := 0; j < len(raw); j++ {
+		extra, stop := s.scanChar(raw, j, lineNum, lines)
+		if stop {
+			break
+		}
+		j += extra
+	}
+	if s.quote != '`' {
+		s.quote = 0
+	}
+}
+
+func (s *braceScanner) scanChar(raw string, j, lineNum int, lines []string) (int, bool) {
+	ch := raw[j]
+	if s.inBlock {
+		if ch == '*' && j+1 < len(raw) && raw[j+1] == '/' {
+			s.inBlock = false
+			return 1, false
+		}
+		return 0, false
+	}
+	if s.quote != 0 {
+		s.scanQuoted(ch)
+		return 0, false
+	}
+	if ch == '/' {
+		return s.scanSlash(raw, j)
+	}
+	if ch == '"' || ch == '\'' || ch == '`' {
+		s.quote = ch
+		return 0, false
+	}
+	if ch == '{' {
+		s.pushBrace(raw, lineNum)
+	} else if ch == '}' {
+		s.popBrace(lines, lineNum)
+	}
+	return 0, false
+}
+
+func (s *braceScanner) scanSlash(raw string, j int) (int, bool) {
+	if j+1 >= len(raw) {
+		return 0, false
+	}
+	if raw[j+1] == '/' {
+		return 0, true
+	}
+	if raw[j+1] == '*' {
+		s.inBlock = true
+		return 1, false
+	}
+	return 0, false
+}
+
+func (s *braceScanner) scanQuoted(ch byte) {
+	if s.escaped {
+		s.escaped = false
+		return
+	}
+	if ch == '\\' && s.quote != '`' {
+		s.escaped = true
+		return
+	}
+	if ch == s.quote {
+		s.quote = 0
+	}
+}
+
+func (s *braceScanner) pushBrace(raw string, lineNum int) {
+	isClassOrContainer := looksLikeContainerHeader(raw)
+	isFuncLike := !isClassOrContainer && looksLikeFunctionHeader(raw)
+	s.stack = append(s.stack, braceEntry{
+		line:     lineNum,
+		depth:    len(s.stack),
+		isFunc:   isFuncLike,
+		isStruct: isClassOrContainer,
+	})
+}
+
+func (s *braceScanner) popBrace(lines []string, lineNum int) {
+	if len(s.stack) == 0 {
+		return
+	}
+	top := s.stack[len(s.stack)-1]
+	s.stack = s.stack[:len(s.stack)-1]
+	if !top.isFunc && (top.depth != 0 || top.isStruct) {
+		return
+	}
+	if lineNum-top.line-1 >= FoldMinBodyLines && isBracePairLines(lines, top.line, lineNum) {
+		s.spans = append(s.spans, foldSpan{
+			startLine: top.line,
+			endLine:   lineNum,
+			bracePair: true,
+		})
+	}
 }
 
 func looksLikeContainerHeader(line string) bool {

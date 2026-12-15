@@ -44,7 +44,7 @@ func resolveGoBlock(filename string, lines []string, startLine int) (int, error)
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
 	if err != nil {
-		return 0, fmt.Errorf("cannot resolve Go block at line %d because file has syntax errors (%v); use concrete PUT N.=M: range", startLine, err)
+		return 0, fmt.Errorf("cannot resolve Go block at line %d because file has syntax errors (%w); use concrete PUT N.=M: range", startLine, err)
 	}
 
 	bestEnd := 0
@@ -361,48 +361,54 @@ func goConstructKind(n ast.Node) string {
 func enclosingBraceConstructs(lines []string, lineNum int, rustMode bool) []ConstructFrame {
 	var stack []ConstructFrame
 	inBlockComment := false
-
 	for i := 0; i < len(lines) && i < lineNum; i++ {
 		line := lines[i]
 		trimmed := strings.TrimSpace(line)
 		var opens, closes int
 		opens, closes, inBlockComment = countLineBraces(line, inBlockComment, rustMode)
-
-		// Leading closes belong to blocks ending on this line before any new opener.
 		if i+1 == lineNum {
-			// If this line itself opens a block and we're targeting it, include or keep outer context consistently.
-			leadingCloses := countLeadingCloseBraces(trimmed)
-			if leadingCloses > 0 {
-				// Return the stack including the block being closed on this line.
-				return append([]ConstructFrame(nil), stack...)
-			}
-			for range opens {
-				stack = append(stack, ConstructFrame{Kind: "brace", Opener: trimmed})
-			}
-			// Pop closes that also closed on this same line.
-			for range closes {
-				if len(stack) > 0 {
-					stack = stack[:len(stack)-1]
-				}
-			}
-			return append([]ConstructFrame(nil), stack...)
+			return braceTarget(stack, trimmed, opens, closes)
 		}
+		stack = applyBraceLine(stack, trimmed, opens, closes)
+	}
+	return stack
+}
 
-		// Handle closing braces before opening braces on lines like "} else {".
-		leading := countLeadingCloseBraces(trimmed)
-		for range leading {
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-			}
+func braceTarget(stack []ConstructFrame, trimmed string, opens, closes int) []ConstructFrame {
+	// If this line itself opens a block and we're targeting it, include or keep outer context consistently.
+	// Leading closes belong to blocks ending on this line before any new opener.
+	leadingCloses := countLeadingCloseBraces(trimmed)
+	if leadingCloses > 0 {
+		// Return the stack including the block being closed on this line.
+		return append([]ConstructFrame(nil), stack...)
+	}
+	for range opens {
+		stack = append(stack, ConstructFrame{Kind: "brace", Opener: trimmed})
+	}
+	// Pop closes that also closed on this same line.
+	for range closes {
+		if len(stack) > 0 {
+			stack = stack[:len(stack)-1]
 		}
-		remCloses := closes - leading
-		for range opens {
-			stack = append(stack, ConstructFrame{Kind: "brace", Opener: trimmed})
+	}
+	return append([]ConstructFrame(nil), stack...)
+}
+
+func applyBraceLine(stack []ConstructFrame, trimmed string, opens, closes int) []ConstructFrame {
+	// Handle closing braces before opening braces on lines like "} else {".
+	leading := countLeadingCloseBraces(trimmed)
+	for range leading {
+		if len(stack) > 0 {
+			stack = stack[:len(stack)-1]
 		}
-		for range remCloses {
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-			}
+	}
+	remCloses := closes - leading
+	for range opens {
+		stack = append(stack, ConstructFrame{Kind: "brace", Opener: trimmed})
+	}
+	for range remCloses {
+		if len(stack) > 0 {
+			stack = stack[:len(stack)-1]
 		}
 	}
 	return stack
@@ -420,77 +426,118 @@ func countLeadingCloseBraces(trimmed string) int {
 	return n
 }
 
-func countLineBraces(line string, inBlockComment bool, rustMode bool) (opens, closes int, stillInBlock bool) {
-	inSingle := false
-	inDouble := false
-	inBacktick := false
-	escaped := false
+func quoteStep(c byte, term byte, escaped bool, in bool) (bool, bool) {
+	if escaped {
+		return false, in
+	}
+	if c == '\\' {
+		return true, in
+	}
+	if c == term {
+		return false, false
+	}
+	return escaped, in
+}
 
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if inBlockComment {
-			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
-				inBlockComment = false
-				i++
-			}
-			continue
+type braceScanner struct {
+	inSingle, inDouble, inBacktick, escaped, inBlock, rustMode bool
+}
+
+func (s *braceScanner) stepString(c byte) (int, bool) {
+	if s.inSingle {
+		s.escaped, s.inSingle = quoteStep(c, '\'', s.escaped, s.inSingle)
+		return 1, true
+	}
+	if s.inDouble {
+		s.escaped, s.inDouble = quoteStep(c, '"', s.escaped, s.inDouble)
+		return 1, true
+	}
+	if s.inBacktick {
+		if c == '`' {
+			s.inBacktick = false
 		}
-		if inSingle {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '\'' {
-				inSingle = false
+		return 1, true
+	}
+	return 0, false
+}
+
+func (s *braceScanner) stepBlock(line string, i int, c byte) (int, bool) {
+	if !s.inBlock {
+		return 0, false
+	}
+	if c == '*' && i+1 < len(line) && line[i+1] == '/' {
+		s.inBlock = false
+		return 2, true
+	}
+	return 1, true
+}
+
+func (s *braceScanner) stepSlash(line string, i int, c byte) (int, bool, bool) {
+	if c != '/' || i+1 >= len(line) {
+		return 0, false, false
+	}
+	switch line[i+1] {
+	case '/':
+		return 0, true, true
+	case '*':
+		s.inBlock = true
+		return 2, false, true
+	}
+	return 0, false, false
+}
+
+func (s *braceScanner) stepToken(line string, i int, c byte) (int, int) {
+	switch c {
+	case '\'':
+		if s.rustMode {
+			if end, ok := rustCharLiteralEnd(line, i); ok {
+				return end - i + 1, 0
 			}
-			continue
+			return 1, 0
 		}
-		if inDouble {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inBacktick {
-			if c == '`' {
-				inBacktick = false
-			}
-			continue
-		}
-		if c == '/' && i+1 < len(line) {
-			if line[i+1] == '/' {
-				break
-			}
-			if line[i+1] == '*' {
-				inBlockComment = true
-				i++
-				continue
-			}
-		}
-		switch c {
-		case '\'':
-			if rustMode {
-				if end, ok := rustCharLiteralEnd(line, i); ok {
-					i = end
-				}
-				continue
-			}
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '`':
-			inBacktick = true
-		case '{':
+		s.inSingle = true
+	case '"':
+		s.inDouble = true
+	case '`':
+		s.inBacktick = true
+	case '{':
+		return 1, 1
+	case '}':
+		return 1, -1
+	}
+	return 1, 0
+}
+
+func (s *braceScanner) step(line string, i int) (int, bool, int) {
+	c := line[i]
+	if advance, handled := s.stepBlock(line, i, c); handled {
+		return advance, false, 0
+	}
+	if advance, handled := s.stepString(c); handled {
+		return advance, false, 0
+	}
+	if advance, stop, handled := s.stepSlash(line, i, c); handled {
+		return advance, stop, 0
+	}
+	advance, delta := s.stepToken(line, i, c)
+	return advance, false, delta
+}
+
+func countLineBraces(line string, inBlockComment bool, rustMode bool) (opens, closes int, stillInBlock bool) {
+	s := &braceScanner{inBlock: inBlockComment, rustMode: rustMode}
+	for i := 0; i < len(line); {
+		advance, stop, delta := s.step(line, i)
+		if delta > 0 {
 			opens++
-		case '}':
+		} else if delta < 0 {
 			closes++
 		}
+		if stop {
+			break
+		}
+		i += advance
 	}
-	return opens, closes, inBlockComment
+	return opens, closes, s.inBlock
 }
 
 func enclosingIndentConstructs(lines []string, lineNum int) []ConstructFrame {
@@ -599,133 +646,176 @@ func checkBalancedDelimiters(text string, hashComments bool, rustMode bool) bool
 	return ok
 }
 
-func checkBalancedDelimitersDetail(text string, hashComments bool, rustMode bool) (bool, string) {
-	type openDelim struct {
-		ch   byte
-		line int
-	}
-	var stack []openDelim
-	inSingle := false
-	inDouble := false
-	inBacktick := false
-	inLineComment := false
-	inBlockComment := false
-	escaped := false
-	line := 1
+type delimFrame struct {
+	ch   byte
+	line int
+}
 
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if c == '\n' {
-			if inLineComment {
-				inLineComment = false
-			}
-			if inSingle {
-				return false, fmt.Sprintf("line %d: unclosed single-quoted string", line)
-			}
-			if inDouble {
-				return false, fmt.Sprintf("line %d: unclosed double-quoted string", line)
-			}
-			line++
-			continue
-		}
-		if inLineComment {
-			continue
-		}
-		if inBlockComment {
-			if c == '*' && i+1 < len(text) && text[i+1] == '/' {
-				inBlockComment = false
-				i++
-			}
-			continue
-		}
-		if inSingle {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		if inDouble {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inBacktick {
-			if c == '`' {
-				inBacktick = false
-			}
-			continue
-		}
+type delimScanner struct {
+	stack                                                         []delimFrame
+	inSingle, inDouble, inBacktick, inLineComment, inBlockComment bool
+	escaped, hashComments, rustMode                               bool
+	line                                                          int
+}
 
-		if hashComments && c == '#' {
-			inLineComment = true
-			continue
-		}
-		if !hashComments && c == '/' && i+1 < len(text) {
-			if text[i+1] == '/' {
-				inLineComment = true
-				i++
-				continue
-			}
-			if text[i+1] == '*' {
-				inBlockComment = true
-				i++
-				continue
-			}
-		}
+func (s *delimScanner) stepNewline(c byte) (bool, string) {
+	if c != '\n' {
+		return false, ""
+	}
+	if s.inLineComment {
+		s.inLineComment = false
+	}
+	if s.inSingle {
+		return true, fmt.Sprintf("line %d: unclosed single-quoted string", s.line)
+	}
+	if s.inDouble {
+		return true, fmt.Sprintf("line %d: unclosed double-quoted string", s.line)
+	}
+	s.line++
+	return true, ""
+}
 
-		switch c {
-		case '\'':
-			if rustMode {
-				if end, ok := rustCharLiteralEnd(text, i); ok {
-					i = end
-				}
-				continue
+func (s *delimScanner) stepBlock(text string, i int, c byte) (int, bool) {
+	if !s.inBlockComment {
+		return 0, false
+	}
+	if c == '*' && i+1 < len(text) && text[i+1] == '/' {
+		s.inBlockComment = false
+		return 2, true
+	}
+	return 1, true
+}
+
+func (s *delimScanner) stepString(c byte) (int, bool) {
+	if s.inSingle {
+		s.escaped, s.inSingle = quoteStep(c, '\'', s.escaped, s.inSingle)
+		return 1, true
+	}
+	if s.inDouble {
+		s.escaped, s.inDouble = quoteStep(c, '"', s.escaped, s.inDouble)
+		return 1, true
+	}
+	if s.inBacktick {
+		if c == '`' {
+			s.inBacktick = false
+		}
+		return 1, true
+	}
+	return 0, false
+}
+
+func (s *delimScanner) stepComment(text string, i int, c byte) (int, bool) {
+	if s.hashComments {
+		if c == '#' {
+			s.inLineComment = true
+			return 1, true
+		}
+		return 0, false
+	}
+	if c != '/' || i+1 >= len(text) {
+		return 0, false
+	}
+	switch text[i+1] {
+	case '/':
+		s.inLineComment = true
+		return 2, true
+	case '*':
+		s.inBlockComment = true
+		return 2, true
+	}
+	return 0, false
+}
+
+func delimMatches(openCh, closeCh byte) bool {
+	return (closeCh == ')' && openCh == '(') || (closeCh == ']' && openCh == '[') || (closeCh == '}' && openCh == '{')
+}
+
+func (s *delimScanner) closeDelim(c byte) string {
+	if len(s.stack) == 0 {
+		return fmt.Sprintf("line %d: unexpected closing %q", s.line, string(c))
+	}
+	top := s.stack[len(s.stack)-1]
+	if !delimMatches(top.ch, c) {
+		return fmt.Sprintf("line %d: mismatched closing %q for %q opened at line %d", s.line, string(c), string(top.ch), top.line)
+	}
+	s.stack = s.stack[:len(s.stack)-1]
+	return ""
+}
+
+func (s *delimScanner) stepToken(text string, i int, c byte) (int, string) {
+	switch c {
+	case '\'':
+		if s.rustMode {
+			if end, ok := rustCharLiteralEnd(text, i); ok {
+				return end - i + 1, ""
 			}
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '`':
-			inBacktick = true
-		case '(', '[', '{':
-			stack = append(stack, openDelim{ch: c, line: line})
-		case ')', ']', '}':
-			if len(stack) == 0 {
-				return false, fmt.Sprintf("line %d: unexpected closing %q", line, string(c))
-			}
-			top := stack[len(stack)-1]
-			if (c == ')' && top.ch != '(') || (c == ']' && top.ch != '[') || (c == '}' && top.ch != '{') {
-				return false, fmt.Sprintf("line %d: mismatched closing %q for %q opened at line %d", line, string(c), string(top.ch), top.line)
-			}
-			stack = stack[:len(stack)-1]
+			return 1, ""
+		}
+		s.inSingle = true
+	case '"':
+		s.inDouble = true
+	case '`':
+		s.inBacktick = true
+	case '(', '[', '{':
+		s.stack = append(s.stack, delimFrame{ch: c, line: s.line})
+	case ')', ']', '}':
+		if fail := s.closeDelim(c); fail != "" {
+			return 0, fail
 		}
 	}
+	return 1, ""
+}
 
-	if inSingle {
-		return false, fmt.Sprintf("line %d: unclosed single-quoted string", line)
+func (s *delimScanner) step(text string, i int) (int, string) {
+	c := text[i]
+	if handled, fail := s.stepNewline(c); handled {
+		return 1, fail
 	}
-	if inDouble {
-		return false, fmt.Sprintf("line %d: unclosed double-quoted string", line)
+	if s.inLineComment {
+		return 1, ""
 	}
-	if inBacktick {
+	if advance, handled := s.stepBlock(text, i, c); handled {
+		return advance, ""
+	}
+	if advance, handled := s.stepString(c); handled {
+		return advance, ""
+	}
+	if advance, handled := s.stepComment(text, i, c); handled {
+		return advance, ""
+	}
+	return s.stepToken(text, i, c)
+}
+
+func (s *delimScanner) finish() (bool, string) {
+	if s.inSingle {
+		return false, fmt.Sprintf("line %d: unclosed single-quoted string", s.line)
+	}
+	if s.inDouble {
+		return false, fmt.Sprintf("line %d: unclosed double-quoted string", s.line)
+	}
+	if s.inBacktick {
 		return false, "unclosed backtick literal"
 	}
-	if inBlockComment {
+	if s.inBlockComment {
 		return false, "unclosed block comment"
 	}
-	if len(stack) > 0 {
-		top := stack[len(stack)-1]
+	if len(s.stack) > 0 {
+		top := s.stack[len(s.stack)-1]
 		return false, fmt.Sprintf("line %d: unclosed %q", top.line, string(top.ch))
 	}
 	return true, ""
+}
+
+func checkBalancedDelimitersDetail(text string, hashComments bool, rustMode bool) (bool, string) {
+	s := &delimScanner{hashComments: hashComments, rustMode: rustMode, line: 1}
+	for i := 0; i < len(text); {
+		advance, fail := s.step(text, i)
+		if fail != "" {
+			return false, fail
+		}
+		i += advance
+	}
+	return s.finish()
 }
 
 // rustCharLiteralEnd checks whether s[start] (which must be '\”) starts a
@@ -740,47 +830,69 @@ func rustCharLiteralEnd(s string, start int) (int, bool) {
 		if start+2 >= len(s) {
 			return 0, false
 		}
-		switch s[start+2] {
-		case 'n', 'r', 't', '\\', '0', '\'', '"':
-			if start+3 < len(s) && s[start+3] == '\'' {
-				return start + 3, true
-			}
-			return 0, false
-		case 'x':
-			if start+5 < len(s) && isHexDigit(s[start+3]) && isHexDigit(s[start+4]) && s[start+5] == '\'' {
-				return start + 5, true
-			}
-			return 0, false
-		case 'u':
-			if start+3 >= len(s) || s[start+3] != '{' {
+		return rustEscapedEnd(s, start)
+	}
+	return rustPlainEnd(s, start)
+}
+
+func rustEscapedEnd(s string, start int) (int, bool) {
+	switch s[start+2] {
+	case 'x':
+		if start+5 < len(s) && isHexDigit(s[start+3]) && isHexDigit(s[start+4]) && s[start+5] == '\'' {
+			return start + 5, true
+		}
+		return 0, false
+	case 'u':
+		return rustUnicodeEnd(s, start)
+	default:
+		if rustSimpleEscape(s[start+2]) && start+3 < len(s) && s[start+3] == '\'' {
+			return start + 3, true
+		}
+		return 0, false
+	}
+}
+
+func rustSimpleEscape(c byte) bool {
+	switch c {
+	case 'n', 'r', 't', '\\', '0', '\'', '"':
+		return true
+	default:
+		return false
+	}
+}
+
+func rustUnicodeEnd(s string, start int) (int, bool) {
+	if start+3 >= len(s) || s[start+3] != '{' {
+		return 0, false
+	}
+	j := start + 4
+	digits := 0
+	for j < len(s) && s[j] != '}' {
+		if isHexDigit(s[j]) {
+			digits++
+			if digits > 6 {
 				return 0, false
 			}
-			j := start + 4
-			digits := 0
-			for j < len(s) && s[j] != '}' {
-				if isHexDigit(s[j]) {
-					digits++
-					if digits > 6 {
-						return 0, false
-					}
-				} else if s[j] == '_' {
-					if digits == 0 {
-						return 0, false
-					}
-				} else {
-					return 0, false
-				}
-				j++
-			}
-			if digits == 0 || j+1 >= len(s) || s[j] != '}' || s[j+1] != '\'' {
+		} else if s[j] == '_' {
+			if digits == 0 {
 				return 0, false
 			}
-			return j + 1, true
-		default:
+		} else {
 			return 0, false
 		}
+		j++
 	}
+	return rustUnicodeClosed(s, j, digits)
+}
 
+func rustUnicodeClosed(s string, j int, digits int) (int, bool) {
+	if digits == 0 || j+1 >= len(s) || s[j] != '}' || s[j+1] != '\'' {
+		return 0, false
+	}
+	return j + 1, true
+}
+
+func rustPlainEnd(s string, start int) (int, bool) {
 	r, size := utf8.DecodeRuneInString(s[start+1:])
 	if size == 0 || (r == utf8.RuneError && size == 1) {
 		return 0, false
@@ -817,30 +929,19 @@ func stripHashComment(line string) string {
 	for i := 0; i < len(line); i++ {
 		c := line[i]
 		if inSingle {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '\'' {
-				inSingle = false
-			}
+			escaped, inSingle = quoteStep(c, '\'', escaped, inSingle)
 			continue
 		}
 		if inDouble {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
+			escaped, inDouble = quoteStep(c, '"', escaped, inDouble)
 			continue
 		}
-		if c == '\'' {
+		switch c {
+		case '\'':
 			inSingle = true
-		} else if c == '"' {
+		case '"':
 			inDouble = true
-		} else if c == '#' {
+		case '#':
 			return strings.TrimSpace(line[:i])
 		}
 	}

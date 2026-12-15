@@ -27,12 +27,25 @@ func TestStoreSpillReadRangeListAndPreexistingScan(t *testing.T) {
 
 	store := NewStore(ws)
 
+	assertBadSessionIDs(t, store)
+	payload1, ref1 := spillFirstArtifact(t, store)
+	checkReadRange(t, store, ref1, payload1)
+	checkSecondSpill(t, store)
+}
+
+func assertBadSessionIDs(t *testing.T, store *Store) {
+	t.Helper()
+
 	// Invalid session IDs must be rejected (path traversal protection).
 	for _, bad := range []string{"", ".", "..", "../escape", "a/b", `a\b`, "sess..1", "bad space"} {
 		if _, err := store.Spill(bad, []byte("x")); !errors.Is(err, ErrInvalidSessionID) {
 			t.Fatalf("Spill(%q): got err=%v, want ErrInvalidSessionID", bad, err)
 		}
 	}
+}
+
+func spillFirstArtifact(t *testing.T, store *Store) ([]byte, ArtifactRef) {
+	t.Helper()
 
 	// Next ID must start past max preexisting ID (5 -> 6).
 	payload1 := []byte("line1\nline2\nline3\nline4\n")
@@ -56,16 +69,26 @@ func TestStoreSpillReadRangeListAndPreexistingScan(t *testing.T) {
 		}
 	}
 
+	return payload1, ref1
+}
+
+func checkReadRange(t *testing.T, store *Store, ref ArtifactRef, want []byte) {
+	t.Helper()
+
 	// Verify Read and ReadRange (1-indexed inclusive).
-	gotBytes, err := store.Read(ref1.ID)
-	if err != nil || !bytes.Equal(gotBytes, payload1) {
-		t.Fatalf("Read(%d): got (%q, %v), want %q", ref1.ID, gotBytes, err, payload1)
+	gotBytes, err := store.Read(ref.ID)
+	if err != nil || !bytes.Equal(gotBytes, want) {
+		t.Fatalf("Read(%d): got (%q, %v), want %q", ref.ID, gotBytes, err, want)
 	}
 
-	slice, total, err := store.ReadRange(ref1.ID, 2, 3)
+	slice, total, err := store.ReadRange(ref.ID, 2, 3)
 	if err != nil || total != 4 || slice != "line2\nline3" {
 		t.Fatalf("ReadRange(2,3): got (%q, %d, %v), want (\"line2\\nline3\", 4, nil)", slice, total, err)
 	}
+}
+
+func checkSecondSpill(t *testing.T, store *Store) {
+	t.Helper()
 
 	// Second spill increments ID and List returns sorted ascending.
 	ref2, err := store.Spill("sess2", []byte("second"))
@@ -122,6 +145,13 @@ func TestStoreDiskCap16MiBNoticeEmissionAndSuppression(t *testing.T) {
 	ws := t.TempDir()
 	store := NewStore(ws)
 
+	checkExactCap(t, store)
+	checkOverCap(t, store)
+}
+
+func checkExactCap(t *testing.T, store *Store) {
+	t.Helper()
+
 	// 1. Payload exactly at MaxDiskBytes (16 MiB): droppedBytes == 0 -> NO notice.
 	exact := bytes.Repeat([]byte("A"), MaxDiskBytes)
 	refExact, err := store.Spill("cap", exact)
@@ -141,6 +171,10 @@ func TestStoreDiskCap16MiBNoticeEmissionAndSuppression(t *testing.T) {
 	if len(diskExact) != MaxDiskBytes {
 		t.Fatalf("exact disk size: got %d, want %d", len(diskExact), MaxDiskBytes)
 	}
+}
+
+func checkOverCap(t *testing.T, store *Store) {
+	t.Helper()
 
 	// 2. Payload exceeding MaxDiskBytes by 64 KiB: head (3 MiB) + notice + tail (13 MiB).
 	const extra = 64 * 1024
@@ -162,6 +196,12 @@ func TestStoreDiskCap16MiBNoticeEmissionAndSuppression(t *testing.T) {
 		t.Fatalf("Read over: %v", err)
 	}
 	wantNotice := formatTruncationNotice(HeadDiskBytes, TailDiskBytes, MaxDiskBytes+extra, extra)
+	assertOverDisk(t, diskOver, wantNotice)
+}
+
+func assertOverDisk(t *testing.T, diskOver []byte, wantNotice string) {
+	t.Helper()
+
 	if strings.Contains(wantNotice, "\u2014") {
 		t.Fatalf("truncation notice must not contain em-dash: %q", wantNotice)
 	}
@@ -182,6 +222,13 @@ func TestStoreDiskCap16MiBNoticeEmissionAndSuppression(t *testing.T) {
 func TestOutputSinkMultiChunkUTF8ColumnCapAndRollingTail(t *testing.T) {
 	t.Parallel()
 
+	checkHangulCap(t)
+	checkRollingTail(t)
+}
+
+func checkHangulCap(t *testing.T) {
+	t.Helper()
+
 	sink := NewOutputSink()
 
 	// Build a single line of 400 Hangul syllables (1200 bytes > 768B cap),
@@ -197,7 +244,12 @@ func TestOutputSinkMultiChunkUTF8ColumnCapAndRollingTail(t *testing.T) {
 		}
 	}
 
-	res := sink.Finish()
+	assertHangulInline(t, sink.Finish())
+}
+
+func assertHangulInline(t *testing.T, res SinkResult) {
+	t.Helper()
+
 	if !res.ExceedsInline || !res.InlineTruncated {
 		t.Fatalf("expected oversized line to set InlineTruncated/ExceedsInline: %+v", res)
 	}
@@ -218,6 +270,10 @@ func TestOutputSinkMultiChunkUTF8ColumnCapAndRollingTail(t *testing.T) {
 	if lines[1] != "second-line-ok" {
 		t.Fatalf("line 2: got %q, want \"second-line-ok\"", lines[1])
 	}
+}
+
+func checkRollingTail(t *testing.T) {
+	t.Helper()
 
 	// Verify streaming > 20 MiB triggers lazy rolling tail trim and exact SpillTo.
 	bigSink := NewOutputSink()
@@ -240,6 +296,12 @@ func TestOutputSinkMultiChunkUTF8ColumnCapAndRollingTail(t *testing.T) {
 		t.Fatalf("bigSink counts: got total=%d dropped=%d, want %d / %d",
 			bigRes.TotalBytes, bigRes.DroppedBytes, wantTotal, wantDropped)
 	}
+
+	assertSpillToDisk(t, bigSink, wantDropped)
+}
+
+func assertSpillToDisk(t *testing.T, bigSink *OutputSink, wantDropped int64) {
+	t.Helper()
 
 	ws := t.TempDir()
 	store := NewStore(ws)
@@ -270,10 +332,24 @@ func TestProcessCommandOutputSpillBeforeMinimizeSafetyInvariant(t *testing.T) {
 			"?   \tgosuda.org/webjjonku/cmd/webjjonku\t[no test files]\n",
 	)
 
-	// 1. Healthy store + rawOnly=false: spills raw FIRST, returns minimized + [raw: artifact://1].
 	ws := t.TempDir()
 	store := NewStore(ws)
-	out := ProcessCommandOutput(store, "s1", "go test ./...", 0, goTestRaw, false)
+	checkHealthyMinimize(t, store, goTestRaw)
+
+	failingStore := setupFailingStore(t)
+
+	for name, st := range map[string]*Store{"nil-store": nil, "failing-store": failingStore} {
+		checkFailedSpill(t, name, ProcessCommandOutput(st, "s1", "go test ./...", 0, goTestRaw, false))
+	}
+
+	checkRawOnly(t, store)
+}
+
+func checkHealthyMinimize(t *testing.T, store *Store, raw []byte) {
+	t.Helper()
+
+	// 1. Healthy store + rawOnly=false: spills raw FIRST, returns minimized + [raw: artifact://1].
+	out := ProcessCommandOutput(store, "s1", "go test ./...", 0, raw, false)
 	if !out.Minimized || !out.Spilled || out.Artifact == nil {
 		t.Fatalf("healthy spill+minimize: got %+v", out)
 	}
@@ -284,45 +360,50 @@ func TestProcessCommandOutputSpillBeforeMinimizeSafetyInvariant(t *testing.T) {
 		t.Fatalf("missing artifact URI trailer: %q", out.Text)
 	}
 	spilledBytes, err := store.Read(out.Artifact.ID)
-	if err != nil || !bytes.Equal(spilledBytes, goTestRaw) {
+	if err != nil || !bytes.Equal(spilledBytes, raw) {
 		t.Fatalf("spilled raw bytes mismatch: err=%v", err)
 	}
+}
 
-	// 2. SAFETY INVARIANT: Failing store (blocked path / nil store) MUST NOT return minimized output!
+func setupFailingStore(t *testing.T) *Store {
+	t.Helper()
+
 	blockedWS := t.TempDir()
 	// Place a regular file at .webjjonku so MkdirAll fails reliably even if running as root.
 	if err := os.WriteFile(filepath.Join(blockedWS, ".webjjonku"), []byte("blocker"), 0o600); err != nil {
 		t.Fatalf("write blocker: %v", err)
 	}
-	failingStore := NewStore(blockedWS)
+	return NewStore(blockedWS)
+}
 
-	for name, st := range map[string]*Store{
-		"nil-store":     nil,
-		"failing-store": failingStore,
-	} {
-		failedOut := ProcessCommandOutput(st, "s1", "go test ./...", 0, goTestRaw, false)
-		if failedOut.Minimized {
-			t.Fatalf("%s: SAFETY VIOLATION: Minimized=true despite spill failure!", name)
-		}
-		if failedOut.Spilled || failedOut.Artifact != nil {
-			t.Fatalf("%s: expected Spilled=false and Artifact=nil, got %+v", name, failedOut)
-		}
-		if failedOut.SpillError == "" {
-			t.Fatalf("%s: expected non-empty SpillError", name)
-		}
-		if strings.Contains(failedOut.Text, "go test: 2 packages ok") {
-			t.Fatalf("%s: SAFETY VIOLATION: lossy summary leaked when spill failed: %q", name, failedOut.Text)
-		}
-		if !strings.Contains(failedOut.Text, "gosuda.org/webjjonku/internal/loopguard") {
-			t.Fatalf("%s: expected raw fallback lines preserved: %q", name, failedOut.Text)
-		}
-		if !strings.Contains(failedOut.Text, "[artifact spill failed:") {
-			t.Fatalf("%s: missing spill failure notice: %q", name, failedOut.Text)
-		}
-		if strings.Contains(failedOut.Text, "\u2014") {
-			t.Fatalf("%s: em-dash found in output: %q", name, failedOut.Text)
-		}
+func checkFailedSpill(t *testing.T, name string, out ProcessedOutput) {
+	t.Helper()
+
+	if out.Minimized {
+		t.Fatalf("%s: SAFETY VIOLATION: Minimized=true despite spill failure!", name)
 	}
+	if out.Spilled || out.Artifact != nil {
+		t.Fatalf("%s: expected Spilled=false and Artifact=nil, got %+v", name, out)
+	}
+	if out.SpillError == "" {
+		t.Fatalf("%s: expected non-empty SpillError", name)
+	}
+	if strings.Contains(out.Text, "go test: 2 packages ok") {
+		t.Fatalf("%s: SAFETY VIOLATION: lossy summary leaked when spill failed: %q", name, out.Text)
+	}
+	if !strings.Contains(out.Text, "gosuda.org/webjjonku/internal/loopguard") {
+		t.Fatalf("%s: expected raw fallback lines preserved: %q", name, out.Text)
+	}
+	if !strings.Contains(out.Text, "[artifact spill failed:") {
+		t.Fatalf("%s: missing spill failure notice: %q", name, out.Text)
+	}
+	if strings.Contains(out.Text, "\u2014") {
+		t.Fatalf("%s: em-dash found in output: %q", name, out.Text)
+	}
+}
+
+func checkRawOnly(t *testing.T, store *Store) {
+	t.Helper()
 
 	// 3. rawOnly=true on oversized output spills raw without applying minimizer.
 	bigRaw := []byte(strings.Repeat("ok  \tpkg/a\t0.01s\n", 1500))

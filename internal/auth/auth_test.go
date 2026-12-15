@@ -22,42 +22,50 @@ var csrfInputRE = regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
 func TestMagicLinkBearerStaticKeyPersistenceAndMasking(t *testing.T) {
 	t.Parallel()
 	cfgDir := t.TempDir()
+	eng1 := newTestEngine(t, "NewEngine 1", cfgDir, "work", "https://my.domain/jjonku/work", config.Default().Auth)
+	mk1, bk1 := checkGeneratedKeys(t, eng1)
+	_ = eng1.Close()
+	checkPersistRotate(t, cfgDir, mk1, bk1)
+	checkStaticKeyBinding(t)
+}
 
-	eng1, err := auth.NewEngine(auth.Options{
+func newTestEngine(t *testing.T, label, cfgDir, profile, baseURL string, cfg config.AuthConfig) *auth.Engine {
+	t.Helper()
+	eng, err := auth.NewEngine(auth.Options{
 		ConfigDir:     cfgDir,
-		Profile:       "work",
-		PublicBaseURL: "https://my.domain/jjonku/work",
-		AuthConfig:    config.Default().Auth,
+		Profile:       profile,
+		PublicBaseURL: baseURL,
+		AuthConfig:    cfg,
 	})
 	if err != nil {
-		t.Fatalf("NewEngine 1: %v", err)
+		t.Fatalf("%s: %v", label, err)
 	}
-	mk1 := eng1.MagicKey()
-	bk1 := eng1.BearerKey()
+	return eng
+}
+
+func checkGeneratedKeys(t *testing.T, eng *auth.Engine) (string, string) {
+	t.Helper()
+	mk1 := eng.MagicKey()
+	bk1 := eng.BearerKey()
 	if !strings.HasPrefix(mk1, auth.PrefixMagicKey) || !strings.HasPrefix(bk1, auth.PrefixBearerKey) {
 		t.Fatalf("unexpected key prefixes: magic=%q bearer=%q", mk1, bk1)
 	}
-	if got := eng1.MagicURL(); got != "https://my.domain/jjonku/work/m/"+mk1+"/mcp" {
+	if got := eng.MagicURL(); got != "https://my.domain/jjonku/work/m/"+mk1+"/mcp" {
 		t.Fatalf("MagicURL = %q", got)
 	}
-	if !eng1.VerifyMagicKey(mk1) || eng1.VerifyMagicKey("wrong") {
+	if !eng.VerifyMagicKey(mk1) || eng.VerifyMagicKey("wrong") {
 		t.Fatalf("VerifyMagicKey failed")
 	}
-	if p, err := eng1.VerifyBearerToken("Bearer "+bk1, "https://my.domain/jjonku/work"); err != nil || p.Kind != "static_bearer" {
+	if p, err := eng.VerifyBearerToken("Bearer "+bk1, "https://my.domain/jjonku/work"); err != nil || p.Kind != "static_bearer" {
 		t.Fatalf("VerifyBearerToken static bearer failed: p=%+v err=%v", p, err)
 	}
-	_ = eng1.Close()
+	return mk1, bk1
+}
 
+func checkPersistRotate(t *testing.T, cfgDir, mk1, bk1 string) {
+	t.Helper()
 	// Persistence across restarts: same keys survive reload.
-	eng2, err := auth.NewEngine(auth.Options{
-		ConfigDir:     cfgDir,
-		Profile:       "work",
-		PublicBaseURL: "https://my.domain/jjonku/work",
-		AuthConfig:    config.Default().Auth,
-	})
-	if err != nil {
-		t.Fatalf("NewEngine 2: %v", err)
-	}
+	eng2 := newTestEngine(t, "NewEngine 2", cfgDir, "work", "https://my.domain/jjonku/work", config.Default().Auth)
 	defer func() { _ = eng2.Close() }()
 	if eng2.MagicKey() != mk1 || eng2.BearerKey() != bk1 {
 		t.Fatalf("keys did not persist across restart")
@@ -71,20 +79,15 @@ func TestMagicLinkBearerStaticKeyPersistenceAndMasking(t *testing.T) {
 	if mk2 == mk1 || bk2 == bk1 || eng2.VerifyMagicKey(mk1) || !eng2.VerifyMagicKey(mk2) {
 		t.Fatalf("RotateKeys did not invalidate old keys")
 	}
+}
 
+func checkStaticKeyBinding(t *testing.T) {
+	t.Helper()
 	// Static key pinning: works for Magic Link + Bearer + dynamically masked by secretshield.
 	staticKey := "my-fixed-super-secret-key-2026-abcdef"
 	staticCfg := config.Default().Auth
 	staticCfg.StaticKey = staticKey
-	engStatic, err := auth.NewEngine(auth.Options{
-		ConfigDir:     t.TempDir(),
-		Profile:       "personal",
-		PublicBaseURL: "https://my.domain/jjonku/personal",
-		AuthConfig:    staticCfg,
-	})
-	if err != nil {
-		t.Fatalf("NewEngine static: %v", err)
-	}
+	engStatic := newTestEngine(t, "NewEngine static", t.TempDir(), "personal", "https://my.domain/jjonku/personal", staticCfg)
 	defer func() { _ = engStatic.Close() }()
 
 	if !engStatic.VerifyMagicKey(staticKey) {
@@ -116,24 +119,30 @@ func checkConsentRetry(t *testing.T, initial, retry string) {
 func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 	t.Parallel()
 	cfgDir := t.TempDir()
-	eng, err := auth.NewEngine(auth.Options{
-		ConfigDir:     cfgDir,
-		Profile:       "work",
-		PublicBaseURL: "https://my.domain/jjonku/work",
-		AuthConfig:    config.Default().Auth,
-	})
-	if err != nil {
-		t.Fatalf("NewEngine: %v", err)
-	}
+	eng := newTestEngine(t, "NewEngine", cfgDir, "work", "https://my.domain/jjonku/work", config.Default().Auth)
 	defer func() { _ = eng.Close() }()
+	checkProtectedMeta(t, eng)
+	clientID := registerTestClient(t, eng)
+	verifier := strings.Repeat("a", 48)
+	csrf, consent := getConsentCSRF(t, eng, clientID, verifier)
+	code := approveForCode(t, eng, csrf, consent)
+	access, refresh := exchangeAuthCode(t, eng, clientID, code, verifier)
+	checkOAuthBearer(t, eng, access)
+	checkRefreshReplay(t, eng, clientID, refresh)
+}
 
+func checkProtectedMeta(t *testing.T, eng *auth.Engine) {
+	t.Helper()
 	// 1. Metadata includes subpath.
 	recMeta := httptest.NewRecorder()
 	eng.ServeProtectedResource(recMeta, httptest.NewRequest(http.MethodGet, "/.well-known/oauth-protected-resource", nil))
 	if recMeta.Code != http.StatusOK || !strings.Contains(recMeta.Body.String(), "https://my.domain/jjonku/work/mcp") {
 		t.Fatalf("unexpected protected resource metadata: %d %s", recMeta.Code, recMeta.Body.String())
 	}
+}
 
+func registerTestClient(t *testing.T, eng *auth.Engine) string {
+	t.Helper()
 	// 2. DCR succeeds for both ChatGPT and Gemini redirect URIs, rejects untrusted hosts.
 	regBody := `{"client_name":"ChatGPT Web","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect","https://oauth-redirect.googleusercontent.com/r/abc"],"token_endpoint_auth_method":"none"}`
 	recReg := httptest.NewRecorder()
@@ -151,15 +160,30 @@ func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 	if badReg.Code != http.StatusBadRequest {
 		t.Fatalf("expected untrusted redirect host to fail, got %d", badReg.Code)
 	}
+	return regResp.ClientID
+}
 
+func checkConsentCSP(t *testing.T, csp string) {
+	t.Helper()
+	if strings.Contains(csp, "form-action") {
+		t.Fatalf("consent CSP must omit form-action so browsers follow external OAuth 302 redirects: %q", csp)
+	}
+	for _, wantDirective := range []string{"default-src 'none'", "base-uri 'none'", "frame-ancestors 'none'"} {
+		if !strings.Contains(csp, wantDirective) {
+			t.Fatalf("consent CSP %q missing %q", csp, wantDirective)
+		}
+	}
+}
+
+func getConsentCSRF(t *testing.T, eng *auth.Engine, clientID, verifier string) (string, string) {
+	t.Helper()
 	// 3. Authorize GET -> POST with approval key -> auth code.
-	verifier := strings.Repeat("a", 48)
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 
 	authParams := url.Values{
 		"response_type":         {"code"},
-		"client_id":             {regResp.ClientID},
+		"client_id":             {clientID},
 		"redirect_uri":          {"https://chatgpt.com/connector_platform_oauth_redirect"},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
@@ -172,15 +196,7 @@ func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 	if recGet.Code != http.StatusOK {
 		t.Fatalf("authorize GET failed: %d %s", recGet.Code, recGet.Body.String())
 	}
-	csp := recGet.Header().Get("Content-Security-Policy")
-	if strings.Contains(csp, "form-action") {
-		t.Fatalf("consent CSP must omit form-action so browsers follow external OAuth 302 redirects: %q", csp)
-	}
-	for _, wantDirective := range []string{"default-src 'none'", "base-uri 'none'", "frame-ancestors 'none'"} {
-		if !strings.Contains(csp, wantDirective) {
-			t.Fatalf("consent CSP %q missing %q", csp, wantDirective)
-		}
-	}
+	checkConsentCSP(t, recGet.Header().Get("Content-Security-Policy"))
 	if !strings.Contains(recGet.Body.String(), `<form method="POST" action="/jjonku/work/oauth/authorize">`) {
 		t.Fatalf("consent form missing explicit relative action path: %s", recGet.Body.String())
 	}
@@ -188,9 +204,13 @@ func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 	if len(m) < 2 {
 		t.Fatalf("missing csrf_token in consent HTML")
 	}
+	return m[1], recGet.Body.String()
+}
 
+func approveForCode(t *testing.T, eng *auth.Engine, csrf, consent string) string {
+	t.Helper()
 	// Wrong key -> 403
-	badForm := url.Values{"csrf_token": {m[1]}, "action": {"approve"}, "approval_key": {"wrong"}}
+	badForm := url.Values{"csrf_token": {csrf}, "action": {"approve"}, "approval_key": {"wrong"}}
 	recBadPost := httptest.NewRecorder()
 	reqBad := httptest.NewRequest(http.MethodPost, "/jjonku/work/oauth/authorize", strings.NewReader(badForm.Encode()))
 	reqBad.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -202,10 +222,10 @@ func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 		t.Fatalf("403 consent CSP must omit form-action: %q", badCSP)
 	}
 
-	checkConsentRetry(t, recGet.Body.String(), recBadPost.Body.String())
+	checkConsentRetry(t, consent, recBadPost.Body.String())
 
 	// Correct approval key -> 302 with code
-	okForm := url.Values{"csrf_token": {m[1]}, "action": {"approve"}, "approval_key": {eng.ApproveKey()}}
+	okForm := url.Values{"csrf_token": {csrf}, "action": {"approve"}, "approval_key": {eng.ApproveKey()}}
 	recOK := httptest.NewRecorder()
 	reqOK := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(okForm.Encode()))
 	reqOK.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -218,12 +238,16 @@ func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 	if code == "" || loc.Query().Get("state") != "st-123" {
 		t.Fatalf("unexpected redirect location: %s", loc.String())
 	}
+	return code
+}
 
+func exchangeAuthCode(t *testing.T, eng *auth.Engine, clientID, code, verifier string) (string, string) {
+	t.Helper()
 	// 4. Token exchange with PKCE S256
 	tokForm := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
-		"client_id":     {regResp.ClientID},
+		"client_id":     {clientID},
 		"redirect_uri":  {"https://chatgpt.com/connector_platform_oauth_redirect"},
 		"code_verifier": {verifier},
 	}
@@ -242,20 +266,27 @@ func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 	if !strings.HasPrefix(tokResp.AccessToken, auth.PrefixAccessToken) || !strings.HasPrefix(tokResp.RefreshToken, auth.PrefixRefreshToken) {
 		t.Fatalf("unexpected token response: %+v", tokResp)
 	}
+	return tokResp.AccessToken, tokResp.RefreshToken
+}
 
+func checkOAuthBearer(t *testing.T, eng *auth.Engine, access string) {
+	t.Helper()
 	// 5. VerifyBearerToken succeeds for matching resource, fails for wrong resource.
-	if p, err := eng.VerifyBearerToken("Bearer "+tokResp.AccessToken, "https://my.domain/jjonku/work"); err != nil || p.Kind != "oauth" {
+	if p, err := eng.VerifyBearerToken("Bearer "+access, "https://my.domain/jjonku/work"); err != nil || p.Kind != "oauth" {
 		t.Fatalf("VerifyBearerToken oauth failed: %+v %v", p, err)
 	}
-	if _, err := eng.VerifyBearerToken("Bearer "+tokResp.AccessToken, "https://my.domain/jjonku/personal"); err == nil {
+	if _, err := eng.VerifyBearerToken("Bearer "+access, "https://my.domain/jjonku/personal"); err == nil {
 		t.Fatalf("expected audience/resource mismatch between work and personal profiles")
 	}
+}
 
+func checkRefreshReplay(t *testing.T, eng *auth.Engine, clientID, refresh string) {
+	t.Helper()
 	// 6. Refresh token rotation & replay detection revokes family.
 	refForm := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {tokResp.RefreshToken},
-		"client_id":     {regResp.ClientID},
+		"refresh_token": {refresh},
+		"client_id":     {clientID},
 	}
 	recRef1 := httptest.NewRecorder()
 	reqRef1 := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refForm.Encode()))

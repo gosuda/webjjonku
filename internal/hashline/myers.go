@@ -41,18 +41,7 @@ func MyersDiffBounded(oldLines, newLines []string, maxEdits int) ([]DiffOp, bool
 	if n == 0 && m == 0 {
 		return nil, true
 	}
-
-	// Trim common prefix and suffix first to shrink the DP problem.
-	prefix := 0
-	for prefix < n && prefix < m && oldLines[prefix] == newLines[prefix] {
-		prefix++
-	}
-	suffix := 0
-	for suffix < n-prefix && suffix < m-prefix &&
-		oldLines[n-1-suffix] == newLines[m-1-suffix] {
-		suffix++
-	}
-
+	prefix, suffix := commonSpan(oldLines, newLines)
 	aLen := n - prefix - suffix
 	bLen := m - prefix - suffix
 	if aLen == 0 && bLen == 0 {
@@ -62,126 +51,122 @@ func MyersDiffBounded(oldLines, newLines []string, maxEdits int) ([]DiffOp, bool
 		}
 		return ops, true
 	}
-
-	// Intern middle slice lines to compact integer IDs for fast comparison.
 	aIDs, bIDs := internLines(oldLines[prefix:n-suffix], newLines[prefix:m-suffix])
-
 	maxD := min(maxEdits, aLen+bLen)
-	offset := maxD
-	vSize := 2*maxD + 1
-	v := make([]int, vSize)
-	trace := make([][]int, 0, min(maxD+1, 256))
+	trace, foundD := myersTrace(aIDs, bIDs, maxD)
+	if foundD < 0 {
+		return nil, false
+	}
+	midRev := myersBacktrack(oldLines, newLines, prefix, suffix, trace, foundD)
+	ops := make([]DiffOp, 0, prefix+len(midRev)+suffix)
+	for i := range prefix {
+		ops = append(ops, DiffOp{Kind: DiffEqual, OldLine: i + 1, NewLine: i + 1, Text: oldLines[i]})
+	}
+	for _, op := range slices.Backward(midRev) {
+		ops = append(ops, op)
+	}
+	for i := range suffix {
+		oldIdx := n - suffix + i
+		newIdx := m - suffix + i
+		ops = append(ops, DiffOp{Kind: DiffEqual, OldLine: oldIdx + 1, NewLine: newIdx + 1, Text: oldLines[oldIdx]})
+	}
+	return ops, true
+}
 
-	foundD := -1
+func commonSpan(oldLines, newLines []string) (int, int) {
+	n := len(oldLines)
+	m := len(newLines)
+	prefix := 0
+	for prefix < n && prefix < m && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < n-prefix && suffix < m-prefix && oldLines[n-1-suffix] == newLines[m-1-suffix] {
+		suffix++
+	}
+	return prefix, suffix
+}
+
+func myersTrace(aIDs, bIDs []int, maxD int) ([][]int, int) {
+	offset := maxD
+	v := make([]int, 2*maxD+1)
+	trace := make([][]int, 0, min(maxD+1, 256))
 	for d := 0; d <= maxD; d++ {
 		snap := make([]int, 2*d+1)
 		copy(snap, v[offset-d:offset+d+1])
 		trace = append(trace, snap)
-
-		for k := -d; k <= d; k += 2 {
-			var x int
-			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
-				x = v[offset+k+1]
-			} else {
-				x = v[offset+k-1] + 1
-			}
-			y := x - k
-			for x < aLen && y < bLen && aIDs[x] == bIDs[y] {
-				x++
-				y++
-			}
-			v[offset+k] = x
-			if x >= aLen && y >= bLen {
-				foundD = d
-				break
-			}
-		}
-		if foundD >= 0 {
-			break
+		if myersStep(aIDs, bIDs, v, offset, d) {
+			return trace, d
 		}
 	}
+	return trace, -1
+}
 
-	if foundD < 0 {
-		return nil, false
+func myersStep(aIDs, bIDs []int, v []int, offset, d int) bool {
+	for k := -d; k <= d; k += 2 {
+		x := myersNextX(v, offset, k, d)
+		y := x - k
+		x, y = myersSnake(aIDs, bIDs, x, y)
+		v[offset+k] = x
+		if x >= len(aIDs) && y >= len(bIDs) {
+			return true
+		}
 	}
+	return false
+}
 
-	// Backtrack middle edits in reverse order.
+func myersNextX(v []int, offset, k, d int) int {
+	if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+		return v[offset+k+1]
+	}
+	return v[offset+k-1] + 1
+}
+
+func myersSnake(aIDs, bIDs []int, x, y int) (int, int) {
+	for x < len(aIDs) && y < len(bIDs) && aIDs[x] == bIDs[y] {
+		x++
+		y++
+	}
+	return x, y
+}
+
+func myersBacktrack(oldLines, newLines []string, prefix, suffix int, trace [][]int, foundD int) []DiffOp {
+	aLen := len(oldLines) - prefix - suffix
+	bLen := len(newLines) - prefix - suffix
 	midRev := make([]DiffOp, 0, aLen+bLen)
 	x := aLen
 	y := bLen
 	for d := foundD; d > 0; d-- {
 		prev := trace[d]
-		k := x - y
-		var prevK int
-		if k == -d || (k != d && prev[(k-1)+d] < prev[(k+1)+d]) {
-			prevK = k + 1
-		} else {
-			prevK = k - 1
-		}
+		prevK := myersPrevK(prev, d, x-y)
 		prevX := prev[prevK+d]
 		prevY := prevX - prevK
-
 		for x > prevX && y > prevY {
 			x--
 			y--
-			midRev = append(midRev, DiffOp{
-				Kind:    DiffEqual,
-				OldLine: prefix + x + 1,
-				NewLine: prefix + y + 1,
-				Text:    oldLines[prefix+x],
-			})
+			midRev = append(midRev, DiffOp{Kind: DiffEqual, OldLine: prefix + x + 1, NewLine: prefix + y + 1, Text: oldLines[prefix+x]})
 		}
-
 		if x == prevX {
 			y--
-			midRev = append(midRev, DiffOp{
-				Kind:    DiffInsert,
-				NewLine: prefix + y + 1,
-				Text:    newLines[prefix+y],
-			})
+			midRev = append(midRev, DiffOp{Kind: DiffInsert, NewLine: prefix + y + 1, Text: newLines[prefix+y]})
 		} else {
 			x--
-			midRev = append(midRev, DiffOp{
-				Kind:    DiffDelete,
-				OldLine: prefix + x + 1,
-				Text:    oldLines[prefix+x],
-			})
+			midRev = append(midRev, DiffOp{Kind: DiffDelete, OldLine: prefix + x + 1, Text: oldLines[prefix+x]})
 		}
 	}
 	for x > 0 && y > 0 {
 		x--
 		y--
-		midRev = append(midRev, DiffOp{
-			Kind:    DiffEqual,
-			OldLine: prefix + x + 1,
-			NewLine: prefix + y + 1,
-			Text:    oldLines[prefix+x],
-		})
+		midRev = append(midRev, DiffOp{Kind: DiffEqual, OldLine: prefix + x + 1, NewLine: prefix + y + 1, Text: oldLines[prefix+x]})
 	}
+	return midRev
+}
 
-	ops := make([]DiffOp, 0, prefix+len(midRev)+suffix)
-	for i := range prefix {
-		ops = append(ops, DiffOp{
-			Kind:    DiffEqual,
-			OldLine: i + 1,
-			NewLine: i + 1,
-			Text:    oldLines[i],
-		})
+func myersPrevK(prev []int, d, k int) int {
+	if k == -d || (k != d && prev[(k-1)+d] < prev[(k+1)+d]) {
+		return k + 1
 	}
-	for _, m := range slices.Backward(midRev) {
-		ops = append(ops, m)
-	}
-	for i := range suffix {
-		oldIdx := n - suffix + i
-		newIdx := m - suffix + i
-		ops = append(ops, DiffOp{
-			Kind:    DiffEqual,
-			OldLine: oldIdx + 1,
-			NewLine: newIdx + 1,
-			Text:    oldLines[oldIdx],
-		})
-	}
-	return ops, true
+	return k - 1
 }
 
 func internLines(a, b []string) ([]int, []int) {
@@ -272,40 +257,42 @@ func CarriedSeenLines(oldLines, newLines []string, oldSeen map[int]struct{}) map
 	carried := make(map[int]struct{})
 	ops, ok := MyersDiffBounded(oldLines, newLines, CarryMaxEdits)
 	if ok {
-		for _, op := range ops {
-			if op.Kind == DiffEqual && op.OldLine == op.NewLine {
-				if oldSeen == nil {
-					carried[op.NewLine] = struct{}{}
-				} else if _, seen := oldSeen[op.OldLine]; seen {
-					carried[op.NewLine] = struct{}{}
-				}
-			}
-		}
+		addCarriedOps(carried, ops, oldSeen)
 		return carried
 	}
+	addCarriedFallback(carried, oldLines, newLines, oldSeen)
+	return carried
+}
 
-	// Fallback when edit distance exceeds CarryMaxEdits: common prefix + equal-length suffix.
+func addCarriedOps(carried map[int]struct{}, ops []DiffOp, oldSeen map[int]struct{}) {
+	for _, op := range ops {
+		if op.Kind == DiffEqual && op.OldLine == op.NewLine {
+			addCarried(carried, op.NewLine, oldSeen)
+		}
+	}
+}
+
+func addCarried(carried map[int]struct{}, line int, oldSeen map[int]struct{}) {
+	if oldSeen == nil {
+		carried[line] = struct{}{}
+		return
+	}
+	if _, seen := oldSeen[line]; seen {
+		carried[line] = struct{}{}
+	}
+}
+
+func addCarriedFallback(carried map[int]struct{}, oldLines, newLines []string, oldSeen map[int]struct{}) {
 	n := len(oldLines)
 	m := len(newLines)
 	prefix := 0
 	for prefix < n && prefix < m && oldLines[prefix] == newLines[prefix] {
-		lineNum := prefix + 1
-		if oldSeen == nil {
-			carried[lineNum] = struct{}{}
-		} else if _, seen := oldSeen[lineNum]; seen {
-			carried[lineNum] = struct{}{}
-		}
+		addCarried(carried, prefix+1, oldSeen)
 		prefix++
 	}
 	if n == m {
 		for i := n - 1; i >= prefix && oldLines[i] == newLines[i]; i-- {
-			lineNum := i + 1
-			if oldSeen == nil {
-				carried[lineNum] = struct{}{}
-			} else if _, seen := oldSeen[lineNum]; seen {
-				carried[lineNum] = struct{}{}
-			}
+			addCarried(carried, i+1, oldSeen)
 		}
 	}
-	return carried
 }

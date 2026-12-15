@@ -423,22 +423,7 @@ func (s *EditStore) RecordSnapshot(canonical, text string, seen []int) string {
 
 // RecordSnapshotFor records a file snapshot and updates seen-line provenance strictly for chatID.
 func (s *EditStore) RecordSnapshotFor(chatID, canonical, text string, seen []int) string {
-	if len(text) > MaxTaggedFileBytes {
-		return ""
-	}
-	tag := FileHash(text)
-	if len(text) > MaxSnapshotFileBytes {
-		return tag
-	}
-
-	tf := parseTextFormat(text)
-	payloadSum := PayloadHash(tf.normalized)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.recordLocked(normalizeEditChatID(chatID), canonical, tag, tf.normalized, tf.lines, payloadSum, seen, false)
-	return tag
+	return s.recordVersion(chatID, canonical, text, seen, snapshotRead)
 }
 
 // RecordEdit records a post-edit file snapshot, carrying unshifted unchanged
@@ -450,6 +435,17 @@ func (s *EditStore) RecordEdit(canonical, text string, seen []int) string {
 
 // RecordEditFor records a post-edit file snapshot and carries seen-line provenance strictly for chatID.
 func (s *EditStore) RecordEditFor(chatID, canonical, text string, seen []int) string {
+	return s.recordVersion(chatID, canonical, text, seen, snapshotEdit)
+}
+
+type snapshotOrigin uint8
+
+const (
+	snapshotRead snapshotOrigin = iota
+	snapshotEdit
+)
+
+func (s *EditStore) recordVersion(chatID, canonical, text string, seen []int, origin snapshotOrigin) string {
 	if len(text) > MaxTaggedFileBytes {
 		return ""
 	}
@@ -457,18 +453,12 @@ func (s *EditStore) RecordEditFor(chatID, canonical, text string, seen []int) st
 	if len(text) > MaxSnapshotFileBytes {
 		return tag
 	}
-
 	tf := parseTextFormat(text)
-	payloadSum := PayloadHash(tf.normalized)
-
+	normalized, lines := tf.normalized, tf.lines
+	payloadSum := PayloadHash(normalized)
+	chatID = normalizeEditChatID(chatID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	s.recordLocked(normalizeEditChatID(chatID), canonical, tag, tf.normalized, tf.lines, payloadSum, seen, true)
-	return tag
-}
-
-func (s *EditStore) recordLocked(chatID, canonical, tag, normalized string, lines []string, payloadSum uint64, seen []int, carryFromPrev bool) {
 	hist := s.touchPathLocked(canonical)
 	for i, ver := range hist.versions {
 		if ver.Tag == tag && ver.PayloadSum == payloadSum {
@@ -477,7 +467,7 @@ func (s *EditStore) recordLocked(chatID, canonical, tag, normalized string, line
 				hist.versions = append(hist.versions[:i], hist.versions[i+1:]...)
 				hist.versions = append(hist.versions, ver)
 			}
-			return
+			return tag
 		}
 	}
 
@@ -489,7 +479,7 @@ func (s *EditStore) recordLocked(chatID, canonical, tag, normalized string, line
 	var seenSet map[int]struct{}
 	if seen != nil {
 		seenSet = make(map[int]struct{}, len(seen))
-		if carryFromPrev && prev != nil && prev.hasSeenEntryFor(chatID) {
+		if origin == snapshotEdit && prev != nil && prev.hasSeenEntryFor(chatID) {
 			carried := CarriedSeenLines(prev.Lines, lines, prev.seenMapFor(chatID))
 			maps.Copy(seenSet, carried)
 		}
@@ -528,6 +518,7 @@ func (s *EditStore) recordLocked(chatID, canonical, tag, normalized string, line
 	s.retainedBytes += snap.ByteSize
 
 	s.evictLocked(hist)
+	return tag
 }
 
 func (s *EditStore) mergeSeenIntoVersionLocked(ver *Snapshot, chatID string, seen []int) {

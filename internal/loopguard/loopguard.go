@@ -433,14 +433,16 @@ func walkPathNode(node *pathNode, depth int, out *[]string) {
 	}
 	for _, sub := range node.subdirs {
 		// Collapse single-child directory chains with no direct files.
-		chainName := sub.name
+		var chain strings.Builder
+		chain.WriteString(sub.name)
 		cur := sub
 		for len(cur.files) == 0 && len(cur.subdirs) == 1 {
 			cur = cur.subdirs[0]
-			chainName += "/" + cur.name
+			chain.WriteByte('/')
+			chain.WriteString(cur.name)
 		}
 		headerDepth := depth + 1
-		*out = append(*out, fmt.Sprintf("%s %s/", strings.Repeat("#", headerDepth), chainName))
+		*out = append(*out, fmt.Sprintf("%s %s/", strings.Repeat("#", headerDepth), chain.String()))
 		walkPathNode(cur, headerDepth, out)
 	}
 }
@@ -508,33 +510,9 @@ func writeCanonicalJSON(buf *bytes.Buffer, v any) {
 	case string:
 		writeJSONString(buf, val)
 	case []any:
-		buf.WriteByte('[')
-		for i, elem := range val {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			writeCanonicalJSON(buf, elem)
-		}
-		buf.WriteByte(']')
+		writeCanonicalArray(buf, val)
 	case map[string]any:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			if _, volatile := volatileArgKeys[k]; volatile {
-				continue
-			}
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		buf.WriteByte('{')
-		for i, k := range keys {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			writeJSONString(buf, k)
-			buf.WriteByte(':')
-			writeCanonicalJSON(buf, val[k])
-		}
-		buf.WriteByte('}')
+		writeCanonicalObject(buf, val)
 	default:
 		b, err := json.Marshal(val)
 		if err != nil {
@@ -543,6 +521,43 @@ func writeCanonicalJSON(buf *bytes.Buffer, v any) {
 		}
 		buf.Write(b)
 	}
+}
+
+func writeCanonicalArray(buf *bytes.Buffer, val []any) {
+	buf.WriteByte('[')
+	for i, elem := range val {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		writeCanonicalJSON(buf, elem)
+	}
+	buf.WriteByte(']')
+}
+
+func writeCanonicalObject(buf *bytes.Buffer, val map[string]any) {
+	buf.WriteByte('{')
+	keys := sortedArgKeys(val)
+	for i, k := range keys {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		writeJSONString(buf, k)
+		buf.WriteByte(':')
+		writeCanonicalJSON(buf, val[k])
+	}
+	buf.WriteByte('}')
+}
+
+func sortedArgKeys(val map[string]any) []string {
+	keys := make([]string, 0, len(val))
+	for k := range val {
+		if _, volatile := volatileArgKeys[k]; volatile {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 func writeJSONString(buf *bytes.Buffer, s string) {

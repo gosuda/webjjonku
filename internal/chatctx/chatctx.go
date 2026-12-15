@@ -24,8 +24,10 @@ const (
 // ErrInvalidID indicates a client-supplied chat_id failed validation.
 var ErrInvalidID = errors.New("invalid chat_id")
 
-type ctxKey struct{}
-type mintedKey struct{}
+type (
+	ctxKey    struct{}
+	mintedKey struct{}
+)
 
 // Normalize trims and validates raw chat_id. An empty input resolves to DefaultID.
 func Normalize(raw string) (string, error) {
@@ -39,17 +41,26 @@ func Normalize(raw string) (string, error) {
 	if trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "..") {
 		return "", fmt.Errorf("%w: %q must not contain '..'", ErrInvalidID, trimmed)
 	}
-	for i := 0; i < len(trimmed); i++ {
-		c := trimmed[i]
-		allowed := (c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			c == '_' || c == '-' || c == '.' || c == ':'
-		if !allowed {
-			return "", fmt.Errorf("%w: %q contains unsupported character %q", ErrInvalidID, trimmed, c)
-		}
+	if bad, found := badIDChar(trimmed); found {
+		return "", fmt.Errorf("%w: %q contains unsupported character %q", ErrInvalidID, trimmed, bad)
 	}
 	return trimmed, nil
+}
+
+func badIDChar(s string) (byte, bool) {
+	for i := range len(s) {
+		if !isIDChar(s[i]) {
+			return s[i], true
+		}
+	}
+	return 0, false
+}
+
+func isIDChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		c == '_' || c == '-' || c == '.' || c == ':'
 }
 
 // NewID generates a short, URL-safe, cryptographically random chat ID (c_<12hex>, 48-bit entropy).

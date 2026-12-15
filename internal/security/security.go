@@ -3,7 +3,6 @@ package security
 import (
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 )
 
@@ -116,6 +115,40 @@ func (st *checkState) checkDepth(cmd string, depth int, mode checkMode) error {
 	if strings.TrimSpace(cmd) == "" {
 		return nil
 	}
+	if err := st.chargeParseBudget(cmd); err != nil {
+		return err
+	}
+	if mode != modeFull {
+		return st.checkWindowsMemoPass(cmd, depth, false, mode)
+	}
+	if prev, ok := st.seenBash[cmd]; ok && depth <= prev {
+		return nil
+	}
+	file, src, parseErr, blockedErr := st.checkBashAST(cmd, depth)
+	if blockedErr != nil {
+		return blockedErr
+	}
+	if parseErr != nil {
+		if err := st.checkWindowsMemoPass(cmd, depth, true, modeFull); err != nil {
+			return err
+		}
+		st.seenBash[cmd] = depth
+		return nil
+	}
+	effective := stripQuotedHeredocBodies(file, src)
+	if err := st.checkOuterCmdNestedQuotes(effective, depth, false, modeWin); err != nil {
+		return err
+	}
+	if needsWindowsPassForAST(file, src, effective) {
+		if err := st.checkWindowsMemoPass(effective, depth, false, modeFull); err != nil {
+			return err
+		}
+	}
+	st.seenBash[cmd] = depth
+	return nil
+}
+
+func (st *checkState) chargeParseBudget(cmd string) error {
 	st.steps++
 	if st.steps > maxParseSteps {
 		return fmt.Errorf("%w: command parse step budget exceeded (%d)", ErrBlockedCommand, maxParseSteps)
@@ -124,57 +157,18 @@ func (st *checkState) checkDepth(cmd string, depth int, mode checkMode) error {
 	if st.parsedBytes > maxParseBytes {
 		return fmt.Errorf("%w: command parsed byte budget exceeded (%d)", ErrBlockedCommand, maxParseBytes)
 	}
+	return nil
+}
 
-	if mode != modeFull {
-		key := winMemoKey{cmd: cmd, bashParseFailed: false, mode: mode}
-		if prev, ok := st.seenWin[key]; !ok || depth > prev {
-			if err := st.checkWindowsPass(cmd, depth, false, mode); err != nil {
-				return err
-			}
-			st.seenWin[key] = depth
-		}
+func (st *checkState) checkWindowsMemoPass(cmd string, depth int, bashParseFailed bool, mode checkMode) error {
+	key := winMemoKey{cmd: cmd, bashParseFailed: bashParseFailed, mode: mode}
+	if prev, ok := st.seenWin[key]; ok && depth <= prev {
 		return nil
 	}
-
-	if prev, ok := st.seenBash[cmd]; ok && depth <= prev {
-		return nil
-	}
-
-	file, src, parseErr, blockedErr := st.checkBashAST(cmd, depth)
-	if blockedErr != nil {
-		return blockedErr
-	}
-
-	if parseErr != nil {
-		key := winMemoKey{cmd: cmd, bashParseFailed: true, mode: modeFull}
-		if prev, ok := st.seenWin[key]; !ok || depth > prev {
-			if err := st.checkWindowsPass(cmd, depth, true, modeFull); err != nil {
-				return err
-			}
-			st.seenWin[key] = depth
-		}
-		st.seenBash[cmd] = depth
-		return nil
-	}
-
-	// Valid Bash AST: exclude quoted heredoc bodies before inspecting for nested-quote
-	// cmd /c invocations or genuine Windows-vs-Bash quoting/continuation ambiguities.
-	effective := stripQuotedHeredocBodies(file, src)
-	if err := st.checkOuterCmdNestedQuotes(effective, depth, false, modeWin); err != nil {
+	if err := st.checkWindowsPass(cmd, depth, bashParseFailed, mode); err != nil {
 		return err
 	}
-
-	if needsWindowsPassForAST(file, src, effective) {
-		key := winMemoKey{cmd: effective, bashParseFailed: false, mode: modeFull}
-		if prev, ok := st.seenWin[key]; !ok || depth > prev {
-			if err := st.checkWindowsPass(effective, depth, false, modeFull); err != nil {
-				return err
-			}
-			st.seenWin[key] = depth
-		}
-	}
-
-	st.seenBash[cmd] = depth
+	st.seenWin[key] = depth
 	return nil
 }
 
@@ -185,54 +179,15 @@ func (st *checkState) checkCallArgs(args []decodedArg, depth int, rawLine string
 	for len(cur) > 0 {
 		base := argExecutableBasename(cur[0])
 		switch base {
-		case "sudo":
-			next := skipWrapperFlags(cur, 1, sudoValueFlags, true)
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
-			continue
-		case "doas":
-			next := skipWrapperFlags(cur, 1, doasValueFlags, false)
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
+		case "sudo", "doas", "exec", "time", "nohup", "builtin":
+			cur, rawLine = advancePastSimpleWrapper(cur, base, rawLine)
 			continue
 		case "env":
-			next, payloads := skipEnvFlags(cur, 1)
-			hasComment := false
-			for _, p := range payloads {
-				if strings.ContainsRune(p, '#') {
-					hasComment = true
-				}
-				if strings.TrimSpace(p) == "" {
-					continue
-				}
-				if err := st.checkDepth("env "+p, depth+1, modeFull); err != nil {
-					return err
-				}
+			nextArgs, nextRaw, finished, err := st.unwrapEnvWrapper(cur, depth, rawLine)
+			if finished {
+				return err
 			}
-			if len(payloads) > 0 && next < len(cur) {
-				remParts := make([]string, 0, len(cur)-next)
-				for _, a := range cur[next:] {
-					if a.raw != "" {
-						remParts = append(remParts, a.raw)
-					} else {
-						remParts = append(remParts, a.posix)
-					}
-				}
-				combined := "env " + strings.Join(payloads, " ") + " " + strings.Join(remParts, " ")
-				if err := st.checkDepth(combined, depth+1, modeFull); err != nil {
-					return err
-				}
-			}
-			if len(payloads) > 0 && !hasComment {
-				return nil
-			}
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
-			continue
-		case "exec":
-			next := skipWrapperFlags(cur, 1, execValueFlags, false)
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
+			cur, rawLine = nextArgs, nextRaw
 			continue
 		case "command":
 			next, lookupOnly := skipCommandFlags(cur, 1)
@@ -242,68 +197,152 @@ func (st *checkState) checkCallArgs(args []decodedArg, depth int, rawLine string
 			rawLine = skipLeadingRawTokens(rawLine, next)
 			cur = cur[next:]
 			continue
-		case "nohup", "builtin":
-			next := 1
-			if next < len(cur) && cur[next].posix == "--" {
-				next++
-			}
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
-			continue
-		case "time":
-			next := skipWrapperFlags(cur, 1, timeValueFlags, false)
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
-			continue
 		}
+		return st.checkEffectiveCmd(cur, depth, rawLine, mode)
+	}
+	return nil
+}
 
-		// Reached effective executable.
-		if blockedExecutables[base] {
-			return fmt.Errorf("%w: blocked system power command %q", ErrBlockedCommand, base)
+func advancePastSimpleWrapper(cur []decodedArg, base string, rawLine string) ([]decodedArg, string) {
+	var next int
+	switch base {
+	case "sudo":
+		next = skipWrapperFlags(cur, sudoValueFlags, true)
+	case "doas":
+		next = skipWrapperFlags(cur, doasValueFlags, false)
+	case "exec":
+		next = skipWrapperFlags(cur, execValueFlags, false)
+	case "time":
+		next = skipWrapperFlags(cur, timeValueFlags, false)
+	default:
+		next = 1
+		if next < len(cur) && cur[next].posix == "--" {
+			next++
 		}
-		if isMKFSCommand(base) {
-			return fmt.Errorf("%w: filesystem formatting command (%s)", ErrBlockedCommand, base)
-		}
-		if base == "diskpart" {
-			return fmt.Errorf("%w: diskpart disk management command", ErrBlockedCommand)
-		}
-		if base == "stop-computer" || base == "restart-computer" {
-			return fmt.Errorf("%w: system power command (%s)", ErrBlockedCommand, base)
-		}
+	}
+	return cur[next:], skipLeadingRawTokens(rawLine, next)
+}
 
-		rest := cur[1:]
-		switch base {
-		case "rm":
-			return checkRMArgs(rest)
-		case "dd":
-			return checkDDArgs(rest)
-		case "diskutil":
-			return checkDiskutilArgs(rest)
-		case "remove-item", "ri", "del":
-			return checkPSRemoveArgs(rest)
-		case "rd", "rmdir":
-			return checkCmdRDArgs(rest)
-		case "format", "format.com":
-			return checkFormatArgs(rest)
-		case "eval":
-			for len(rest) > 0 && rest[0].posix == "--" {
-				rest = rest[1:]
-			}
-			if len(rest) > 0 {
-				parts := make([]string, len(rest))
-				for i, a := range rest {
-					parts[i] = a.posix
-				}
-				return st.checkDepth(strings.Join(parts, " "), depth+1, modeFull)
-			}
-		case "sh", "bash", "zsh", "dash", "ksh", "ash":
-			return st.checkPOSIXShellArgs(rest, depth)
-		case "cmd":
-			return st.checkCmdArgs(rest, depth, buildRedirFreeRawLine(cur, rawLine), mode)
-		case "pwsh", "powershell":
-			return st.checkPWSHArgs(rest, depth, mode)
+func (st *checkState) unwrapEnvWrapper(cur []decodedArg, depth int, rawLine string) ([]decodedArg, string, bool, error) {
+	next, payloads := skipEnvFlags(cur, 1)
+	hasComment, err := st.checkEnvPayloads(payloads, depth)
+	if err != nil {
+		return cur, rawLine, true, err
+	}
+	if err := st.checkEnvCombined(payloads, cur, next, depth); err != nil {
+		return cur, rawLine, true, err
+	}
+	if len(payloads) > 0 && !hasComment {
+		return cur, rawLine, true, nil
+	}
+	return cur[next:], skipLeadingRawTokens(rawLine, next), false, nil
+}
+
+func (st *checkState) checkEnvPayloads(payloads []string, depth int) (bool, error) {
+	hasComment := false
+	for _, p := range payloads {
+		if strings.ContainsRune(p, '#') {
+			hasComment = true
 		}
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if err := st.checkDepth("env "+p, depth+1, modeFull); err != nil {
+			return hasComment, err
+		}
+	}
+	return hasComment, nil
+}
+
+func (st *checkState) checkEnvCombined(payloads []string, cur []decodedArg, next, depth int) error {
+	if len(payloads) == 0 || next >= len(cur) {
 		return nil
+	}
+	remParts := make([]string, 0, len(cur)-next)
+	for _, a := range cur[next:] {
+		if a.raw != "" {
+			remParts = append(remParts, a.raw)
+		} else {
+			remParts = append(remParts, a.posix)
+		}
+	}
+	combined := "env " + strings.Join(payloads, " ") + " " + strings.Join(remParts, " ")
+	return st.checkDepth(combined, depth+1, modeFull)
+}
+
+func checkBlockedExe(base string) error {
+	if blockedExecutables[base] {
+		return fmt.Errorf("%w: blocked system power command %q", ErrBlockedCommand, base)
+	}
+	if isMKFSCommand(base) {
+		return fmt.Errorf("%w: filesystem formatting command (%s)", ErrBlockedCommand, base)
+	}
+	if base == "diskpart" {
+		return fmt.Errorf("%w: diskpart disk management command", ErrBlockedCommand)
+	}
+	if base == "stop-computer" || base == "restart-computer" {
+		return fmt.Errorf("%w: system power command (%s)", ErrBlockedCommand, base)
+	}
+	return nil
+}
+
+func joinEvalArgs(rest []decodedArg) (string, bool) {
+	for len(rest) > 0 && rest[0].posix == "--" {
+		rest = rest[1:]
+	}
+	if len(rest) == 0 {
+		return "", false
+	}
+	parts := make([]string, len(rest))
+	for i, a := range rest {
+		parts[i] = a.posix
+	}
+	return strings.Join(parts, " "), true
+}
+
+func (st *checkState) checkEffectiveCmd(cur []decodedArg, depth int, rawLine string, mode checkMode) error {
+	base := argExecutableBasename(cur[0])
+	if err := checkBlockedExe(base); err != nil {
+		return err
+	}
+	rest := cur[1:]
+	if handled, err := checkDestructiveCmd(base, rest); handled {
+		return err
+	}
+	return st.checkInterpreterCmd(cur, base, depth, rawLine, mode)
+}
+
+func checkDestructiveCmd(base string, rest []decodedArg) (bool, error) {
+	switch base {
+	case "rm":
+		return true, checkRMArgs(rest)
+	case "dd":
+		return true, checkDDArgs(rest)
+	case "diskutil":
+		return true, checkDiskutilArgs(rest)
+	case "remove-item", "ri", "del":
+		return true, checkPSRemoveArgs(rest)
+	case "rd", "rmdir":
+		return true, checkCmdRDArgs(rest)
+	case "format", "format.com":
+		return true, checkFormatArgs(rest)
+	}
+	return false, nil
+}
+
+func (st *checkState) checkInterpreterCmd(cur []decodedArg, base string, depth int, rawLine string, mode checkMode) error {
+	rest := cur[1:]
+	switch base {
+	case "eval":
+		if joined, ok := joinEvalArgs(rest); ok {
+			return st.checkDepth(joined, depth+1, modeFull)
+		}
+	case "sh", "bash", "zsh", "dash", "ksh", "ash":
+		return st.checkPOSIXShellArgs(rest, depth)
+	case "cmd":
+		return st.checkCmdArgs(rest, depth, buildRedirFreeRawLine(cur, rawLine), mode)
+	case "pwsh", "powershell":
+		return st.checkPWSHArgs(rest, depth, mode)
 	}
 	return nil
 }
@@ -320,627 +359,6 @@ func buildRedirFreeRawLine(cur []decodedArg, fallback string) string {
 		return fallback
 	}
 	return strings.Join(parts, " ")
-}
-
-func (st *checkState) checkPOSIXShellArgs(args []decodedArg, depth int) error {
-	sawDashC := false
-	for i := 0; i < len(args); i++ {
-		tok := args[i].posix
-		if tok == "--" || tok == "-" || tok == "+" {
-			if sawDashC && i+1 < len(args) {
-				return st.checkDepth(args[i+1].posix, depth+1, modeFull)
-			}
-			break
-		}
-		if strings.HasPrefix(tok, "--") {
-			if tok == "--rcfile" || tok == "--init-file" {
-				i++
-			}
-			continue
-		}
-		if (strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "+")) && len(tok) > 1 {
-			if tok[0] == '-' && isDashCFlag(tok) {
-				sawDashC = true
-			}
-			for j := 1; j < len(tok); j++ {
-				if tok[j] == 'o' || tok[j] == 'O' {
-					i++
-				}
-			}
-			continue
-		}
-		if sawDashC {
-			return st.checkDepth(tok, depth+1, modeFull)
-		}
-		break
-	}
-	return nil
-}
-
-// findCmdExecSwitchEnd parses zero or more glued cmd.exe option switches
-// (/a, /u, /q, /d, /s, /x, /y, /e:on, /e:off, /f:on, /f:off, /v:on, /v:off, /t:XX)
-// followed by /c or /k, returning the byte offset immediately after /c or /k.
-func findCmdExecSwitchEnd(tok string) (int, bool) {
-	if len(tok) < 2 || tok[0] != '/' {
-		return 0, false
-	}
-	lower := strings.ToLower(tok)
-	for i := 0; i < len(lower); {
-		if lower[i] != '/' || i+1 >= len(lower) {
-			return 0, false
-		}
-		sw := lower[i+1]
-		if sw == 'c' || sw == 'k' {
-			return i + 2, true
-		}
-		switch sw {
-		case 'a', 'u', 'q', 'd', 's', 'x', 'y':
-			next := i + 2
-			if next < len(lower) && lower[next] != '/' {
-				return 0, false
-			}
-			i = next
-		case 'e', 'f', 'v':
-			if strings.HasPrefix(lower[i+2:], ":on") {
-				next := i + 5
-				if next < len(lower) && lower[next] != '/' {
-					return 0, false
-				}
-				i = next
-			} else if strings.HasPrefix(lower[i+2:], ":off") {
-				next := i + 6
-				if next < len(lower) && lower[next] != '/' {
-					return 0, false
-				}
-				i = next
-			} else {
-				return 0, false
-			}
-		case 't':
-			if i+2 >= len(lower) || lower[i+2] != ':' {
-				return 0, false
-			}
-			j := i + 3
-			for j < len(lower) && j < i+5 && isHexDigit(lower[j]) {
-				j++
-			}
-			if j == i+3 || (j < len(lower) && lower[j] != '/') {
-				return 0, false
-			}
-			i = j
-		default:
-			return 0, false
-		}
-	}
-	return 0, false
-}
-
-func (st *checkState) checkCmdArgs(args []decodedArg, depth int, rawLine string, mode checkMode) error {
-	rawPayload := ""
-	if rawLine != "" {
-		if payload, ok := extractRawCmdPayload(rawLine); ok {
-			rawPayload = payload
-			rawMode := modeWin
-			if mode == modeWinNoEscape {
-				rawMode = modeWinNoEscape
-			}
-			if err := st.checkDepth(payload, depth+1, rawMode); err != nil {
-				return err
-			}
-		}
-	}
-
-	if mode == modeWinNoEscape && rawPayload != "" {
-		return nil
-	}
-
-	dualMode := mode
-	if mode == modeWin && rawPayload != "" {
-		dualMode = modeWinNoEscape
-	}
-
-	for i, a := range args {
-		if endIdx, ok := findCmdExecSwitchEnd(a.posix); ok {
-			if endIdx == len(a.posix) {
-				if i+1 < len(args) {
-					return st.checkDualShellPayload(args[i+1:], "", "", depth, dualMode, rawPayload)
-				}
-				return nil
-			}
-			winHead := ""
-			if wEnd, wok := findCmdExecSwitchEnd(a.win); wok && wEnd < len(a.win) {
-				winHead = a.win[wEnd:]
-			}
-			return st.checkDualShellPayload(args[i+1:], a.posix[endIdx:], winHead, depth, dualMode, rawPayload)
-		}
-		if endIdx, ok := findCmdExecSwitchEnd(a.win); ok {
-			if endIdx == len(a.win) {
-				if i+1 < len(args) {
-					return st.checkDualShellPayload(args[i+1:], "", "", depth, dualMode, rawPayload)
-				}
-				return nil
-			}
-			return st.checkDualShellPayload(args[i+1:], a.win[endIdx:], a.win[endIdx:], depth, dualMode, rawPayload)
-		}
-	}
-	return nil
-}
-
-func (st *checkState) checkPWSHArgs(args []decodedArg, depth int, mode checkMode) error {
-	for i, a := range args {
-		tok := strings.ToLower(a.posix)
-		if (tok == "-c" || tok == "-command") && i+1 < len(args) {
-			return st.checkDualShellPayload(args[i+1:], "", "", depth, mode, "")
-		}
-	}
-	return nil
-}
-
-func (st *checkState) checkDualShellPayload(rest []decodedArg, posixHead, winHead string, depth int, mode checkMode, skipWinPayload string) error {
-	winParts := make([]string, 0, len(rest)+1)
-	if winHead != "" {
-		winParts = append(winParts, winHead)
-	}
-	for _, a := range rest {
-		winParts = append(winParts, a.win)
-	}
-	winJoined := strings.Join(winParts, " ")
-
-	if mode != modeFull {
-		if winJoined != "" && winJoined != skipWinPayload {
-			if err := st.checkDepth(winJoined, depth+1, mode); err != nil {
-				return err
-			}
-		}
-		if mode == modeWin {
-			posixParts := make([]string, 0, len(rest)+1)
-			if posixHead != "" {
-				posixParts = append(posixParts, posixHead)
-			}
-			for _, a := range rest {
-				posixParts = append(posixParts, a.posix)
-			}
-			posixJoined := strings.Join(posixParts, " ")
-			if posixJoined != "" && posixJoined != winJoined && posixJoined != skipWinPayload {
-				if err := st.checkDepth(posixJoined, depth+1, modeWinNoEscape); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	posixParts := make([]string, 0, len(rest)+1)
-	if posixHead != "" {
-		posixParts = append(posixParts, posixHead)
-	}
-	for _, a := range rest {
-		posixParts = append(posixParts, a.posix)
-	}
-	posixJoined := strings.Join(posixParts, " ")
-	if err := st.checkDepth(posixJoined, depth+1, modeFull); err != nil {
-		return err
-	}
-	// Inside explicit Windows shells (cmd/pwsh/powershell), backslash never escapes `"`.
-	// Run a linear winNoEscape pass whenever the extracted payload contains `\"`, even
-	// if Bash parsed it cleanly (e.g. a trailing `"` inside a comment such as `; # "` or `& rem "`).
-	if strings.Contains(posixJoined, `\"`) {
-		if err := st.checkDepth(posixJoined, depth+1, modeWinNoEscape); err != nil {
-			return err
-		}
-	}
-	if winJoined != posixJoined && winJoined != skipWinPayload {
-		if err := st.checkDepth(winJoined, depth+1, modeWin); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func skipEnvFlags(args []decodedArg, start int) (int, []string) {
-	var payloads []string
-	i := start
-	for i < len(args) {
-		tok := args[i].posix
-		if tok == "--" {
-			i++
-			break
-		}
-		if tok == "-" {
-			i++
-			continue
-		}
-		if tok == "--split-string" {
-			if i+1 < len(args) {
-				payloads = append(payloads, args[i+1].posix)
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-		if strings.HasPrefix(tok, "--split-string=") {
-			payloads = append(payloads, strings.TrimPrefix(tok, "--split-string="))
-			i++
-			continue
-		}
-		if strings.HasPrefix(tok, "--") {
-			if envValueFlags[tok] {
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
-			consumed := false
-			for k := 1; k < len(tok); k++ {
-				c := tok[k]
-				if c == 'S' {
-					rest := tok[k+1:]
-					if rest != "" {
-						payloads = append(payloads, rest)
-						i++
-					} else if i+1 < len(args) {
-						payloads = append(payloads, args[i+1].posix)
-						i += 2
-					} else {
-						i++
-					}
-					consumed = true
-					break
-				}
-				short := "-" + string(c)
-				if envValueFlags[short] {
-					if k == len(tok)-1 {
-						i += 2
-					} else {
-						i++
-					}
-					consumed = true
-					break
-				}
-			}
-			if !consumed {
-				i++
-			}
-			continue
-		}
-		if isEnvAssignment(args[i].raw) || isEnvAssignment(tok) {
-			i++
-			continue
-		}
-		break
-	}
-	return min(i, len(args)), payloads
-}
-
-func skipWrapperFlags(args []decodedArg, start int, valueFlags map[string]bool, skipAssignments bool) int {
-	i := start
-	for i < len(args) {
-		tok := args[i].posix
-		if tok == "--" {
-			i++
-			break
-		}
-		if tok == "-" {
-			i++
-			continue
-		}
-		if strings.HasPrefix(tok, "--") {
-			if valueFlags[tok] {
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
-			consumed := false
-			for k := 1; k < len(tok); k++ {
-				short := "-" + string(tok[k])
-				if valueFlags[short] {
-					if k == len(tok)-1 {
-						i += 2
-					} else {
-						i++
-					}
-					consumed = true
-					break
-				}
-			}
-			if !consumed {
-				i++
-			}
-			continue
-		}
-		if skipAssignments && (isEnvAssignment(args[i].raw) || isEnvAssignment(tok)) {
-			i++
-			continue
-		}
-		break
-	}
-	return min(i, len(args))
-}
-
-func skipCommandFlags(args []decodedArg, start int) (int, bool) {
-	i := start
-	for i < len(args) {
-		tok := args[i].posix
-		if tok == "--" {
-			return i + 1, false
-		}
-		if !strings.HasPrefix(tok, "-") || len(tok) == 1 {
-			break
-		}
-		if strings.ContainsAny(tok[1:], "vV") {
-			return i, true
-		}
-		i++
-	}
-	return min(i, len(args)), false
-}
-
-func isMKFSCommand(base string) bool {
-	return base == "mkfs" || strings.HasPrefix(base, "mkfs.") || strings.HasPrefix(base, "newfs_")
-}
-
-func isDashCFlag(tok string) bool {
-	if !strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "--") || len(tok) < 2 {
-		return false
-	}
-	return strings.ContainsRune(tok[1:], 'c')
-}
-
-func checkRMArgs(args []decodedArg) error {
-	var hasRecursive, hasForce, endOfFlags bool
-	var targets []decodedArg
-
-	for _, a := range args {
-		arg := a.posix
-		if !endOfFlags {
-			if arg == "--" {
-				endOfFlags = true
-				continue
-			}
-			if arg == "--no-preserve-root" {
-				return fmt.Errorf("%w: rm with --no-preserve-root", ErrBlockedCommand)
-			}
-			if arg == "--recursive" {
-				hasRecursive = true
-				continue
-			}
-			if arg == "--force" {
-				hasForce = true
-				continue
-			}
-			if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-				if strings.ContainsAny(arg[1:], "rR") {
-					hasRecursive = true
-				}
-				if strings.ContainsRune(arg[1:], 'f') {
-					hasForce = true
-				}
-				continue
-			}
-		}
-		targets = append(targets, a)
-	}
-
-	if hasRecursive && hasForce {
-		for _, target := range targets {
-			if isCatastrophicRMTarget(target.posix) {
-				return fmt.Errorf("%w: recursive forced rm targeting %q", ErrBlockedCommand, target.posix)
-			}
-			for _, cand := range target.rmTargets {
-				if isCatastrophicRMTarget(cand) {
-					return fmt.Errorf("%w: recursive forced rm targeting %q", ErrBlockedCommand, cand)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func isCatastrophicRMTarget(target string) bool {
-	trimmed := strings.TrimSpace(target)
-	if trimmed == "" {
-		return false
-	}
-
-	for _, homePrefix := range []string{"~", "$HOME", "${HOME}"} {
-		if trimmed == homePrefix {
-			return true
-		}
-		if strings.HasPrefix(trimmed, homePrefix+"/") {
-			if isNormalizedRootOrWildcard(trimmed[len(homePrefix):]) {
-				return true
-			}
-		}
-	}
-
-	if strings.HasPrefix(trimmed, "/") {
-		return isNormalizedRootOrWildcard(trimmed)
-	}
-	return false
-}
-
-func isNormalizedRootOrWildcard(p string) bool {
-	cleaned := path.Clean(p)
-	return cleaned == "/" || cleaned == "/*" || cleaned == "/**" || cleaned == "/.*"
-}
-
-func checkDDArgs(args []decodedArg) error {
-	for _, a := range args {
-		arg := a.posix
-		if len(arg) >= 3 && strings.EqualFold(arg[:3], "of=") {
-			target := strings.TrimSpace(arg[3:])
-			cleaned := path.Clean(strings.ToLower(target))
-			if strings.HasPrefix(cleaned, "/dev/") && !safeDDSinks[cleaned] {
-				return fmt.Errorf("%w: dd writing directly to device %q", ErrBlockedCommand, target)
-			}
-		}
-	}
-	return nil
-}
-
-func checkDiskutilArgs(args []decodedArg) error {
-	for _, a := range args {
-		arg := strings.ToLower(a.posix)
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		if strings.HasPrefix(arg, "erase") || strings.HasPrefix(arg, "partition") || strings.HasPrefix(arg, "zero") {
-			return fmt.Errorf("%w: destructive diskutil operation %q", ErrBlockedCommand, arg)
-		}
-		break
-	}
-	return nil
-}
-
-func checkPSRemoveArgs(args []decodedArg) error {
-	var hasRecurse, hasForce bool
-	var targets []string
-
-	for _, a := range args {
-		arg := unquoteWindowsArg(a.win)
-		lower := strings.ToLower(arg)
-		switch lower {
-		case "-recurse", "-recurse:$true":
-			hasRecurse = true
-			continue
-		case "-force", "-force:$true":
-			hasForce = true
-			continue
-		}
-		if strings.HasPrefix(lower, "-path:") {
-			if val := unquoteWindowsArg(arg[len("-path:"):]); val != "" {
-				targets = append(targets, val)
-			}
-			continue
-		}
-		if strings.HasPrefix(lower, "-literalpath:") {
-			if val := unquoteWindowsArg(arg[len("-literalpath:"):]); val != "" {
-				targets = append(targets, val)
-			}
-			continue
-		}
-		if strings.HasPrefix(lower, "-") {
-			continue
-		}
-		targets = append(targets, arg)
-	}
-
-	if hasRecurse && hasForce {
-		for _, target := range targets {
-			if isCatastrophicPSRemoveTarget(target) {
-				return fmt.Errorf("%w: recursive forced Remove-Item targeting %q", ErrBlockedCommand, target)
-			}
-		}
-	}
-	return nil
-}
-
-func isCatastrophicPSRemoveTarget(target string) bool {
-	s := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(target), `\`, "/"))
-	if s == "" {
-		return false
-	}
-	for _, homePrefix := range []string{"~", "$home", "${home}", "$env:userprofile"} {
-		if s == homePrefix {
-			return true
-		}
-		if strings.HasPrefix(s, homePrefix+"/") {
-			if isNormalizedRootOrWildcard(s[len(homePrefix):]) {
-				return true
-			}
-		}
-	}
-	if len(s) >= 2 && s[0] >= 'a' && s[0] <= 'z' && s[1] == ':' {
-		rest := s[2:]
-		if rest == "" || (strings.HasPrefix(rest, "/") && isNormalizedRootOrWildcard(rest)) {
-			return true
-		}
-		return false
-	}
-	if strings.HasPrefix(s, "/") {
-		return isNormalizedRootOrWildcard(s)
-	}
-	return false
-}
-
-func checkCmdRDArgs(args []decodedArg) error {
-	var hasS, hasQ bool
-	var targets []string
-
-	for _, a := range args {
-		arg := unquoteWindowsArg(a.win)
-		lower := strings.ToLower(arg)
-		if sFlag, qFlag, ok := parseCmdRDSwitches(lower); ok {
-			if sFlag {
-				hasS = true
-			}
-			if qFlag {
-				hasQ = true
-			}
-			continue
-		}
-		targets = append(targets, arg)
-	}
-
-	if hasS && hasQ {
-		for _, target := range targets {
-			if isCatastrophicCmdRDTarget(target) {
-				return fmt.Errorf("%w: recursive quiet rd/rmdir targeting %q", ErrBlockedCommand, target)
-			}
-		}
-	}
-	return nil
-}
-
-// parseCmdRDSwitches parses standalone or glued cmd.exe rd/rmdir switches
-// (such as "/s", "/q", "/s/q", "/q/s").
-func parseCmdRDSwitches(lower string) (hasS, hasQ, ok bool) {
-	if !strings.HasPrefix(lower, "/") || len(lower) < 2 {
-		return false, false, false
-	}
-	parts := strings.Split(lower[1:], "/")
-	for _, p := range parts {
-		switch p {
-		case "s":
-			hasS = true
-		case "q":
-			hasQ = true
-		default:
-			return false, false, false
-		}
-	}
-	return hasS, hasQ, true
-}
-
-func isCatastrophicCmdRDTarget(target string) bool {
-	s := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(target), `\`, "/"))
-	if s == "" {
-		return false
-	}
-	if len(s) >= 2 && s[0] >= 'a' && s[0] <= 'z' && s[1] == ':' {
-		s = s[2:]
-	}
-	if !strings.HasPrefix(s, "/") {
-		return false
-	}
-	cleaned := path.Clean(s)
-	return cleaned == "/" || cleaned == "/*" || cleaned == "/windows" || cleaned == "/windows/system32"
-}
-
-func checkFormatArgs(args []decodedArg) error {
-	for _, a := range args {
-		arg := unquoteWindowsArg(a.win)
-		if len(arg) >= 2 && isASCIIAlpha(arg[0]) && arg[1] == ':' {
-			return fmt.Errorf("%w: drive format command targeting %q", ErrBlockedCommand, arg)
-		}
-	}
-	return nil
 }
 
 func argExecutableBasename(a decodedArg) string {
@@ -997,10 +415,7 @@ func isASCIIAlpha(b byte) bool {
 func ScrubEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
-		key := entry
-		if idx := strings.IndexByte(entry, '='); idx >= 0 {
-			key = entry[:idx]
-		}
+		key, _, _ := strings.Cut(entry, "=")
 		if isServerInternalEnvKey(key) {
 			continue
 		}

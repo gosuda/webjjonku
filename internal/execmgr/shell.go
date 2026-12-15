@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -88,10 +89,8 @@ func NormalizeShellName(raw string) (string, error) {
 
 	// Reject any path traversal segment before extracting basename.
 	unified := strings.ReplaceAll(trimmed, `\`, "/")
-	for _, seg := range strings.Split(unified, "/") {
-		if seg == ".." {
-			return "", fmt.Errorf("%w: %q contains path traversal", ErrUnsupportedShell, raw)
-		}
+	if slices.Contains(strings.Split(unified, "/"), "..") {
+		return "", fmt.Errorf("%w: %q contains path traversal", ErrUnsupportedShell, raw)
 	}
 
 	base := trimmed
@@ -205,14 +204,7 @@ func defaultShellCandidates() []string {
 
 func appendUnique(dst []string, items ...string) []string {
 	for _, item := range items {
-		seen := false
-		for _, existing := range dst {
-			if existing == item {
-				seen = true
-				break
-			}
-		}
-		if !seen {
+		if !slices.Contains(dst, item) {
 			dst = append(dst, item)
 		}
 	}
@@ -224,50 +216,37 @@ func lookupAllowedShell(name string) (string, bool) {
 		return p, true
 	}
 	if runtime.GOOS == "windows" {
-		if p, err := exec.LookPath(name + ".exe"); err == nil {
-			return p, true
-		}
-		if name == "cmd" {
-			if sysRoot := strings.TrimSpace(os.Getenv("SystemRoot")); sysRoot != "" {
-				candidate := filepath.Join(sysRoot, "System32", "cmd.exe")
-				if isExecutableFile(candidate) {
-					return candidate, true
-				}
-			}
-			return "cmd.exe", true
-		}
-		return "", false
+		return lookupWindowsShell(name)
 	}
-
-	// Safe Unix absolute fallbacks for standard POSIX shells when PATH is minimal.
+	var candidates []string
 	switch name {
 	case "sh":
-		if isExecutableFile("/bin/sh") {
-			return "/bin/sh", true
-		}
+		candidates = []string{"/bin/sh"}
 	case "bash":
-		for _, cand := range []string{"/bin/bash", "/usr/bin/bash"} {
-			if isExecutableFile(cand) {
-				return cand, true
-			}
-		}
+		candidates = []string{"/bin/bash", "/usr/bin/bash"}
 	case "zsh":
-		for _, cand := range []string{"/bin/zsh", "/usr/bin/zsh"} {
-			if isExecutableFile(cand) {
-				return cand, true
-			}
+		candidates = []string{"/bin/zsh", "/usr/bin/zsh"}
+	}
+	for _, candidate := range candidates {
+		if _, err := exec.LookPath(candidate); err == nil {
+			return candidate, true
 		}
 	}
 	return "", false
 }
 
-func isExecutableFile(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return false
+func lookupWindowsShell(name string) (string, bool) {
+	if p, err := exec.LookPath(name + ".exe"); err == nil {
+		return p, true
 	}
-	if runtime.GOOS == "windows" {
-		return true
+	if name != "cmd" {
+		return "", false
 	}
-	return info.Mode().Perm()&0o111 != 0
+	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if filepath.IsAbs(sysRoot) {
+		if p, err := exec.LookPath(filepath.Join(sysRoot, "System32", "cmd.exe")); err == nil {
+			return p, true
+		}
+	}
+	return "cmd.exe", true
 }

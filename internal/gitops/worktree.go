@@ -28,7 +28,7 @@ func CreateDetachedWorktree(ctx context.Context, repoDir, destDir string) (strin
 	}
 	absDest, err := filepath.Abs(cleanDest)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidPath, err)
+		return "", fmt.Errorf("%w: %w", ErrInvalidPath, err)
 	}
 	absDest = StripWindowsVerbatimPrefix(absDest)
 

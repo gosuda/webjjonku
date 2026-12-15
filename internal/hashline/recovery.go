@@ -260,66 +260,104 @@ func validateUniformOffset(anchorLines []int, lineMap map[int]int) (int, error) 
 // neighbor must map with the same offset.
 // Duplicate anchor run (any line occurs > 1 time in old or current): ALL existing
 // neighbors must map with the same offset.
-func validateAdjacentContext(anchorLines []int, offset int, lineMap map[int]int, staleLines, currentLines []string) error {
-	staleFreq := make(map[string]int, len(staleLines))
-	for _, l := range staleLines {
-		staleFreq[l]++
-	}
-	currFreq := make(map[string]int, len(currentLines))
-	for _, l := range currentLines {
-		currFreq[l]++
-	}
+type anchorRun struct{ start, end int }
 
-	type run struct{ start, end int }
-	var runs []run
-	cur := run{start: anchorLines[0], end: anchorLines[0]}
+func lineFreq(lines []string) map[string]int {
+	freq := make(map[string]int, len(lines))
+	for _, l := range lines {
+		freq[l]++
+	}
+	return freq
+}
+
+func anchorRuns(anchorLines []int) []anchorRun {
+	var runs []anchorRun
+	cur := anchorRun{start: anchorLines[0], end: anchorLines[0]}
 	for _, a := range anchorLines[1:] {
 		if a == cur.end+1 {
 			cur.end = a
 		} else {
 			runs = append(runs, cur)
-			cur = run{start: a, end: a}
+			cur = anchorRun{start: a, end: a}
 		}
 	}
-	runs = append(runs, cur)
+	return append(runs, cur)
+}
 
-	for _, r := range runs {
-		hasBefore := r.start > 1
-		hasAfter := r.end < len(staleLines)
-		if !hasBefore && !hasAfter {
-			continue
-		}
+func neighborMaps(lineMap map[int]int, line, offset int) bool {
+	m, ok := lineMap[line]
+	return ok && m-line == offset
+}
 
-		beforeOK := false
-		if hasBefore {
-			if m, ok := lineMap[r.start-1]; ok && m-(r.start-1) == offset {
-				beforeOK = true
-			}
-		}
-		afterOK := false
-		if hasAfter {
-			if m, ok := lineMap[r.end+1]; ok && m-(r.end+1) == offset {
-				afterOK = true
-			}
-		}
+type adjacentContext struct {
+	offset     int
+	lineMap    map[int]int
+	staleLines []string
+	staleFreq  map[string]int
+	currFreq   map[string]int
+}
 
-		allUnique := true
-		for ln := r.start; ln <= r.end; ln++ {
-			txt := staleLines[ln-1]
-			if staleFreq[txt] != 1 || currFreq[txt] != 1 {
-				allUnique = false
-				break
-			}
-		}
+type runNeighbors struct {
+	hasBefore bool
+	hasAfter  bool
+	beforeOK  bool
+	afterOK   bool
+	unique    bool
+}
 
-		if allUnique {
-			if !beforeOK && !afterOK {
-				return fmt.Errorf("guard 1 (adjacent context mismatch): neither neighbor of unique anchor run %d..%d maps with offset %+d", r.start, r.end, offset)
-			}
-		} else {
-			if (hasBefore && !beforeOK) || (hasAfter && !afterOK) {
-				return fmt.Errorf("guard 1 (adjacent context mismatch): duplicate anchor run %d..%d requires all existing neighbors to map with offset %+d", r.start, r.end, offset)
-			}
+func isUniqueRun(r anchorRun, ctx adjacentContext) bool {
+	for ln := r.start; ln <= r.end; ln++ {
+		txt := ctx.staleLines[ln-1]
+		if ctx.staleFreq[txt] != 1 || ctx.currFreq[txt] != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+func runNeighborsFor(r anchorRun, ctx adjacentContext) runNeighbors {
+	hasBefore := r.start > 1
+	hasAfter := r.end < len(ctx.staleLines)
+	unique := false
+	if hasBefore || hasAfter {
+		unique = isUniqueRun(r, ctx)
+	}
+	return runNeighbors{
+		hasBefore: hasBefore,
+		hasAfter:  hasAfter,
+		beforeOK:  hasBefore && neighborMaps(ctx.lineMap, r.start-1, ctx.offset),
+		afterOK:   hasAfter && neighborMaps(ctx.lineMap, r.end+1, ctx.offset),
+		unique:    unique,
+	}
+}
+
+func uniqueRunFails(n runNeighbors) bool {
+	return n.unique && !n.beforeOK && !n.afterOK
+}
+
+func duplicateRunFails(n runNeighbors) bool {
+	return !n.unique && ((n.hasBefore && !n.beforeOK) || (n.hasAfter && !n.afterOK))
+}
+
+func checkAnchorRun(r anchorRun, ctx adjacentContext) error {
+	n := runNeighborsFor(r, ctx)
+	if !n.hasBefore && !n.hasAfter {
+		return nil
+	}
+	if uniqueRunFails(n) {
+		return fmt.Errorf("guard 1 (adjacent context mismatch): neither neighbor of unique anchor run %d..%d maps with offset %+d", r.start, r.end, ctx.offset)
+	}
+	if duplicateRunFails(n) {
+		return fmt.Errorf("guard 1 (adjacent context mismatch): duplicate anchor run %d..%d requires all existing neighbors to map with offset %+d", r.start, r.end, ctx.offset)
+	}
+	return nil
+}
+
+func validateAdjacentContext(anchorLines []int, offset int, lineMap map[int]int, staleLines, currentLines []string) error {
+	ctx := adjacentContext{offset: offset, lineMap: lineMap, staleLines: staleLines, staleFreq: lineFreq(staleLines), currFreq: lineFreq(currentLines)}
+	for _, r := range anchorRuns(anchorLines) {
+		if err := checkAnchorRun(r, ctx); err != nil {
+			return err
 		}
 	}
 	return nil

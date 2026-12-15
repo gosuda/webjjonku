@@ -59,7 +59,7 @@ func ResolveConfigDir(customConfigDir, profile string) (string, error) {
 func findProfileFile(startDir string) (profile, filePath string, found bool, err error) {
 	dir, err := filepath.Abs(startDir)
 	if err != nil {
-		return "", "", false, nil
+		return "", "", false, err
 	}
 	for range 64 {
 		candidate := filepath.Join(dir, ProfileFileName)

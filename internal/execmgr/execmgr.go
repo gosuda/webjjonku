@@ -878,22 +878,37 @@ func sanitizeArtifactPrefix(prefix string) string {
 	if strings.Contains(prefix, "..") {
 		return defaultArtifactPrefix
 	}
-	var b strings.Builder
-	for i := 0; i < len(prefix); i++ {
-		c := prefix[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if isAlphaNum || c == '.' || c == '_' || c == '-' {
-			b.WriteByte(c)
-		}
-	}
-	cleaned := strings.Trim(b.String(), ".")
-	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.Contains(cleaned, "..") {
-		return defaultArtifactPrefix
-	}
-	if len(cleaned) > maxArtifactPrefixBytes {
+	cleaned := strings.Trim(filterPrefixBytes(prefix), ".")
+	if !usablePrefix(cleaned) {
 		return defaultArtifactPrefix
 	}
 	return cleaned
+}
+
+func filterPrefixBytes(prefix string) string {
+	var b strings.Builder
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		if isPrefixByte(c) {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isPrefixByte(c byte) bool {
+	return isAlnumByte(c) || c == '.' || c == '_' || c == '-'
+}
+
+func isAlnumByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func usablePrefix(cleaned string) bool {
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.Contains(cleaned, "..") {
+		return false
+	}
+	return len(cleaned) <= maxArtifactPrefixBytes
 }
 
 func summarizeOutput(text string) string {

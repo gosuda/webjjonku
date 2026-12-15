@@ -207,7 +207,7 @@ func Push(ctx context.Context, repoDir, remote, branch string) (string, error) {
 	if branch == "" {
 		symRes, err := runGit(ctx, dir, gitRunOpts{}, "symbolic-ref", "--short", "HEAD")
 		if err != nil {
-			return "", fmt.Errorf("%w: %v", ErrDetachedHead, err)
+			return "", fmt.Errorf("%w: %w", ErrDetachedHead, err)
 		}
 		branch = strings.TrimRight(symRes.stdout, "\r\n")
 	}
@@ -346,7 +346,18 @@ func EffectiveIdentity(ctx context.Context, repoDir string) (name, email string)
 	if len(baseEnv) == 0 {
 		baseEnv = os.Environ()
 	}
-	for _, kv := range baseEnv {
+	name, email = envAuthor(baseEnv)
+	if name == "" {
+		name = gitConfigValue(ctx, dir, "user.name")
+	}
+	if email == "" {
+		email = gitConfigValue(ctx, dir, "user.email")
+	}
+	return name, email
+}
+
+func envAuthor(env []string) (name, email string) {
+	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
@@ -362,17 +373,15 @@ func EffectiveIdentity(ctx context.Context, repoDir string) (name, email string)
 			}
 		}
 	}
-	if name == "" {
-		if res, err := runGit(ctx, dir, gitRunOpts{}, "config", "--get", "user.name"); err == nil {
-			name = strings.TrimSpace(res.stdout)
-		}
-	}
-	if email == "" {
-		if res, err := runGit(ctx, dir, gitRunOpts{}, "config", "--get", "user.email"); err == nil {
-			email = strings.TrimSpace(res.stdout)
-		}
-	}
 	return name, email
+}
+
+func gitConfigValue(ctx context.Context, dir, key string) string {
+	res, err := runGit(ctx, dir, gitRunOpts{}, "config", "--get", key)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(res.stdout)
 }
 
 func buildGitEnv(ctx context.Context, extra []string) []string {
@@ -416,7 +425,7 @@ func validateRepoDir(repoDir string) (string, error) {
 	}
 	abs, err := filepath.Abs(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidPath, err)
+		return "", fmt.Errorf("%w: %w", ErrInvalidPath, err)
 	}
 	info, err := os.Stat(abs)
 	if err != nil {
@@ -437,11 +446,6 @@ func validateRepoPath(absRepoDir, rawPath string) (string, error) {
 		return "", fmt.Errorf("%w: empty path", ErrInvalidPath)
 	}
 
-	canonRepo := absRepoDir
-	if resolved, err := filepath.EvalSymlinks(absRepoDir); err == nil {
-		canonRepo = StripWindowsVerbatimPrefix(resolved)
-	}
-
 	var candidate string
 	if filepath.IsAbs(p) {
 		candidate = filepath.Clean(p)
@@ -449,21 +453,12 @@ func validateRepoPath(absRepoDir, rawPath string) (string, error) {
 		candidate = filepath.Join(absRepoDir, p)
 	}
 
-	rel, err := filepath.Rel(absRepoDir, candidate)
-	if err != nil || isEscapingRel(rel) {
-		// Also check against canonical repo path when repoDir or candidate traverses a symlink
-		// (e.g. macOS /var -> /private/var).
-		if canonRel, canonErr := filepath.Rel(canonRepo, candidate); canonErr == nil && !isEscapingRel(canonRel) {
-			rel = canonRel
-			candidate = filepath.Join(canonRepo, rel)
-		} else if resolvedCand, ok := resolvePathWithExistingAncestor(candidate); ok {
-			if canonRel, canonErr := filepath.Rel(canonRepo, resolvedCand); canonErr == nil && !isEscapingRel(canonRel) {
-				rel = canonRel
-				candidate = resolvedCand
-			} else {
-				return "", fmt.Errorf("%w: %q escapes repository root", ErrInvalidPath, rawPath)
-			}
-		} else {
+	canonRepo := canonicalRepo(absRepoDir)
+	rel, ok := withinRepo(absRepoDir, candidate)
+	if !ok {
+		var resolved bool
+		rel, candidate, resolved = resolveWithinRepo(canonRepo, candidate)
+		if !resolved {
 			return "", fmt.Errorf("%w: %q escapes repository root", ErrInvalidPath, rawPath)
 		}
 	}
@@ -472,25 +467,55 @@ func validateRepoPath(absRepoDir, rawPath string) (string, error) {
 		return ".", nil
 	}
 
-	// Ensure existing ancestor directories do not escape repo root via symlinks.
-	parent := filepath.Dir(candidate)
-	for {
-		if resolvedParent, statErr := filepath.EvalSymlinks(parent); statErr == nil {
-			resolvedParent = StripWindowsVerbatimPrefix(resolvedParent)
-			parentRel, relErr := filepath.Rel(canonRepo, resolvedParent)
-			if relErr != nil || isEscapingRel(parentRel) {
-				return "", fmt.Errorf("%w: %q traverses symlink outside repository root", ErrInvalidPath, rawPath)
-			}
-			break
-		}
-		next := filepath.Dir(parent)
-		if next == parent {
-			break
-		}
-		parent = next
+	if err := checkParentWithinRepo(canonRepo, candidate, rawPath); err != nil {
+		return "", err
 	}
 
 	return filepath.ToSlash(rel), nil
+}
+
+func canonicalRepo(absRepoDir string) string {
+	if resolved, err := filepath.EvalSymlinks(absRepoDir); err == nil {
+		return StripWindowsVerbatimPrefix(resolved)
+	}
+	return absRepoDir
+}
+
+func withinRepo(root, candidate string) (string, bool) {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil || isEscapingRel(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+func resolveWithinRepo(canonRepo, candidate string) (string, string, bool) {
+	if rel, ok := withinRepo(canonRepo, candidate); ok {
+		return rel, filepath.Join(canonRepo, rel), true
+	}
+	if resolved, ok := resolvePathWithExistingAncestor(candidate); ok {
+		if rel, ok := withinRepo(canonRepo, resolved); ok {
+			return rel, resolved, true
+		}
+	}
+	return "", "", false
+}
+
+func checkParentWithinRepo(canonRepo, candidate, rawPath string) error {
+	parent := filepath.Dir(candidate)
+	for {
+		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+			resolvedParent = StripWindowsVerbatimPrefix(resolvedParent)
+			if _, ok := withinRepo(canonRepo, resolvedParent); !ok {
+				return fmt.Errorf("%w: %q traverses symlink outside repository root", ErrInvalidPath, rawPath)
+			}
+			return nil
+		}
+		if filepath.Dir(parent) == parent {
+			return nil
+		}
+		parent = filepath.Dir(parent)
+	}
 }
 
 func isEscapingRel(rel string) bool {

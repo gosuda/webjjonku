@@ -1,12 +1,13 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -48,172 +49,209 @@ func (e *Engine) Glob(ctx context.Context, req GlobRequest) (GlobResult, error) 
 	if err := ctx.Err(); err != nil {
 		return GlobResult{}, err
 	}
-	pattern := strings.TrimSpace(req.Pattern)
-	if pattern == "" {
-		return GlobResult{}, errors.New("glob pattern is required")
+	pattern, err := globPattern(req.Pattern)
+	if err != nil {
+		return GlobResult{}, err
 	}
-	pattern = strings.ReplaceAll(pattern, "\\", "/")
-	if !doublestar.ValidatePattern(pattern) {
-		return GlobResult{}, fmt.Errorf("invalid glob pattern %q", req.Pattern)
-	}
-
 	if e.workspace == nil {
 		return GlobResult{}, ErrNoWorkspace
 	}
+	rootAbs, baseAbs, relPath, err := e.globBaseDir(ctx, req.Path)
+	if err != nil {
+		return GlobResult{}, err
+	}
+	maxResults := req.MaxResults
+	if maxResults <= 0 {
+		maxResults = DefaultGlobMaxResults
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = e.globTimeout
+	}
+	walkCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	baseRel := cleanRelSlash(relPath)
+	w := &globWalk{
+		pattern: pattern,
+		matcher: newGitignoreMatcher(rootAbs, explicitDefaultsInPattern(pattern, relPath)),
+		baseRel: baseRel,
+	}
+	contexts := globContexts{parent: ctx, walk: walkCtx}
+	if err := w.walkDir(contexts, baseAbs, globRels{root: baseRel}); err != nil {
+		return GlobResult{}, err
+	}
+	return w.result(rootAbs, baseAbs, maxResults, timeout), nil
+}
 
-	baseTarget := req.Path
+func globPattern(raw string) (string, error) {
+	pattern := strings.TrimSpace(raw)
+	if pattern == "" {
+		return "", errors.New("glob pattern is required")
+	}
+	pattern = strings.ReplaceAll(pattern, "\\", "/")
+	if !doublestar.ValidatePattern(pattern) {
+		return "", fmt.Errorf("invalid glob pattern %q", raw)
+	}
+	return pattern, nil
+}
+
+func (e *Engine) globBaseDir(ctx context.Context, target string) (string, string, string, error) {
+	baseTarget := target
 	if strings.TrimSpace(baseTarget) == "" {
 		baseTarget = "."
 	}
 	resolved, err := e.workspace.ResolvePathFor(chatctx.FromContext(ctx), baseTarget)
 	if err != nil {
-		return GlobResult{}, err
+		return "", "", "", err
 	}
 	if !resolved.Exists {
-		return GlobResult{}, fmt.Errorf("glob path %q: %w", baseTarget, os.ErrNotExist)
+		return "", "", "", fmt.Errorf("glob path %q: %w", baseTarget, os.ErrNotExist)
 	}
 	info, err := os.Stat(resolved.AbsPath)
 	if err != nil {
-		return GlobResult{}, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
+		return "", "", "", fmt.Errorf("stat %q: %w", resolved.RelPath, err)
 	}
 	if !info.IsDir() {
-		return GlobResult{}, fmt.Errorf("%q: %w", resolved.RelPath, ErrNotDirectory)
+		return "", "", "", fmt.Errorf("%q: %w", resolved.RelPath, ErrNotDirectory)
 	}
+	return resolved.Root, resolved.AbsPath, resolved.RelPath, nil
+}
 
-	maxResults := req.MaxResults
-	if maxResults <= 0 {
-		maxResults = DefaultGlobMaxResults
+type globWalk struct {
+	pattern string
+	matcher *gitignoreMatcher
+	baseRel string
+	matches []globMatchItem
+	partial bool
+}
+
+type globContexts struct {
+	parent context.Context
+	walk   context.Context
+}
+
+type globRels struct {
+	root string
+	base string
+}
+
+func globStop(contexts globContexts) (bool, error) {
+	err := contexts.walk.Err()
+	if err == nil {
+		return false, nil
 	}
-
-	timeout := req.Timeout
-	if timeout <= 0 {
-		timeout = e.globTimeout
+	if errors.Is(err, context.DeadlineExceeded) && contexts.parent.Err() == nil {
+		return true, nil
 	}
+	return false, err
+}
 
-	walkCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	allowDefaults := explicitDefaultsInPattern(pattern, resolved.RelPath)
-	matcher := newGitignoreMatcher(resolved.Root, allowDefaults)
-
-	baseRel := cleanRelSlash(resolved.RelPath)
-
-	var matches []globMatchItem
-	partial := false
-
-	var walkDir func(dirAbs, relFromRoot, relFromBase string) error
-	walkDir = func(dirAbs, relFromRoot, relFromBase string) error {
-		if err := walkCtx.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-				partial = true
-				return nil
-			}
-			return err
-		}
-
-		entries, err := os.ReadDir(dirAbs)
-		if err != nil {
-			return nil
-		}
-		for _, entry := range entries {
-			if err := walkCtx.Err(); err != nil {
-				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					partial = true
-					return nil
-				}
-				return err
-			}
-
-			name := entry.Name()
-			if isSpecialFile(entry.Type()) {
-				continue
-			}
-
-			childRootRel := name
-			if relFromRoot != "" {
-				childRootRel = relFromRoot + "/" + name
-			}
-			childBaseRel := name
-			if relFromBase != "" {
-				childBaseRel = relFromBase + "/" + name
-			}
-
-			isDir := entry.IsDir()
-			if matcher.IsIgnoredUnderRoot(childRootRel, baseRel, isDir) {
-				continue
-			}
-
-			fullPath := filepath.Join(dirAbs, name)
-			if isDir {
-				if err := walkDir(fullPath, childRootRel, childBaseRel); err != nil {
-					return err
-				}
-				if partial {
-					return nil
-				}
-				continue
-			}
-
-			if ok, merr := doublestar.Match(pattern, childBaseRel); merr == nil && ok {
-				fi, serr := entry.Info()
-				if serr != nil || isSpecialFile(fi.Mode()) {
-					continue
-				}
-				matches = append(matches, globMatchItem{
-					relPath:       childRootRel,
-					mtimeUnixNano: fi.ModTime().UnixNano(),
-				})
-			}
-		}
+func (w *globWalk) walkDir(contexts globContexts, dirAbs string, rels globRels) error {
+	timedOut, err := globStop(contexts)
+	if err != nil {
+		return err
+	}
+	if timedOut {
+		w.partial = true
 		return nil
 	}
-
-	if err := walkDir(resolved.AbsPath, baseRel, ""); err != nil {
-		return GlobResult{}, err
-	}
-
-	// Sort by mtime descending, tie-break by normalized path ascending.
-	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].mtimeUnixNano != matches[j].mtimeUnixNano {
-			return matches[i].mtimeUnixNano > matches[j].mtimeUnixNano
+	for _, entry := range listReadableDirEntries(dirAbs) {
+		stop, err := w.visitEntry(contexts, dirAbs, rels, entry)
+		if err != nil {
+			return err
 		}
-		return matches[i].relPath < matches[j].relPath
-	})
-
-	total := len(matches)
-	elided := 0
-	if len(matches) > maxResults {
-		elided = len(matches) - maxResults
-		matches = matches[:maxResults]
+		if stop {
+			return nil
+		}
 	}
+	return nil
+}
 
-	paths := make([]string, len(matches))
-	for i, m := range matches {
+func (w *globWalk) visitEntry(contexts globContexts, dirAbs string, rels globRels, entry os.DirEntry) (bool, error) {
+	timedOut, err := globStop(contexts)
+	if err != nil {
+		return false, err
+	}
+	if timedOut {
+		w.partial = true
+		return true, nil
+	}
+	name := entry.Name()
+	if isSpecialFile(entry.Type()) {
+		return false, nil
+	}
+	childRootRel := childRelSlash(rels.root, name)
+	childBaseRel := childRelSlash(rels.base, name)
+	isDir := entry.IsDir()
+	if w.matcher.IsIgnoredUnderRoot(childRootRel, w.baseRel, isDir) {
+		return false, nil
+	}
+	if isDir {
+		child := globRels{root: childRootRel, base: childBaseRel}
+		if err := w.walkDir(contexts, filepath.Join(dirAbs, name), child); err != nil {
+			return false, err
+		}
+		return w.partial, nil
+	}
+	w.addMatch(entry, childRootRel, childBaseRel)
+	return false, nil
+}
+
+func (w *globWalk) addMatch(entry os.DirEntry, rootRel, baseRel string) {
+	ok, err := doublestar.Match(w.pattern, baseRel)
+	if err != nil || !ok {
+		return
+	}
+	fi, err := entry.Info()
+	if err != nil || isSpecialFile(fi.Mode()) {
+		return
+	}
+	w.matches = append(w.matches, globMatchItem{
+		relPath:       rootRel,
+		mtimeUnixNano: fi.ModTime().UnixNano(),
+	})
+}
+
+func (w *globWalk) result(rootAbs, baseAbs string, maxResults int, timeout time.Duration) GlobResult {
+	slices.SortFunc(w.matches, func(a, b globMatchItem) int {
+		return cmp.Or(
+			cmp.Compare(b.mtimeUnixNano, a.mtimeUnixNano),
+			cmp.Compare(a.relPath, b.relPath),
+		)
+	})
+	total := len(w.matches)
+	elided := 0
+	if len(w.matches) > maxResults {
+		elided = len(w.matches) - maxResults
+		w.matches = w.matches[:maxResults]
+	}
+	paths := make([]string, len(w.matches))
+	for i, m := range w.matches {
 		paths[i] = m.relPath
 	}
-
 	out := FormatGroupedPaths(paths)
 	if elided > 0 {
-		if out != "" {
-			out += "\n"
-		}
-		out += fmt.Sprintf("[...%d more matches omitted...]", elided)
+		out = appendGlobLine(out, fmt.Sprintf("[...%d more matches omitted...]", elided))
 	}
-	if partial {
-		if out != "" {
-			out += "\n"
-		}
-		out += fmt.Sprintf("[Partial results: search timed out after %s; more matches may exist]", formatTimeoutLabel(timeout))
+	if w.partial {
+		notice := fmt.Sprintf("[Partial results: search timed out after %s; more matches may exist]", formatTimeoutLabel(timeout))
+		out = appendGlobLine(out, notice)
 	}
-
 	return GlobResult{
 		Output:  out,
-		RootAbs: resolved.Root,
-		BaseAbs: resolved.AbsPath,
+		RootAbs: rootAbs,
+		BaseAbs: baseAbs,
 		Matches: paths,
 		Total:   total,
-		Partial: partial,
-	}, nil
+		Partial: w.partial,
+	}
+}
+
+func appendGlobLine(out, line string) string {
+	if out != "" {
+		out += "\n"
+	}
+	return out + line
 }
 
 func formatTimeoutLabel(d time.Duration) string {

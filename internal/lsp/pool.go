@@ -213,34 +213,44 @@ func (p *Pool) Close() error {
 func ResolveProjectRoot(absPath, workspaceRoot string) string {
 	ws := strings.TrimSpace(workspaceRoot)
 	if ws != "" {
-		if a, err := filepath.Abs(ws); err == nil {
-			ws = filepath.Clean(a)
-		}
+		ws = cleanAbsolute(ws)
 	}
 	target := strings.TrimSpace(absPath)
 	if target == "" {
 		return ws
 	}
-	if a, err := filepath.Abs(target); err == nil {
-		target = filepath.Clean(a)
+	target = cleanAbsolute(target)
+	if ws != "" && isOutsideRoot(ws, target) {
+		return ws
 	}
-	if ws != "" {
-		rel, err := filepath.Rel(ws, target)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return ws
-		}
-	}
-
 	markers := projectMarkersForExt(strings.ToLower(filepath.Ext(target)))
 	if len(markers) == 0 {
 		return ws
 	}
+	if dir, found := findMarkerRoot(target, ws, markers); found {
+		return dir
+	}
+	return ws
+}
 
+func cleanAbsolute(path string) string {
+	if a, err := filepath.Abs(path); err == nil {
+		return filepath.Clean(a)
+	}
+	return path
+}
+
+func isOutsideRoot(ws, target string) bool {
+	rel, err := filepath.Rel(ws, target)
+	return err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func findMarkerRoot(target, ws string, markers []string) (string, bool) {
 	dir := filepath.Dir(target)
 	for {
 		for _, m := range markers {
 			if _, err := os.Stat(filepath.Join(dir, m)); err == nil {
-				return dir
+				return dir, true
 			}
 		}
 		if ws != "" && dir == ws {
@@ -252,7 +262,7 @@ func ResolveProjectRoot(absPath, workspaceRoot string) string {
 		}
 		dir = parent
 	}
-	return ws
+	return "", false
 }
 
 func projectMarkersForExt(ext string) []string {
@@ -332,13 +342,13 @@ func (p *Pool) Execute(ctx context.Context, root string, req Request) (Response,
 	case "symbols":
 		return p.execSymbols(ctx, root, absPath, content, req)
 	case "definition":
-		return p.execLocations(ctx, root, absPath, content, req, "textDocument/definition", action)
+		return p.execLocations(ctx, root, absPath, content, req, locationCall{method: "textDocument/definition", action: action})
 	case "type_definition":
-		return p.execLocations(ctx, root, absPath, content, req, "textDocument/typeDefinition", action)
+		return p.execLocations(ctx, root, absPath, content, req, locationCall{method: "textDocument/typeDefinition", action: action})
 	case "implementation":
-		return p.execLocations(ctx, root, absPath, content, req, "textDocument/implementation", action)
+		return p.execLocations(ctx, root, absPath, content, req, locationCall{method: "textDocument/implementation", action: action})
 	case "references":
-		return p.execLocations(ctx, root, absPath, content, req, "textDocument/references", action)
+		return p.execLocations(ctx, root, absPath, content, req, locationCall{method: "textDocument/references", action: action})
 	case "hover":
 		return p.execHover(ctx, root, absPath, content, req)
 	case "rename":
@@ -418,27 +428,32 @@ func (p *Pool) query(ctx context.Context, c *client, method string, params any) 
 	return raw, err
 }
 
-func (p *Pool) execLocations(ctx context.Context, root, absPath, content string, req Request, method, action string) (Response, error) {
+type locationCall struct {
+	method string
+	action string
+}
+
+func (p *Pool) execLocations(ctx context.Context, root, absPath, content string, req Request, call locationCall) (Response, error) {
 	pos, err := resolveRequestPosition(absPath, content, req, true)
 	if err != nil {
 		return Response{}, err
 	}
 	c, uri := p.syncForRequest(ctx, root, absPath, content)
 	if c == nil {
-		return degradedResponse(action, absPath, root), nil
+		return degradedResponse(call.action, absPath, root), nil
 	}
 
 	params := map[string]any{
 		"textDocument": map[string]any{"uri": uri},
 		"position":     pos,
 	}
-	if action == "references" {
+	if call.action == "references" {
 		params["context"] = map[string]any{"includeDeclaration": true}
 	}
 
-	raw, err := p.query(ctx, c, method, params)
+	raw, err := p.query(ctx, c, call.method, params)
 	if err != nil {
-		return Response{}, fmt.Errorf("lsp %s: %w", action, err)
+		return Response{}, fmt.Errorf("lsp %s: %w", call.action, err)
 	}
 
 	locs := decodeLocations(raw, root)
@@ -446,9 +461,9 @@ func (p *Pool) execLocations(ctx context.Context, root, absPath, content string,
 		locs = locs[:req.Limit]
 	}
 	return Response{
-		Action:    action,
+		Action:    call.action,
 		Server:    c.spec.Name,
-		Text:      formatLocationsText(action, locs),
+		Text:      formatLocationsText(call.action, locs),
 		Locations: locs,
 	}, nil
 }
@@ -703,72 +718,108 @@ func (p *Pool) getOrStartForWorkspace(ctx context.Context, workspaceRoot string)
 	return nil
 }
 
+type startClaim struct {
+	done     chan struct{}
+	existing *client
+	wait     chan struct{}
+	closed   bool
+}
+
+func (p *Pool) fastClient(key serverKey) (*client, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return nil, true
+	}
+	if existing, ok := p.clients[key]; ok && existing.isAlive() {
+		return existing, true
+	}
+	return nil, false
+}
+
+func (p *Pool) claimStart(key serverKey) startClaim {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return startClaim{closed: true}
+	}
+	if existing, ok := p.clients[key]; ok {
+		if existing.isAlive() {
+			return startClaim{existing: existing}
+		}
+		delete(p.clients, key)
+	}
+	if done, ok := p.starting[key]; ok {
+		return startClaim{wait: done}
+	}
+	done := make(chan struct{})
+	p.starting[key] = done
+	return startClaim{done: done}
+}
+
+func (p *Pool) launchClient(ctx context.Context, spec ServerSpec, key serverKey) *client {
+	bin, args, found := resolveSpecBinary(spec, p.lookPath)
+	if !found {
+		return nil
+	}
+	var baseEnv []string
+	if p.envResolver != nil {
+		baseEnv = p.envResolver(key.root)
+	}
+	c, err := startClient(ctx, startOptions{
+		spec:       spec,
+		rootDir:    key.root,
+		binary:     bin,
+		args:       args,
+		reqTimeout: p.reqTimeout,
+		baseEnv:    baseEnv,
+	})
+	if err != nil {
+		return nil
+	}
+	return c
+}
+
+func (p *Pool) finishStart(key serverKey, done chan struct{}, started *client) *client {
+	p.mu.Lock()
+	delete(p.starting, key)
+	close(done)
+	if started == nil {
+		p.mu.Unlock()
+		return nil
+	}
+	if p.closed {
+		p.mu.Unlock()
+		_ = started.Close()
+		return nil
+	}
+	p.clients[key] = started
+	p.mu.Unlock()
+	return started
+}
+
 func (p *Pool) getOrStart(ctx context.Context, spec ServerSpec, projectRoot string) *client {
 	key := serverKey{name: spec.Name, root: filepath.Clean(projectRoot)}
-
 	for {
-		p.mu.RLock()
-		if p.closed {
-			p.mu.RUnlock()
+		if c, done := p.fastClient(key); done {
+			return c
+		}
+		claim := p.claimStart(key)
+		if claim.closed {
 			return nil
 		}
-		if existing, ok := p.clients[key]; ok && existing.isAlive() {
-			p.mu.RUnlock()
-			return existing
+		if claim.existing != nil {
+			return claim.existing
 		}
-		p.mu.RUnlock()
-
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			return nil
-		}
-		if existing, ok := p.clients[key]; ok {
-			if existing.isAlive() {
-				p.mu.Unlock()
-				return existing
-			}
-			delete(p.clients, key)
-		}
-		if done, ok := p.starting[key]; ok {
-			p.mu.Unlock()
+		if claim.wait != nil {
 			select {
-			case <-done:
+			case <-claim.wait:
 				continue
 			case <-ctx.Done():
 				return nil
 			}
 		}
-		done := make(chan struct{})
-		p.starting[key] = done
-		p.mu.Unlock()
-
-		bin, args, found := resolveSpecBinary(spec, p.lookPath)
-		var started *client
-		if found {
-			var baseEnv []string
-			if p.envResolver != nil {
-				baseEnv = p.envResolver(key.root)
-			}
-			c, err := startClient(ctx, spec, key.root, bin, args, p.reqTimeout, baseEnv)
-			if err == nil {
-				started = c
-			}
-		}
-
-		p.mu.Lock()
-		delete(p.starting, key)
-		close(done)
-		if started != nil {
-			if p.closed {
-				p.mu.Unlock()
-				_ = started.Close()
-				return nil
-			}
-			p.clients[key] = started
-		}
-		p.mu.Unlock()
-		return started
+		return p.finishStart(key, claim.done, p.launchClient(ctx, spec, key))
 	}
 }
 

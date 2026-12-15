@@ -157,7 +157,7 @@ func TestAuditRotation(t *testing.T) {
 	}
 	defer func() { _ = logger.Close() }()
 
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		logger.Record(Event{
 			CallID:   fmt.Sprintf("rot-%02d", i),
 			Category: "tool",
@@ -194,6 +194,10 @@ func TestAuditRotation(t *testing.T) {
 				t.Fatalf("invalid JSON line in %q: %v", p, jerr)
 			}
 			lineCount++
+		}
+		if err := sc.Err(); err != nil {
+			_ = f.Close()
+			t.Fatalf("scan %q: %v", p, err)
 		}
 		_ = f.Close()
 		if lineCount == 0 {
@@ -260,11 +264,17 @@ func TestAuditNonBlockingSSESlowConsumerDropOldest(t *testing.T) {
 	}
 
 	var got []string
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
 	for len(got) < 2 {
 		select {
 		case ev := <-ch:
 			got = append(got, ev.CallID)
-		case <-time.After(time.Second):
+			if !timer.Stop() {
+				<-timer.C
+			}
+			timer.Reset(time.Second)
+		case <-timer.C:
 			t.Fatalf("timed out reading buffered SSE events; got %v", got)
 		}
 	}
@@ -337,11 +347,11 @@ func TestAuditConcurrentRace(t *testing.T) {
 
 	var wg sync.WaitGroup
 	// Concurrent writers.
-	for w := 0; w < 6; w++ {
+	for w := range 6 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < 40; i++ {
+			for i := range 40 {
 				logger.Record(Event{
 					CallID:   fmt.Sprintf("w%d-%d", id, i),
 					Category: "tool",
@@ -355,13 +365,11 @@ func TestAuditConcurrentRace(t *testing.T) {
 	}
 
 	// Concurrent subscribers + readers.
-	for s := 0; s < 4; s++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 4 {
+		wg.Go(func() {
 			ch, unsub := logger.Subscribe()
 			defer unsub()
-			for i := 0; i < 20; i++ {
+			for range 20 {
 				_ = logger.Recent(10)
 				select {
 				case _, ok := <-ch:
@@ -371,7 +379,7 @@ func TestAuditConcurrentRace(t *testing.T) {
 				default:
 				}
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

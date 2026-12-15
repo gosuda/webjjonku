@@ -17,7 +17,7 @@ import (
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
-func setupTestEngine(t *testing.T, opts ...Option) (string, *Engine, *hashline.EditStore, *artifact.Store, *loopguard.Guard) {
+func setupTestEngine(t *testing.T, opts ...Option) (string, *Engine, *hashline.EditStore, *artifact.Store) {
 	t.Helper()
 	root := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
@@ -33,7 +33,7 @@ func setupTestEngine(t *testing.T, opts ...Option) (string, *Engine, *hashline.E
 	artStore := artifact.NewStore(root)
 	guard := loopguard.NewGuard()
 	eng := NewEngine(ws, edits, artStore, guard, opts...)
-	return root, eng, edits, artStore, guard
+	return root, eng, edits, artStore
 }
 
 func writeTestFile(t *testing.T, root, rel, content string) string {
@@ -50,7 +50,7 @@ func writeTestFile(t *testing.T, root, rel, content string) string {
 
 func TestReadFilePaddingAndRawMode(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 
 	var lines []string
 	for i := 1; i <= 20; i++ {
@@ -89,7 +89,7 @@ func TestReadFilePaddingAndRawMode(t *testing.T) {
 
 func TestReadFileRetryWithoutLeadingContextWhenBudgetExhausted(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 
 	hugeLine1 := strings.Repeat("A", 400)
 	content := strings.Join([]string{
@@ -118,7 +118,7 @@ func TestReadFileRetryWithoutLeadingContextWhenBudgetExhausted(t *testing.T) {
 }
 
 func TestReadLargeUntaggedFileSelectors(t *testing.T) {
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 	handle, err := eng.workspace.OpenRoot(root)
 	if err != nil {
 		t.Fatal(err)
@@ -140,12 +140,28 @@ func TestReadLargeUntaggedFileSelectors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, err := eng.readLargeUntaggedFile(t.Context(), handle, resolved, info, sel, true, true, maxBytes, "")
+		res, err := eng.readLargeUntaggedFile(fileRead{
+			ctx:         t.Context(),
+			rootHandle:  handle,
+			resolved:    resolved,
+			info:        info,
+			sel:         sel,
+			force:       true,
+			deferCommit: true,
+			maxBytes:    maxBytes,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return res
 	}
+
+	t.Run("tail after truncation to empty", func(t *testing.T) {
+		got := read(t, "", ":-2", DefaultReadMaxBytes)
+		if got.TotalLines != 0 || got.Truncated || got.Output != strings.TrimSuffix(header, "\n") {
+			t.Fatalf("empty tail must contain only the file header, got %+v", got)
+		}
+	})
 
 	const text = "\ufeffone\r\ntwo\nthree\nfour\nfive\nsix\n끝"
 	for _, tc := range []struct {
@@ -213,9 +229,8 @@ func TestReadLargeUntaggedFileSelectors(t *testing.T) {
 	})
 }
 
-func TestReadFileFoldingGoJSAndPythonAndNoProseFold(t *testing.T) {
-	t.Parallel()
-	root, eng, edits, _, _ := setupTestEngine(t)
+func checkFoldedGo(t *testing.T, root string, eng *Engine, edits *hashline.EditStore) {
+	t.Helper()
 	ctx := context.Background()
 
 	// 1. Build a 130-line Go file with 4 functions of ~25 lines each.
@@ -264,6 +279,11 @@ func TestReadFileFoldingGoJSAndPythonAndNoProseFold(t *testing.T) {
 	if !errors.Is(applyErr, hashline.ErrUnseenLines) {
 		t.Errorf("editing elided interior line %d error = %v, want ErrUnseenLines", interiorLine, applyErr)
 	}
+}
+
+func checkFoldedJS(t *testing.T, root string, eng *Engine, edits *hashline.EditStore) {
+	t.Helper()
+	ctx := context.Background()
 
 	// 2. Build a 120-line JavaScript file and verify folding + unseen interior lines.
 	var jsBuf strings.Builder
@@ -289,6 +309,11 @@ func TestReadFileFoldingGoJSAndPythonAndNoProseFold(t *testing.T) {
 	if _, isSeen := jsSnap.SeenLines[105]; isSeen {
 		t.Errorf("expected interior JS line 105 to remain unseen")
 	}
+}
+
+func checkFoldedPython(t *testing.T, root string, eng *Engine, edits *hashline.EditStore) {
+	t.Helper()
+	ctx := context.Background()
 
 	// 3. Build a 120-line Python file and verify non-brace folding emits ellipsis and keeps interior unseen.
 	var pyBuf strings.Builder
@@ -317,6 +342,11 @@ func TestReadFileFoldingGoJSAndPythonAndNoProseFold(t *testing.T) {
 	if _, isSeen := pySnap.SeenLines[105]; isSeen {
 		t.Errorf("expected interior Python line 105 to remain unseen")
 	}
+}
+
+func checkProseNotFolded(t *testing.T, root string, eng *Engine) {
+	t.Helper()
+	ctx := context.Background()
 
 	// 4. Prose files (.md and .txt) with 120+ lines MUST NOT be folded.
 	var mdBuf strings.Builder
@@ -342,9 +372,50 @@ func TestReadFileFoldingGoJSAndPythonAndNoProseFold(t *testing.T) {
 	}
 }
 
+func TestUnterminatedBlockKeepsCommentLinesVisible(t *testing.T) {
+	t.Parallel()
+	root, eng, edits, _ := setupTestEngine(t)
+
+	for _, name := range []string{"partial.js", "partial.ts"} {
+		path := writeTestFile(t, root, name, strings.Repeat("let n = 1;\n", 93)+"/*\n"+strings.Repeat("// still in the block\n", 6))
+		res, err := eng.ReadFile(t.Context(), ReadRequest{Path: name})
+		if err != nil {
+			t.Fatalf("%s: ReadFile: %v", name, err)
+		}
+		if res.Folded {
+			t.Fatalf("%s: expected unterminated block file NOT to be folded, got Folded=true:\n%s", name, res.Output)
+		}
+		if !strings.Contains(res.Output, "100:// still in the block") {
+			t.Fatalf("%s: expected visible line 100 (\"100:// still in the block\") in unfolded output:\n%s", name, res.Output)
+		}
+		snap, ok := edits.ByHash(path, res.Tag)
+		if !ok {
+			t.Fatalf("%s: expected snapshot in EditStore for %s#%s", name, path, res.Tag)
+		}
+		for ln := 95; ln <= 100; ln++ {
+			if _, seen := snap.SeenLines[ln]; snap.SeenLines != nil && !seen {
+				t.Errorf("%s: visible line %d was not marked seen", name, ln)
+			}
+		}
+	}
+}
+
+func TestReadFileFoldingGoJSAndPythonAndNoProseFold(t *testing.T) {
+	t.Parallel()
+	root, eng, edits, _ := setupTestEngine(t)
+
+	checkFoldedGo(t, root, eng, edits)
+
+	checkFoldedJS(t, root, eng, edits)
+
+	checkFoldedPython(t, root, eng, edits)
+
+	checkProseNotFolded(t, root, eng)
+}
+
 func TestReadFileUniqueSuffixRecovery(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 	ctx := context.Background()
 
 	writeTestFile(t, root, ".gitignore", "ignored_dir/\n")
@@ -381,13 +452,9 @@ func TestReadFileUniqueSuffixRecovery(t *testing.T) {
 	}
 }
 
-func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
-	t.Parallel()
-	root, eng, _, artStore, _ := setupTestEngine(t)
+func checkBinaryDirRejected(t *testing.T, eng *Engine) {
+	t.Helper()
 	ctx := context.Background()
-
-	writeTestFile(t, root, "hello.go", "package main\nfunc main() {}\n")
-	writeTestFile(t, root, "bin.dat", "ELF\x00\x01\x02binary")
 
 	// Binary NUL rejection.
 	if _, err := eng.ReadFile(ctx, ReadRequest{Path: "bin.dat"}); !errors.Is(err, ErrBinaryFile) {
@@ -398,6 +465,11 @@ func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
 	if _, err := eng.ReadFile(ctx, ReadRequest{Path: "."}); !errors.Is(err, ErrIsDirectory) {
 		t.Errorf("directory read error = %v, want ErrIsDirectory", err)
 	}
+}
+
+func primeReadCache(t *testing.T, eng *Engine) ReadResult {
+	t.Helper()
+	ctx := context.Background()
 
 	// First read misses cache.
 	r1, err := eng.ReadFile(ctx, ReadRequest{Path: "hello.go"})
@@ -425,6 +497,12 @@ func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
 	if !strings.Contains(r2.Output, "force=true") {
 		t.Errorf("cache hit stub should mention force=true: %q", r2.Output)
 	}
+	return r1
+}
+
+func checkForcedRead(t *testing.T, eng *Engine) {
+	t.Helper()
+	ctx := context.Background()
 
 	// Force=true bypasses cache and re-emits file bytes.
 	r3, err := eng.ReadFile(ctx, ReadRequest{Path: "hello.go", Force: true})
@@ -434,6 +512,11 @@ func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
 	if r3.FromCache || !strings.Contains(r3.Output, "2:func main() {}") {
 		t.Errorf("forced read should bypass cache and re-emit bytes, got FromCache=%v out=%q", r3.FromCache, r3.Output)
 	}
+}
+
+func checkModifiedRead(t *testing.T, root string, eng *Engine, firstTag string) {
+	t.Helper()
+	ctx := context.Background()
 
 	// Modifying file content on disk must miss duplicate-read cache and return new tag.
 	writeTestFile(t, root, "hello.go", "package main\nfunc main() { println(\"updated\") }\n")
@@ -444,12 +527,17 @@ func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
 	if r4.FromCache {
 		t.Errorf("modified file must miss duplicate-read cache")
 	}
-	if r4.Tag == r1.Tag {
+	if r4.Tag == firstTag {
 		t.Errorf("expected updated tag after file change, still got %q", r4.Tag)
 	}
 	if !strings.Contains(r4.Output, "updated") {
 		t.Errorf("expected updated content in output:\n%s", r4.Output)
 	}
+}
+
+func checkArtifactRange(t *testing.T, eng *Engine, artStore *artifact.Store) {
+	t.Helper()
+	ctx := context.Background()
 
 	// Artifact URI read with range selector.
 	ref, err := artStore.Spill("sess1", []byte("alpha\nbeta\ngamma\ndelta\nepsilon\n"))
@@ -468,6 +556,24 @@ func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
 	}
 }
 
+func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
+	t.Parallel()
+	root, eng, _, artStore := setupTestEngine(t)
+
+	writeTestFile(t, root, "hello.go", "package main\nfunc main() {}\n")
+	writeTestFile(t, root, "bin.dat", "ELF\x00\x01\x02binary")
+
+	checkBinaryDirRejected(t, eng)
+
+	r1 := primeReadCache(t, eng)
+
+	checkForcedRead(t, eng)
+
+	checkModifiedRead(t, root, eng, r1.Tag)
+
+	checkArtifactRange(t, eng, artStore)
+}
+
 // Property: For any positive MaxBytes <= headerBytes + 1 across raw, bare, single-range,
 // multi-range, folded, and artifact reads, ReadFile MUST mark Truncated=true, omit body
 // lines instead of dumping the full file, emit the truncation marker, and keep file lines
@@ -476,8 +582,7 @@ func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
 // Fault: budgetBytes := maxBytes - headerBytes - 1 becoming <= 0 disables budget checks
 // and emits the entire file with Truncated=false.
 func TestReadFileTightByteBudgetNeverDumpsWholeFile(t *testing.T) {
-	t.Parallel()
-	root, eng, edits, artStore, _ := setupTestEngine(t)
+	root, eng, edits, artStore := setupTestEngine(t)
 	ctx := context.Background()
 
 	// Create a >600-byte plain file.
@@ -563,7 +668,7 @@ func TestReadFileTightByteBudgetNeverDumpsWholeFile(t *testing.T) {
 
 func TestReadFileRawModeEnforcesLayer1ColumnCap(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 
 	// 560 Hangul runes = 1680 bytes on a single line (> 768B Layer-1 column cap).
 	longHangul := strings.Repeat("가", 560)

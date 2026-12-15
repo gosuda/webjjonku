@@ -62,97 +62,110 @@ var minimalValidWebP = []byte{
 	0x07, 0x00,
 }
 
-func TestResizeImageFormatsAndScaling(t *testing.T) {
-	t.Parallel()
-
-	// 1. Landscape PNG downscale 800x400 with maxDim=400 -> 400x200.
-	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, makeTestImage(800, 400)); err != nil {
+func pngData(t *testing.T, w, h int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, makeTestImage(w, h)); err != nil {
 		t.Fatalf("encode png: %v", err)
 	}
-	resPNG, err := ResizeImage(pngBuf.Bytes(), 400)
-	if err != nil {
-		t.Fatalf("ResizeImage(png) error: %v", err)
-	}
-	if resPNG.MIMEType != "image/png" || !resPNG.Resized || resPNG.Width != 400 || resPNG.Height != 200 {
-		t.Fatalf("PNG result = %+v, want 400x200 image/png resized=true", resPNG)
-	}
-	if resPNG.OriginalWidth != 800 || resPNG.OriginalHeight != 400 || resPNG.OriginalFormat != "png" {
-		t.Fatalf("PNG original metadata = %+v", resPNG)
-	}
-	if decoded, err := png.Decode(bytes.NewReader(resPNG.Data)); err != nil || decoded.Bounds().Dx() != 400 || decoded.Bounds().Dy() != 200 {
-		t.Fatalf("decoded resized PNG mismatch: err=%v", err)
-	}
+	return buf.Bytes()
+}
 
-	// 1b. Default maxDim=0 uses DefaultMaxImageDim (1536): 1600x400 -> 1536x384.
-	var wideBuf bytes.Buffer
-	if err := png.Encode(&wideBuf, makeTestImage(1600, 400)); err != nil {
-		t.Fatalf("encode wide png: %v", err)
-	}
-	resDefault, err := ResizeImage(wideBuf.Bytes(), 0)
-	if err != nil {
-		t.Fatalf("ResizeImage(default maxDim) error: %v", err)
-	}
-	if !resDefault.Resized || resDefault.Width != DefaultMaxImageDim || resDefault.Height != 384 {
-		t.Fatalf("default maxDim result = %+v, want 1536x384 resized=true", resDefault)
-	}
-
-	// 2. Portrait JPEG downscale 400x800 with maxDim=400 -> 200x400.
-	var jpgBuf bytes.Buffer
-	if err := jpeg.Encode(&jpgBuf, makeTestImage(400, 800), &jpeg.Options{Quality: 80}); err != nil {
+func jpegData(t *testing.T, w, h int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, makeTestImage(w, h), &jpeg.Options{Quality: 80}); err != nil {
 		t.Fatalf("encode jpeg: %v", err)
 	}
-	resJPG, err := ResizeImage(jpgBuf.Bytes(), 400)
-	if err != nil {
-		t.Fatalf("ResizeImage(jpeg) error: %v", err)
-	}
-	if resJPG.MIMEType != "image/jpeg" || !resJPG.Resized || resJPG.Width != 200 || resJPG.Height != 400 {
-		t.Fatalf("JPEG result = %+v, want 200x400 image/jpeg resized=true", resJPG)
-	}
-	if decoded, err := jpeg.Decode(bytes.NewReader(resJPG.Data)); err != nil || decoded.Bounds().Dx() != 200 || decoded.Bounds().Dy() != 400 {
-		t.Fatalf("decoded resized JPEG mismatch: err=%v", err)
-	}
+	return buf.Bytes()
+}
 
-	// 3. Small PNG below default maxDim (1536) is not resized.
-	var smallBuf bytes.Buffer
-	if err := png.Encode(&smallBuf, makeTestImage(320, 200)); err != nil {
-		t.Fatalf("encode small png: %v", err)
-	}
-	resSmall, err := ResizeImage(smallBuf.Bytes(), 0)
-	if err != nil {
-		t.Fatalf("ResizeImage(small) error: %v", err)
-	}
-	if resSmall.Resized || resSmall.Width != 320 || resSmall.Height != 200 || resSmall.MIMEType != "image/png" {
-		t.Fatalf("small PNG result = %+v", resSmall)
-	}
-
-	// 4. GIF converts to PNG output.
-	var gifBuf bytes.Buffer
-	if err := gif.Encode(&gifBuf, makeTestImage(200, 100), nil); err != nil {
+func gifData(t *testing.T, w, h int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := gif.Encode(&buf, makeTestImage(w, h), nil); err != nil {
 		t.Fatalf("encode gif: %v", err)
 	}
-	resGIF, err := ResizeImage(gifBuf.Bytes(), 1536)
-	if err != nil {
-		t.Fatalf("ResizeImage(gif) error: %v", err)
-	}
-	if resGIF.MIMEType != "image/png" || resGIF.OriginalFormat != "gif" || resGIF.Width != 200 || resGIF.Height != 100 {
-		t.Fatalf("GIF result = %+v, want image/png from gif", resGIF)
-	}
-	if _, err := png.Decode(bytes.NewReader(resGIF.Data)); err != nil {
-		t.Fatalf("GIF->PNG output failed decode: %v", err)
-	}
+	return buf.Bytes()
+}
 
-	// 5. WebP decodes cleanly via golang.org/x/image/webp and outputs PNG.
-	resWebP, err := ResizeImage(minimalValidWebP, 1536)
+func resizeMust(t *testing.T, data []byte, maxDim int) *ResizedImage {
+	t.Helper()
+	res, err := ResizeImage(data, maxDim)
 	if err != nil {
-		t.Fatalf("ResizeImage(webp) error: %v", err)
+		t.Fatalf("ResizeImage error: %v", err)
 	}
-	if resWebP.MIMEType != "image/png" || resWebP.OriginalFormat != "webp" || resWebP.Width != 1 || resWebP.Height != 1 {
-		t.Fatalf("WebP result = %+v, want 1x1 image/png from webp", resWebP)
+	return res
+}
+
+func checkBounds(t *testing.T, img image.Image, want image.Point) {
+	t.Helper()
+	if got := img.Bounds().Size(); got != want {
+		t.Fatalf("decoded bounds = %v, want %v", got, want)
 	}
-	if _, err := png.Decode(bytes.NewReader(resWebP.Data)); err != nil {
-		t.Fatalf("WebP->PNG output failed decode: %v", err)
+}
+
+func checkPNGDownscale(t *testing.T) {
+	res := resizeMust(t, pngData(t, 800, 400), 400)
+	if res.MIMEType != "image/png" || !res.Resized || res.Width != 400 || res.Height != 200 {
+		t.Fatalf("PNG result = %+v, want 400x200 image/png resized=true", res)
 	}
+	if res.OriginalWidth != 800 || res.OriginalHeight != 400 || res.OriginalFormat != "png" {
+		t.Fatalf("PNG original metadata = %+v", res)
+	}
+	checkBounds(t, decodePNG(t, res.Data), image.Pt(400, 200))
+}
+
+func checkPNGDefaultDim(t *testing.T) {
+	res := resizeMust(t, pngData(t, 1600, 400), 0)
+	if !res.Resized || res.Width != DefaultMaxImageDim || res.Height != 384 {
+		t.Fatalf("default maxDim result = %+v, want 1536x384 resized=true", res)
+	}
+}
+
+func checkJPEGDownscale(t *testing.T) {
+	res := resizeMust(t, jpegData(t, 400, 800), 400)
+	if res.MIMEType != "image/jpeg" || !res.Resized || res.Width != 200 || res.Height != 400 {
+		t.Fatalf("JPEG result = %+v, want 200x400 image/jpeg resized=true", res)
+	}
+	decoded, err := jpeg.Decode(bytes.NewReader(res.Data))
+	if err != nil {
+		t.Fatalf("decoded resized JPEG mismatch: err=%v", err)
+	}
+	checkBounds(t, decoded, image.Pt(200, 400))
+}
+
+func checkSmallPNG(t *testing.T) {
+	res := resizeMust(t, pngData(t, 320, 200), 0)
+	if res.Resized || res.Width != 320 || res.Height != 200 || res.MIMEType != "image/png" {
+		t.Fatalf("small PNG result = %+v", res)
+	}
+}
+
+func checkGIFToPNG(t *testing.T) {
+	res := resizeMust(t, gifData(t, 200, 100), 1536)
+	if res.MIMEType != "image/png" || res.OriginalFormat != "gif" || res.Width != 200 || res.Height != 100 {
+		t.Fatalf("GIF result = %+v, want image/png from gif", res)
+	}
+	decodePNG(t, res.Data)
+}
+
+func checkWebPToPNG(t *testing.T) {
+	res := resizeMust(t, minimalValidWebP, 1536)
+	if res.MIMEType != "image/png" || res.OriginalFormat != "webp" || res.Width != 1 || res.Height != 1 {
+		t.Fatalf("WebP result = %+v, want 1x1 image/png from webp", res)
+	}
+	decodePNG(t, res.Data)
+}
+
+func TestResizeImageFormatsAndScaling(t *testing.T) {
+	t.Parallel()
+	checkPNGDownscale(t)
+	checkPNGDefaultDim(t)
+	checkJPEGDownscale(t)
+	checkSmallPNG(t)
+	checkGIFToPNG(t)
+	checkWebPToPNG(t)
 }
 
 func TestResizeImageGuardsAndDecompressionBombs(t *testing.T) {

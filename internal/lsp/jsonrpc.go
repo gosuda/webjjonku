@@ -105,14 +105,10 @@ func (c *rpcConn) Call(ctx context.Context, method string, params any, out any) 
 		paramsRaw = encoded
 	}
 
-	ch := make(chan rpcResult, 1)
-	c.pendingMu.Lock()
-	if c.closed {
-		c.pendingMu.Unlock()
-		return errors.New("lsp connection closed")
+	ch, err := c.addPending(id)
+	if err != nil {
+		return err
 	}
-	c.pending[id] = ch
-	c.pendingMu.Unlock()
 
 	msg := rpcMessage{
 		JSONRPC: "2.0",
@@ -125,37 +121,7 @@ func (c *rpcConn) Call(ctx context.Context, method string, params any, out any) 
 		return fmt.Errorf("send %s: %w", method, err)
 	}
 
-	select {
-	case res := <-ch:
-		if res.err != nil {
-			return res.err
-		}
-		if out != nil && len(res.raw) > 0 && string(bytes.TrimSpace(res.raw)) != "null" {
-			if err := json.Unmarshal(res.raw, out); err != nil {
-				return fmt.Errorf("decode %s result: %w", method, err)
-			}
-		}
-		return nil
-	case <-ctx.Done():
-		c.deletePending(id)
-		return ctx.Err()
-	case <-c.done:
-		select {
-		case res := <-ch:
-			if res.err != nil {
-				return res.err
-			}
-			if out != nil && len(res.raw) > 0 && string(bytes.TrimSpace(res.raw)) != "null" {
-				if err := json.Unmarshal(res.raw, out); err != nil {
-					return fmt.Errorf("decode %s result: %w", method, err)
-				}
-			}
-			return nil
-		default:
-		}
-		c.deletePending(id)
-		return errors.New("lsp connection terminated")
-	}
+	return c.awaitResult(ctx, id, ch, out, method)
 }
 
 func (c *rpcConn) Notify(method string, params any) error {
@@ -192,6 +158,49 @@ func (c *rpcConn) deletePending(id int64) {
 	c.pendingMu.Unlock()
 }
 
+func (c *rpcConn) addPending(id int64) (chan rpcResult, error) {
+	ch := make(chan rpcResult, 1)
+	c.pendingMu.Lock()
+	if c.closed {
+		c.pendingMu.Unlock()
+		return nil, errors.New("lsp connection closed")
+	}
+	c.pending[id] = ch
+	c.pendingMu.Unlock()
+	return ch, nil
+}
+
+func (c *rpcConn) awaitResult(ctx context.Context, id int64, ch chan rpcResult, out any, method string) error {
+	select {
+	case res := <-ch:
+		return decodeResult(res, out, method)
+	case <-ctx.Done():
+		c.deletePending(id)
+		return ctx.Err()
+	case <-c.done:
+		select {
+		case res := <-ch:
+			return decodeResult(res, out, method)
+		default:
+		}
+		c.deletePending(id)
+		return errors.New("lsp connection terminated")
+	}
+}
+
+func decodeResult(res rpcResult, out any, method string) error {
+	if res.err != nil {
+		return res.err
+	}
+	if out == nil || len(res.raw) == 0 || string(bytes.TrimSpace(res.raw)) == "null" {
+		return nil
+	}
+	if err := json.Unmarshal(res.raw, out); err != nil {
+		return fmt.Errorf("decode %s result: %w", method, err)
+	}
+	return nil
+}
+
 func (c *rpcConn) send(msg rpcMessage) error {
 	payload, err := json.Marshal(msg)
 	if err != nil {
@@ -210,7 +219,7 @@ func (c *rpcConn) readLoop() {
 	}()
 
 	for {
-		body, err := readFrame(c.r, maxFrameSize)
+		body, err := readFrame(c.r)
 		if err != nil {
 			return
 		}
@@ -255,9 +264,7 @@ func (c *rpcConn) handleResponse(msg rpcMessage) {
 }
 
 func (c *rpcConn) handleServerRequest(msg rpcMessage) {
-	c.handlerWG.Add(1)
-	go func() {
-		defer c.handlerWG.Done()
+	c.handlerWG.Go(func() {
 		var result any
 		var rpcErr *rpcError
 		if c.onRequest != nil {
@@ -281,7 +288,7 @@ func (c *rpcConn) handleServerRequest(msg rpcMessage) {
 			}
 		}
 		_ = c.send(reply)
-	}()
+	})
 }
 
 func (c *rpcConn) failAllPending(err error) {
@@ -323,7 +330,26 @@ func writeFrame(w io.Writer, payload []byte) error {
 	return err
 }
 
-func readFrame(r *bufio.Reader, maxBytes int) ([]byte, error) {
+func readFrame(r *bufio.Reader) ([]byte, error) {
+	contentLength, err := readFrameHeader(r)
+	if err != nil {
+		return nil, err
+	}
+
+	if contentLength < 0 {
+		return nil, errors.New("missing Content-Length header")
+	}
+	if contentLength > maxFrameSize {
+		return nil, fmt.Errorf("lsp frame size %d exceeds limit %d", contentLength, maxFrameSize)
+	}
+	body := make([]byte, contentLength)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, fmt.Errorf("read lsp frame body: %w", err)
+	}
+	return body, nil
+}
+
+func readFrameHeader(r *bufio.Reader) (int, error) {
 	contentLength := -1
 	headerCount := 0
 
@@ -331,45 +357,42 @@ func readFrame(r *bufio.Reader, maxBytes int) ([]byte, error) {
 		line, err := r.ReadString('\n')
 		if err != nil {
 			if errors.Is(err, io.EOF) && headerCount == 0 && line == "" {
-				return nil, io.EOF
+				return 0, io.EOF
 			}
-			return nil, fmt.Errorf("read lsp header: %w", err)
+			return 0, fmt.Errorf("read lsp header: %w", err)
 		}
 		trimmed := strings.TrimRight(line, "\r\n")
 		if trimmed == "" {
 			if headerCount == 0 {
 				continue
 			}
-			break
+			return contentLength, nil
 		}
 		headerCount++
 		if headerCount > maxHeaderLines {
-			return nil, errors.New("too many lsp header lines")
+			return 0, errors.New("too many lsp header lines")
 		}
-		colon := strings.IndexByte(trimmed, ':')
-		if colon <= 0 {
-			return nil, fmt.Errorf("malformed lsp header %q", trimmed)
+		next, err := parseHeaderLine(trimmed, contentLength)
+		if err != nil {
+			return 0, err
 		}
-		name := strings.ToLower(strings.TrimSpace(trimmed[:colon]))
-		val := strings.TrimSpace(trimmed[colon+1:])
-		if name == "content-length" {
-			n, parseErr := strconv.Atoi(val)
-			if parseErr != nil || n < 0 {
-				return nil, fmt.Errorf("invalid Content-Length %q", val)
-			}
-			contentLength = n
-		}
+		contentLength = next
 	}
+}
 
-	if contentLength < 0 {
-		return nil, errors.New("missing Content-Length header")
+func parseHeaderLine(line string, contentLength int) (int, error) {
+	colon := strings.IndexByte(line, ':')
+	if colon <= 0 {
+		return contentLength, fmt.Errorf("malformed lsp header %q", line)
 	}
-	if contentLength > maxBytes {
-		return nil, fmt.Errorf("lsp frame size %d exceeds limit %d", contentLength, maxBytes)
+	name := strings.ToLower(strings.TrimSpace(line[:colon]))
+	val := strings.TrimSpace(line[colon+1:])
+	if name == "content-length" {
+		n, parseErr := strconv.Atoi(val)
+		if parseErr != nil || n < 0 {
+			return contentLength, fmt.Errorf("invalid Content-Length %q", val)
+		}
+		return n, nil
 	}
-	body := make([]byte, contentLength)
-	if _, err := io.ReadFull(r, body); err != nil {
-		return nil, fmt.Errorf("read lsp frame body: %w", err)
-	}
-	return body, nil
+	return contentLength, nil
 }

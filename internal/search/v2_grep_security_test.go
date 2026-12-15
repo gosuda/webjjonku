@@ -35,7 +35,7 @@ func TestGrepFiltersSensitivePaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	defer func() { _ = ws.Close() }()
+	t.Cleanup(func() { _ = ws.Close() })
 
 	for _, tc := range []struct {
 		name string
@@ -45,6 +45,7 @@ func TestGrepFiltersSensitivePaths(t *testing.T) {
 		{name: "pure_go_re2", opts: []Option{WithForceGoGrep(true)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			eng := NewEngine(ws, hashline.NewEditStore(), artifact.NewStore(root), loopguard.NewGuard(), tc.opts...)
 			res, err := eng.Grep(context.Background(), GrepRequest{Pattern: "NEEDLE_TOKEN_999"})
 			if err != nil {

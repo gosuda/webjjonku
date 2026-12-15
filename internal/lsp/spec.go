@@ -133,41 +133,38 @@ func (s ServerSpec) MatchesFile(filePath string) bool {
 func FindProjectRoot(filePath, workspaceRoot string, markers []string) string {
 	cleanRoot := ""
 	if workspaceRoot != "" {
-		if abs, err := filepath.Abs(workspaceRoot); err == nil {
-			cleanRoot = filepath.Clean(abs)
-		} else {
-			cleanRoot = filepath.Clean(workspaceRoot)
-		}
+		cleanRoot = absOrClean(workspaceRoot)
 	}
 
 	startDir := cleanRoot
 	if filePath != "" {
-		absFile := filePath
-		if abs, err := filepath.Abs(filePath); err == nil {
-			absFile = abs
-		}
-		startDir = filepath.Dir(filepath.Clean(absFile))
+		startDir = filepath.Dir(absOrClean(filePath))
 	}
-	if startDir == "" {
-		return cleanRoot
-	}
-	if len(markers) == 0 {
-		if cleanRoot != "" {
-			return cleanRoot
+	if startDir != "" && len(markers) != 0 {
+		if dir, ok := findMarkerUpward(startDir, cleanRoot, markers); ok {
+			return dir
 		}
-		return startDir
 	}
 
+	if cleanRoot != "" {
+		return cleanRoot
+	}
+	return startDir
+}
+
+func absOrClean(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(path)
+}
+
+func findMarkerUpward(startDir, cleanRoot string, markers []string) (string, bool) {
 	limitToWorkspace := cleanRoot != "" && isPathWithinRoot(cleanRoot, startDir)
 	dir := startDir
 	for {
-		for _, marker := range markers {
-			if marker == "" {
-				continue
-			}
-			if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
-				return dir
-			}
+		if hasMarker(dir, markers) {
+			return dir, true
 		}
 		if limitToWorkspace && dir == cleanRoot {
 			break
@@ -178,11 +175,19 @@ func FindProjectRoot(filePath, workspaceRoot string, markers []string) string {
 		}
 		dir = parent
 	}
+	return "", false
+}
 
-	if cleanRoot != "" {
-		return cleanRoot
+func hasMarker(dir string, markers []string) bool {
+	for _, marker := range markers {
+		if marker == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+			return true
+		}
 	}
-	return startDir
+	return false
 }
 
 func resolveSpecBinary(spec ServerSpec, lookPath func(string) (string, error)) (string, []string, bool) {

@@ -49,22 +49,38 @@ type client struct {
 	supportsPullDiag bool
 }
 
-func startClient(
-	ctx context.Context,
-	spec ServerSpec,
-	rootDir string,
-	binary string,
-	args []string,
-	reqTimeout time.Duration,
-	baseEnv []string,
-) (*client, error) {
+type startOptions struct {
+	spec       ServerSpec
+	rootDir    string
+	binary     string
+	args       []string
+	reqTimeout time.Duration
+	baseEnv    []string
+}
+
+func startClient(ctx context.Context, opts startOptions) (*client, error) {
+	c, err := opts.startProcess()
+	if err != nil {
+		return nil, err
+	}
+	initCtx, cancel := context.WithTimeout(ctx, opts.reqTimeout)
+	defer cancel()
+	if err := c.initialize(initCtx); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (opts startOptions) startProcess() (*client, error) {
 	procCtx, procCancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(procCtx, binary, args...)
-	cmd.Dir = rootDir
+	cmd := exec.CommandContext(procCtx, opts.binary, opts.args...)
+	cmd.Dir = opts.rootDir
+	baseEnv := opts.baseEnv
 	if len(baseEnv) == 0 {
 		baseEnv = os.Environ()
 	}
-	cmd.Env = append(security.ScrubEnv(baseEnv), spec.Env...)
+	cmd.Env = append(security.ScrubEnv(baseEnv), opts.spec.Env...)
 	cmd.Stderr = io.Discard
 
 	stdin, err := cmd.StdinPipe()
@@ -86,16 +102,16 @@ func startClient(
 		_ = pr.Close()
 		_ = pw.Close()
 		procCancel()
-		return nil, fmt.Errorf("start lsp process %s: %w", spec.Name, err)
+		return nil, fmt.Errorf("start lsp process %s: %w", opts.spec.Name, err)
 	}
 	// Close the parent's write end immediately so pr sees EOF cleanly when the child exits,
 	// and cmd.Wait() never closes pr out from under readLoop.
 	_ = pw.Close()
 
 	c := &client{
-		spec:       spec,
-		rootDir:    rootDir,
-		binary:     binary,
+		spec:       opts.spec,
+		rootDir:    opts.rootDir,
+		binary:     opts.binary,
 		cmd:        cmd,
 		pg:         pg,
 		procCancel: procCancel,
@@ -111,92 +127,11 @@ func startClient(
 	}()
 
 	c.conn = newRPCConn(pr, stdin, c.handleNotification, c.handleServerRequest)
-
-	initCtx, cancel := context.WithTimeout(ctx, reqTimeout)
-	defer cancel()
-	if err := c.initialize(initCtx); err != nil {
-		_ = c.Close()
-		return nil, err
-	}
 	return c, nil
 }
 
 func (c *client) initialize(ctx context.Context) error {
-	rootURI := PathToURI(c.rootDir)
-	params := map[string]any{
-		"processId": os.Getpid(),
-		"clientInfo": map[string]any{
-			"name":    "webjjonku",
-			"version": "1.0.0",
-		},
-		"rootUri": rootURI,
-		"workspaceFolders": []map[string]any{
-			{
-				"uri":  rootURI,
-				"name": filepath.Base(c.rootDir),
-			},
-		},
-		"capabilities": map[string]any{
-			"textDocument": map[string]any{
-				"synchronization": map[string]any{
-					"didSave": true,
-				},
-				"publishDiagnostics": map[string]any{
-					"relatedInformation": true,
-					"versionSupport":     true,
-				},
-				"diagnostic": map[string]any{
-					"dynamicRegistration": false,
-				},
-				"definition": map[string]any{
-					"linkSupport": true,
-				},
-				"typeDefinition": map[string]any{
-					"linkSupport": true,
-				},
-				"implementation": map[string]any{
-					"linkSupport": true,
-				},
-				"references": map[string]any{},
-				"hover": map[string]any{
-					"contentFormat": []string{"markdown", "plaintext"},
-				},
-				"documentSymbol": map[string]any{
-					"hierarchicalDocumentSymbolSupport": true,
-				},
-				"rename": map[string]any{
-					"prepareSupport": false,
-				},
-				"codeAction": map[string]any{
-					"codeActionLiteralSupport": map[string]any{
-						"codeActionKind": map[string]any{
-							"valueSet": []string{
-								"quickfix",
-								"refactor",
-								"refactor.extract",
-								"refactor.inline",
-								"refactor.rewrite",
-								"source",
-								"source.organizeImports",
-								"source.fixAll",
-							},
-						},
-					},
-				},
-			},
-			"workspace": map[string]any{
-				"configuration":    true,
-				"workspaceFolders": true,
-				"workspaceEdit": map[string]any{
-					"documentChanges": true,
-				},
-				"symbol": map[string]any{},
-			},
-		},
-	}
-	if c.spec.InitOptions != nil {
-		params["initializationOptions"] = c.spec.InitOptions
-	}
+	params := c.initializeParams()
 
 	var initRes struct {
 		Capabilities struct {
@@ -218,6 +153,93 @@ func (c *client) initialize(ctx context.Context) error {
 		return fmt.Errorf("lsp initialized %s: %w", c.spec.Name, err)
 	}
 	return nil
+}
+
+func (c *client) initializeParams() map[string]any {
+	rootURI := PathToURI(c.rootDir)
+	params := map[string]any{
+		"processId": os.Getpid(),
+		"clientInfo": map[string]any{
+			"name":    "webjjonku",
+			"version": "1.0.0",
+		},
+		"rootUri": rootURI,
+		"workspaceFolders": []map[string]any{
+			{
+				"uri":  rootURI,
+				"name": filepath.Base(c.rootDir),
+			},
+		},
+		"capabilities": c.clientCapabilities(),
+	}
+	if c.spec.InitOptions != nil {
+		params["initializationOptions"] = c.spec.InitOptions
+	}
+	return params
+}
+
+func (c *client) clientCapabilities() map[string]any {
+	return map[string]any{
+		"textDocument": c.textDocumentCaps(),
+		"workspace": map[string]any{
+			"configuration":    true,
+			"workspaceFolders": true,
+			"workspaceEdit": map[string]any{
+				"documentChanges": true,
+			},
+			"symbol": map[string]any{},
+		},
+	}
+}
+
+func (c *client) textDocumentCaps() map[string]any {
+	return map[string]any{
+		"synchronization": map[string]any{
+			"didSave": true,
+		},
+		"publishDiagnostics": map[string]any{
+			"relatedInformation": true,
+			"versionSupport":     true,
+		},
+		"diagnostic": map[string]any{
+			"dynamicRegistration": false,
+		},
+		"definition": map[string]any{
+			"linkSupport": true,
+		},
+		"typeDefinition": map[string]any{
+			"linkSupport": true,
+		},
+		"implementation": map[string]any{
+			"linkSupport": true,
+		},
+		"references": map[string]any{},
+		"hover": map[string]any{
+			"contentFormat": []string{"markdown", "plaintext"},
+		},
+		"documentSymbol": map[string]any{
+			"hierarchicalDocumentSymbolSupport": true,
+		},
+		"rename": map[string]any{
+			"prepareSupport": false,
+		},
+		"codeAction": map[string]any{
+			"codeActionLiteralSupport": map[string]any{
+				"codeActionKind": map[string]any{
+					"valueSet": []string{
+						"quickfix",
+						"refactor",
+						"refactor.extract",
+						"refactor.inline",
+						"refactor.rewrite",
+						"source",
+						"source.organizeImports",
+						"source.fixAll",
+					},
+				},
+			},
+		},
+	}
 }
 
 func (c *client) handleNotification(method string, params json.RawMessage) {
@@ -251,14 +273,7 @@ func (c *client) handleNotification(method string, params json.RawMessage) {
 func (c *client) handleServerRequest(method string, params json.RawMessage) (any, *rpcError) {
 	switch method {
 	case "workspace/configuration":
-		var req struct {
-			Items []json.RawMessage `json:"items"`
-		}
-		if err := json.Unmarshal(params, &req); err != nil || len(req.Items) == 0 {
-			return []any{}, nil
-		}
-		out := make([]any, len(req.Items))
-		return out, nil
+		return configurationResult(params), nil
 	case "client/registerCapability",
 		"client/unregisterCapability",
 		"window/workDoneProgress/create",
@@ -269,6 +284,16 @@ func (c *client) handleServerRequest(method string, params json.RawMessage) (any
 	default:
 		return nil, nil
 	}
+}
+
+func configurationResult(params json.RawMessage) []any {
+	var req struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(params, &req); err != nil {
+		return []any{}
+	}
+	return make([]any, len(req.Items))
 }
 
 func (c *client) ensureDiagStateLocked(uri string) *diagState {
@@ -387,6 +412,16 @@ func (c *client) syncDocument(absPath, langID, content string, sendSave bool) (s
 }
 
 func (c *client) waitDiagnostics(ctx context.Context, absPath, uri string, afterSeq uint64, timeout, settle time.Duration) []Diagnostic {
+	timeout, settle = diagnosticTiming(timeout, settle)
+	if diags, ok := c.tryPullDiagnostics(ctx, absPath, uri, timeout); ok {
+		return diags
+	}
+	waiter := c.registerDiagWaiter(uri, afterSeq, timeout, settle)
+	defer c.removeDiagWaiter(uri, waiter.ch)
+	return c.awaitDiagnostics(ctx, uri, waiter)
+}
+
+func diagnosticTiming(timeout, settle time.Duration) (time.Duration, time.Duration) {
 	if timeout <= 0 {
 		timeout = defaultDiagnosticTimeout
 	}
@@ -396,89 +431,86 @@ func (c *client) waitDiagnostics(ctx context.Context, absPath, uri string, after
 	if settle > timeout {
 		settle = timeout
 	}
+	return timeout, settle
+}
 
+func (c *client) tryPullDiagnostics(ctx context.Context, absPath, uri string, timeout time.Duration) ([]Diagnostic, bool) {
 	c.mu.Lock()
 	pull := c.supportsPullDiag
 	c.mu.Unlock()
-
-	if pull {
-		pullCtx, cancel := context.WithTimeout(ctx, timeout)
-		var report pullDiagnosticReport
-		err := c.conn.Call(pullCtx, "textDocument/diagnostic", map[string]any{
-			"textDocument": map[string]any{"uri": uri},
-		}, &report)
-		cancel()
-		if err == nil {
-			if report.Kind == "full" {
-				diags := convertWireDiagnostics(absPath, c.rootDir, report.Items)
-				c.mu.Lock()
-				st := c.ensureDiagStateLocked(uri)
-				st.diags = diags
-				st.seq++
-				c.mu.Unlock()
-				return cloneDiagnostics(diags)
-			}
-			if report.Kind == "unchanged" {
-				return c.cachedDiagnostics(uri)
-			}
-		}
+	if !pull {
+		return nil, false
 	}
+	pullCtx, cancel := context.WithTimeout(ctx, timeout)
+	var report pullDiagnosticReport
+	err := c.conn.Call(pullCtx, "textDocument/diagnostic", map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+	}, &report)
+	cancel()
+	if err != nil {
+		return nil, false
+	}
+	if report.Kind == "full" {
+		diags := convertWireDiagnostics(absPath, c.rootDir, report.Items)
+		c.mu.Lock()
+		st := c.ensureDiagStateLocked(uri)
+		st.diags = diags
+		st.seq++
+		c.mu.Unlock()
+		return cloneDiagnostics(diags), true
+	}
+	if report.Kind == "unchanged" {
+		return c.cachedDiagnostics(uri), true
+	}
+	return nil, false
+}
 
+type diagWaiter struct {
+	ch       chan struct{}
+	updated  bool
+	afterSeq uint64
+	timeout  time.Duration
+	settle   time.Duration
+}
+
+func (c *client) registerDiagWaiter(uri string, afterSeq uint64, timeout, settle time.Duration) diagWaiter {
 	notifyCh := make(chan struct{}, 1)
 	c.mu.Lock()
 	st := c.ensureDiagStateLocked(uri)
 	st.waiters[notifyCh] = struct{}{}
 	updated := st.seq > afterSeq
 	c.mu.Unlock()
+	return diagWaiter{ch: notifyCh, updated: updated, afterSeq: afterSeq, timeout: timeout, settle: settle}
+}
 
-	defer func() {
-		c.mu.Lock()
-		if cur, ok := c.diags[uri]; ok {
-			delete(cur.waiters, notifyCh)
-		}
-		c.mu.Unlock()
-	}()
+func (c *client) removeDiagWaiter(uri string, ch chan struct{}) {
+	c.mu.Lock()
+	if cur, ok := c.diags[uri]; ok {
+		delete(cur.waiters, ch)
+	}
+	c.mu.Unlock()
+}
 
-	deadlineTimer := time.NewTimer(timeout)
+func (c *client) awaitDiagnostics(ctx context.Context, uri string, waiter diagWaiter) []Diagnostic {
+	deadlineTimer := time.NewTimer(waiter.timeout)
 	defer deadlineTimer.Stop()
 
-	var settleTimer *time.Timer
-	var settleC <-chan time.Time
-	resetSettle := func() {
-		if settleTimer == nil {
-			settleTimer = time.NewTimer(settle)
-			settleC = settleTimer.C
-			return
-		}
-		if !settleTimer.Stop() {
-			select {
-			case <-settleTimer.C:
-			default:
-			}
-		}
-		settleTimer.Reset(settle)
-		settleC = settleTimer.C
-	}
-	defer func() {
-		if settleTimer != nil {
-			settleTimer.Stop()
-		}
-	}()
-
-	if updated {
-		resetSettle()
+	settle := time.NewTimer(waiter.settle)
+	defer settle.Stop()
+	if !waiter.updated {
+		settle.Stop()
 	}
 
 	for {
 		select {
-		case <-notifyCh:
+		case <-waiter.ch:
 			c.mu.Lock()
-			hasNew := c.ensureDiagStateLocked(uri).seq > afterSeq
+			updated := c.ensureDiagStateLocked(uri).seq > waiter.afterSeq
 			c.mu.Unlock()
-			if hasNew {
-				resetSettle()
+			if updated {
+				settle.Reset(waiter.settle)
 			}
-		case <-settleC:
+		case <-settle.C:
 			return c.cachedDiagnostics(uri)
 		case <-deadlineTimer.C:
 			return c.cachedDiagnostics(uri)
@@ -503,49 +535,66 @@ func (c *client) cachedDiagnostics(uri string) []Diagnostic {
 }
 
 func (c *client) Close() error {
-	c.closeOnce.Do(func() {
-		c.closing.Store(true)
-
-		if c.conn != nil {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-			_ = c.conn.Call(shutCtx, "shutdown", nil, nil)
-			cancel()
-			_ = c.conn.Notify("exit", nil)
-			_ = c.conn.Close()
-		}
-
-		if c.pg != nil {
-			select {
-			case <-c.exitCh:
-			case <-time.After(150 * time.Millisecond):
-				c.closeErr = c.pg.Kill()
-			}
-			_ = c.pg.Close()
-		}
-
-		if c.procCancel != nil {
-			c.procCancel()
-		}
-
-		select {
-		case <-c.exitCh:
-		case <-time.After(500 * time.Millisecond):
-		}
-		if c.conn != nil {
-			select {
-			case <-c.conn.done:
-			case <-time.After(500 * time.Millisecond):
-				_ = c.conn.closeReader()
-				select {
-				case <-c.conn.done:
-				case <-time.After(200 * time.Millisecond):
-				}
-			}
-			_ = c.conn.closeReader()
-			c.conn.handlerWG.Wait()
-		}
-	})
+	c.closeOnce.Do(c.closeClient)
 	return c.closeErr
+}
+
+func (c *client) closeClient() {
+	c.closing.Store(true)
+	c.shutdownConn()
+	c.stopProcess()
+	if c.procCancel != nil {
+		c.procCancel()
+	}
+	c.waitForExit(500 * time.Millisecond)
+	c.finishConn()
+}
+
+func (c *client) shutdownConn() {
+	if c.conn == nil {
+		return
+	}
+	shutCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	_ = c.conn.Call(shutCtx, "shutdown", nil, nil)
+	cancel()
+	_ = c.conn.Notify("exit", nil)
+	_ = c.conn.Close()
+}
+
+func (c *client) stopProcess() {
+	if c.pg == nil {
+		return
+	}
+	select {
+	case <-c.exitCh:
+	case <-time.After(150 * time.Millisecond):
+		c.closeErr = c.pg.Kill()
+	}
+	_ = c.pg.Close()
+}
+
+func (c *client) waitForExit(d time.Duration) {
+	select {
+	case <-c.exitCh:
+	case <-time.After(d):
+	}
+}
+
+func (c *client) finishConn() {
+	if c.conn == nil {
+		return
+	}
+	select {
+	case <-c.conn.done:
+	case <-time.After(500 * time.Millisecond):
+		_ = c.conn.closeReader()
+		select {
+		case <-c.conn.done:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	_ = c.conn.closeReader()
+	c.conn.handlerWG.Wait()
 }
 
 func canonicalDocURI(rawURI string) string {

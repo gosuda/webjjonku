@@ -137,63 +137,66 @@ func renderHandoffMarkdown(req HandoffRequest, data MemoryData, ts time.Time) st
 
 	fmt.Fprintf(&b, "# Session Handoff (%s)\n\n", ts.UTC().Format(time.RFC3339))
 
-	// 1. Goal
-	b.WriteString("## Goal\n")
-	goal := strings.TrimSpace(req.Goal)
-	if goal == "" {
-		goal = "(Not specified)"
-	}
-	b.WriteString(goal)
-	b.WriteString("\n\n")
+	writeHandoffText(&b, "## Goal\n", req.Goal, "(Not specified)")
+	writeHandoffText(&b, "## Constraints & Preferences\n", req.Constraints, "(None specified)")
 
-	// 2. Constraints & Preferences
-	b.WriteString("## Constraints & Preferences\n")
-	constraints := strings.TrimSpace(req.Constraints)
-	if constraints == "" {
-		constraints = "(None specified)"
-	}
-	b.WriteString(constraints)
-	b.WriteString("\n\n")
+	inProgress, pending := writeHandoffProgress(&b, data)
 
-	// 3. Progress
+	writeHandoffText(&b, "## Key Decisions\n", req.KeyDecisions, "(None recorded)")
+	writeHandoffContext(&b, req, data)
+	writeHandoffNextSteps(&b, req.NextSteps, inProgress, pending)
+
+	return b.String()
+}
+
+func writeHandoffText(b *strings.Builder, title, value, fallback string) {
+	b.WriteString(title)
+	text := strings.TrimSpace(value)
+	if text == "" {
+		text = fallback
+	}
+	b.WriteString(text)
+	b.WriteString("\n\n")
+}
+
+func writeHandoffProgress(b *strings.Builder, data MemoryData) (inProgress, pending []string) {
 	b.WriteString("## Progress\n")
 	if exp := strings.TrimSpace(data.PlanExplanation); exp != "" {
 		b.WriteString(exp)
 		b.WriteString("\n\n")
 	}
-	var doneSteps, inProgressSteps, pendingSteps []string
-	for _, step := range data.Plan {
-		switch step.Status {
-		case StatusCompleted:
-			doneSteps = append(doneSteps, step.Step)
-		case StatusInProgress:
-			inProgressSteps = append(inProgressSteps, step.Step)
-		case StatusPending:
-			pendingSteps = append(pendingSteps, step.Step)
-		}
-	}
+
+	done, inProgress, pending := groupPlanSteps(data.Plan)
 
 	b.WriteString("### Done\n")
-	writeStepList(&b, "[x]", doneSteps)
+	writeStepList(b, "[x]", done)
 	b.WriteString("\n### In Progress\n")
-	writeStepList(&b, "[~]", inProgressSteps)
+	writeStepList(b, "[~]", inProgress)
 	b.WriteString("\n### Pending\n")
-	writeStepList(&b, "[ ]", pendingSteps)
+	writeStepList(b, "[ ]", pending)
 	b.WriteByte('\n')
 
-	// 4. Key Decisions
-	b.WriteString("## Key Decisions\n")
-	decisions := strings.TrimSpace(req.KeyDecisions)
-	if decisions == "" {
-		decisions = "(None recorded)"
+	return inProgress, pending
+}
+
+func groupPlanSteps(plan []PlanStep) (done, inProgress, pending []string) {
+	for _, step := range plan {
+		switch step.Status {
+		case StatusCompleted:
+			done = append(done, step.Step)
+		case StatusInProgress:
+			inProgress = append(inProgress, step.Step)
+		case StatusPending:
+			pending = append(pending, step.Step)
+		}
 	}
-	b.WriteString(decisions)
-	b.WriteString("\n\n")
+	return done, inProgress, pending
+}
 
-	// 5. Critical Context
+func writeHandoffContext(b *strings.Builder, req HandoffRequest, data MemoryData) {
 	b.WriteString("## Critical Context\n")
-	var ctxParts []string
 
+	var ctxParts []string
 	if filesTree := loopguard.FormatFileOps(req.FileOps, loopguard.DefaultMaxFileOps); filesTree != "" {
 		ctxParts = append(ctxParts, "### Touched Files\n"+filesTree)
 	}
@@ -209,31 +212,32 @@ func renderHandoffMarkdown(req HandoffRequest, data MemoryData, ts time.Time) st
 	if len(req.Artifacts) > 0 {
 		ctxParts = append(ctxParts, "### Artifacts\n"+renderArtifactIndex(req.Artifacts))
 	}
+
 	if len(ctxParts) == 0 {
 		b.WriteString("(No additional critical context recorded)\n\n")
-	} else {
-		b.WriteString(strings.Join(ctxParts, "\n\n"))
-		b.WriteString("\n\n")
+		return
 	}
+	b.WriteString(strings.Join(ctxParts, "\n\n"))
+	b.WriteString("\n\n")
+}
 
-	// 6. Next Steps
+func writeHandoffNextSteps(b *strings.Builder, nextSteps string, inProgress, pending []string) {
 	b.WriteString("## Next Steps\n")
-	nextSteps := strings.TrimSpace(req.NextSteps)
-	if nextSteps != "" {
-		b.WriteString(nextSteps)
+	if trimmed := strings.TrimSpace(nextSteps); trimmed != "" {
+		b.WriteString(trimmed)
 		b.WriteByte('\n')
-	} else if len(inProgressSteps) > 0 || len(pendingSteps) > 0 {
-		for _, step := range inProgressSteps {
-			fmt.Fprintf(&b, "- Continue: %s\n", step)
-		}
-		for _, step := range pendingSteps {
-			fmt.Fprintf(&b, "- Next: %s\n", step)
-		}
-	} else {
-		b.WriteString("(Not specified)\n")
+		return
 	}
-
-	return b.String()
+	if len(inProgress) == 0 && len(pending) == 0 {
+		b.WriteString("(Not specified)\n")
+		return
+	}
+	for _, step := range inProgress {
+		fmt.Fprintf(b, "- Continue: %s\n", step)
+	}
+	for _, step := range pending {
+		fmt.Fprintf(b, "- Next: %s\n", step)
+	}
 }
 
 func writeStepList(b *strings.Builder, marker string, steps []string) {

@@ -16,7 +16,7 @@ import (
 
 func TestSpecialFileGuardRejectsNamedPipeWithoutBlocking(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 
 	fifoPath := filepath.Join(root, "blocked.pipe")
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
@@ -66,7 +66,7 @@ func TestSpecialFileGuardRejectsNamedPipeWithoutBlocking(t *testing.T) {
 // Fault: Calling os.ReadFile directly on a FIFO blocks indefinitely.
 func TestFormatAndSeedGrepSkipsFIFOAndSymlinkFIFO(t *testing.T) {
 	t.Parallel()
-	root, eng, edits, _, _ := setupTestEngine(t)
+	root, eng, edits, _ := setupTestEngine(t)
 
 	fifoPath := filepath.Join(root, "seed.pipe")
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
@@ -193,7 +193,7 @@ func TestGrepFIFOGitignoreNoHangAndParity(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			root, rgEng, _, _, _ := setupTestEngine(t, WithForceGoGrep(false))
+			root, rgEng, _, _ := setupTestEngine(t, WithForceGoGrep(false))
 			goEng := NewEngine(rgEng.workspace, rgEng.edits, rgEng.artifacts, rgEng.guard, WithForceGoGrep(true))
 
 			writeTestFile(t, root, "app.go", token+" root\n")

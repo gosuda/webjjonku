@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -15,9 +16,11 @@ import (
 	"gosuda.org/webjjonku/internal/audit"
 	"gosuda.org/webjjonku/internal/budget"
 	"gosuda.org/webjjonku/internal/chatctx"
+	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/execmgr"
 	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/gitops"
+	"gosuda.org/webjjonku/internal/loopguard"
 	"gosuda.org/webjjonku/internal/lsp"
 	"gosuda.org/webjjonku/internal/secretshield"
 	"gosuda.org/webjjonku/internal/tools"
@@ -35,285 +38,383 @@ func generateCallID() string {
 	return fmt.Sprintf("call-%d", id)
 }
 
+type pipeCall struct {
+	r            *Runtime
+	def          tools.ToolDef
+	ctx          context.Context
+	req          *mcp.CallToolRequest
+	cfg          *config.Config
+	start        time.Time
+	callID       string
+	chatID       string
+	loggedChatID string
+	activeRoot   string
+	rawArgs      json.RawMessage
+	handlerArgs  json.RawMessage
+	chatIDErr    error
+	outcome      tools.ToolOutcome
+	panicVal     any
+	panicStack   []failure.Frame
+	diagLines    []string
+	text         string
+	parsedArgs   map[string]any
+	explicit     bool
+	didMutate    bool
+	mutatedOK    bool
+}
+
+func (c *pipeCall) run() (*mcp.CallToolResult, error) {
+	c.setup()
+	c.execute()
+	c.noteFailure()
+	// Refresh activeRoot in case set_project_root changed this chat's active workspace.
+	c.activeRoot = c.r.ActiveRootFor(c.chatID)
+	c.text = c.outcome.Text
+	c.diagLines = c.diagnostics()
+	c.spill()
+	c.trimBudget()
+	c.appendDiagLines()
+	c.parseArgs()
+	c.guardNotes()
+	c.chatEcho()
+	c.shield()
+	content := c.contents()
+	c.emitAudit()
+	return &mcp.CallToolResult{
+		Content:           content,
+		IsError:           c.outcome.IsError,
+		StructuredContent: c.outcome.Structured,
+	}, nil
+}
+
+func (c *pipeCall) setup() {
+	c.callID = generateCallID()
+	c.start = c.r.now()
+	c.cfg = c.r.Config()
+	c.setupArgs()
+	c.setupChat()
+}
+
+func (c *pipeCall) setupArgs() {
+	if c.req != nil && c.req.Params != nil && len(bytes.TrimSpace(c.req.Params.Arguments)) > 0 {
+		c.rawArgs = c.req.Params.Arguments
+		return
+	}
+	c.rawArgs = json.RawMessage(`{}`)
+}
+
+func (c *pipeCall) setupChat() {
+	chatID, explicit, handlerArgs, chatErr := extractChatID(c.rawArgs)
+	c.chatID, c.explicit, c.handlerArgs, c.chatIDErr = chatID, explicit, handlerArgs, chatErr
+	if chatErr != nil {
+		c.ctx = chatctx.WithID(c.ctx, chatctx.DefaultID)
+	} else {
+		c.applyChat()
+	}
+	if chatctx.IsExplicitID(c.chatID) {
+		c.loggedChatID = c.chatID
+	}
+	c.activeRoot = c.r.ActiveRootFor(c.chatID)
+}
+
+func (c *pipeCall) applyChat() {
+	if c.def.Name == "get_agent_brief" && !c.explicit {
+		c.chatID = chatctx.NewID()
+		c.explicit = true
+		c.ctx = chatctx.WithMinted(chatctx.WithID(c.ctx, c.chatID), true)
+	} else {
+		c.ctx = chatctx.WithID(c.ctx, c.chatID)
+	}
+	if c.explicit && c.r.sessions != nil {
+		c.r.sessions.TouchAndHydrate(c.chatID, c.r.workspace)
+	}
+}
+
+func (c *pipeCall) execute() {
+	if c.chatIDErr != nil {
+		c.outcome = tools.ToolOutcome{
+			IsError: true,
+			Text:    fmt.Sprintf("Error: %v", c.chatIDErr),
+		}
+		return
+	}
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				c.panicVal = p
+				c.panicStack = failure.CaptureStack(1)
+				c.r.logger.Error().
+					Str("tool", c.def.Name).
+					Interface("panic", p).
+					Str("call_id", c.callID).
+					Str("chat_id", c.loggedChatID).
+					Msg("panic recovered in tool execution")
+			}
+		}()
+		if c.prepare() {
+			return
+		}
+		c.outcome = c.def.Handler(c.ctx, c.handlerArgs)
+	}()
+}
+
+func (c *pipeCall) prepare() bool {
+	if c.def.RequiresWrite && !c.cfg.AllowWrite {
+		c.outcome = tools.ToolOutcome{
+			IsError: true,
+			Text:    "Error: write operations are disabled in read-only mode (allowWrite=false).",
+		}
+		return true
+	}
+	if c.def.RequiresShell && !c.cfg.AllowShell {
+		c.outcome = tools.ToolOutcome{
+			IsError: true,
+			Text:    "Error: shell execution is disabled (allowShell=false).",
+		}
+		return true
+	}
+	if c.def.RequiresGitPush && !c.cfg.Git.AllowPush {
+		c.outcome = tools.ToolOutcome{
+			IsError: true,
+			Text:    "Error: git push is disabled (git.allowPush=false).",
+		}
+		return true
+	}
+	if c.def.MutatesWorkspace && c.activeRoot != "" && c.r.checkpoints != nil {
+		gitCtx := gitops.ContextWithEnv(c.ctx, c.r.workspace.EnvForPath(c.activeRoot))
+		_ = c.r.checkpoints.RecordPreMutation(gitCtx, c.activeRoot)
+	}
+	return false
+}
+
+func (c *pipeCall) noteFailure() {
+	if c.panicVal != nil {
+		c.outcome = tools.ToolOutcome{
+			IsError:         true,
+			InternalFailure: true,
+			Text:            fmt.Sprintf("Internal error: tool execution panicked: %v", c.panicVal),
+		}
+		c.r.RecordFailure(failure.Input{
+			Class:     failure.ClassPanic,
+			Component: "mcpserver",
+			Tool:      c.def.Name,
+			CallID:    c.callID,
+			ChatID:    c.loggedChatID,
+			Error:     fmt.Sprintf("recovered panic: %v", c.panicVal),
+			Args:      c.rawArgs,
+			Stack:     c.panicStack,
+		})
+		return
+	}
+	if c.outcome.InternalFailure {
+		c.r.RecordFailure(failure.Input{
+			Class:     failure.ClassToolInternal,
+			Component: "tools",
+			Tool:      c.def.Name,
+			CallID:    c.callID,
+			ChatID:    c.loggedChatID,
+			Error:     c.outcome.Text,
+			Args:      c.rawArgs,
+		})
+	}
+}
+
+func (c *pipeCall) diagnostics() []string {
+	// Step 6: Inline LSP diagnostics on modified files (computed here, appended
+	// AFTER Step 7/8 spill and budget truncation so diagnostics are never dropped).
+	if c.outcome.IsError || len(c.outcome.ModifiedFiles) == 0 || c.r.lspPool == nil {
+		return nil
+	}
+	var lines []string
+	for _, mf := range c.outcome.ModifiedFiles {
+		lines = append(lines, c.fileDiagLines(mf)...)
+	}
+	return lines
+}
+
+func (c *pipeCall) rootForFile(mf tools.ModifiedFile) string {
+	wsRoot := c.activeRoot
+	if c.r.workspace == nil || mf.AbsPath == "" {
+		return wsRoot
+	}
+	resolved, rErr := c.r.workspace.ResolvePathFor(c.chatID, mf.AbsPath)
+	if rErr == nil && resolved.Root != "" {
+		return resolved.Root
+	}
+	return wsRoot
+}
+
+func (c *pipeCall) fileDiagLines(mf tools.ModifiedFile) []string {
+	wsRoot := c.rootForFile(mf)
+	if wsRoot == "" {
+		return nil
+	}
+	lspRoot := lsp.ResolveProjectRoot(mf.AbsPath, wsRoot)
+	diags, err := c.r.lspPool.PostEditDiagnostics(c.ctx, lspRoot, mf.AbsPath, mf.Content)
+	if err != nil || len(diags) == 0 {
+		return nil
+	}
+	var lines []string
+	for _, d := range diags {
+		rel := mf.RelPath
+		if rel == "" {
+			rel = d.RelPath
+		}
+		lines = append(lines, lsp.FormatDiagnostic(d, rel))
+	}
+	return lines
+}
+
+func (c *pipeCall) spill() {
+	if c.outcome.IsError || c.outcome.SkipBudget || handlesOwnSpill(c.def.Name) {
+		return
+	}
+	store := c.r.Artifacts()
+	if store == nil || strings.Contains(c.text, "artifact://") ||
+		(len(c.text) <= artifact.InlineMaxBytes && countLines(c.text) <= artifact.InlineMaxLines) {
+		return
+	}
+	spillSession := "tool-" + c.callID
+	if chatctx.IsExplicitID(c.chatID) {
+		spillSession = chatctx.StorageKey(c.chatID)
+	}
+	ref, spillErr := store.Spill(spillSession, []byte(c.text))
+	if spillErr != nil {
+		return
+	}
+	preview, _ := budget.WindowLines(c.text, artifact.InlineMaxLines, artifact.InlineMaxBytes)
+	c.text = fmt.Sprintf("%s\n\n[raw: %s]", preview, ref.URI)
+}
+
+func (c *pipeCall) trimBudget() {
+	if c.outcome.SkipBudget || handlesOwnBudget(c.def.Name) {
+		return
+	}
+	c.text, _ = budget.TruncateLines(c.text, budget.DefaultMaxLineBytes)
+	c.text, _ = budget.TruncateTokens(c.text, defaultToolMaxTokens)
+}
+
+func (c *pipeCall) appendDiagLines() {
+	if len(c.diagLines) == 0 {
+		return
+	}
+	c.text += "\n\n<lsp_diagnostics>\n" + strings.Join(c.diagLines, "\n") + "\n</lsp_diagnostics>"
+}
+
+func (c *pipeCall) parseArgs() {
+	_ = json.Unmarshal(c.handlerArgs, &c.parsedArgs)
+	if c.parsedArgs == nil {
+		c.parsedArgs = map[string]any{}
+	}
+	c.didMutate = isMutatingCall(c.def, c.parsedArgs)
+	c.mutatedOK = c.didMutate && isSuccessfulMutation(c.def.Name, c.outcome)
+}
+
+func (c *pipeCall) guardNotes() {
+	guard := c.r.GuardFor(c.ctx)
+	if guard == nil {
+		return
+	}
+	if warn, _ := guard.RecordCall(c.def.Name, c.parsedArgs, c.text, c.didMutate, c.mutatedOK); warn != "" {
+		c.text += "\n\n" + warn
+	}
+	c.mutationReminder(guard)
+}
+
+func (c *pipeCall) mutationReminder(guard *loopguard.Guard) {
+	if c.outcome.IsError || !c.didMutate {
+		return
+	}
+	hasIncomplete := false
+	if c.r.memoryStore != nil && c.activeRoot != "" {
+		hasIncomplete = c.r.memoryStore.HasIncompletePlanForChat(c.activeRoot, c.chatID)
+	}
+	if reminder := guard.RecordMutation(c.def.Name, hasIncomplete); reminder != "" {
+		c.text += "\n\n" + reminder
+	}
+}
+
+func (c *pipeCall) chatEcho() {
+	if c.chatIDErr != nil {
+		return
+	}
+	if chatctx.IsExplicitID(c.chatID) {
+		c.text += "\n\n[chat: " + c.chatID + "]"
+		return
+	}
+	if c.def.Name == "get_agent_brief" || c.r.sessions == nil {
+		return
+	}
+	if activeChats := c.r.sessions.RecentActiveExplicitCount(); activeChats >= 2 {
+		c.text += fmt.Sprintf(
+			"\n\n[WARN: chat_id omitted while %d chats are active; pass chat_id=\"...\" from your latest [chat: ...] tag or %s]",
+			activeChats,
+			chatctx.SandboxIDFile,
+		)
+	}
+}
+
+func (c *pipeCall) shield() {
+	if !c.cfg.ShieldSecrets {
+		return
+	}
+	if c.r.vault != nil {
+		c.text, _ = c.r.vault.MaskString(c.text)
+	} else {
+		c.text, _ = secretshield.MaskString(c.text)
+	}
+	if c.outcome.Structured != nil {
+		c.outcome.Structured = maskStructuredContent(c.r.vault, c.outcome.Structured)
+	}
+}
+
+func (c *pipeCall) contents() []mcp.Content {
+	contentList := make([]mcp.Content, 0, 1+len(c.outcome.Images))
+	contentList = append(contentList, &mcp.TextContent{Text: c.text})
+	for _, img := range c.outcome.Images {
+		if img != nil {
+			contentList = append(contentList, img)
+		}
+	}
+	return contentList
+}
+
+func (c *pipeCall) emitAudit() {
+	durationMs := c.r.now().Sub(c.start).Milliseconds()
+	status := "ok"
+	errField := ""
+	if c.outcome.IsError {
+		status = "error"
+		errField = truncateRunes(c.text, maxAuditSummaryRunes)
+	}
+	ev := audit.Event{
+		Timestamp:  c.r.now().UTC(),
+		CallID:     c.callID,
+		ChatID:     c.loggedChatID,
+		Category:   "tool",
+		Tool:       c.def.Name,
+		Action:     "call",
+		Status:     status,
+		Workspace:  c.activeRoot,
+		Summary:    summarizeOutcome(c.def.Name, c.text),
+		Error:      errField,
+		DurationMs: durationMs,
+	}
+	live := liveEventBuilder{
+		runtime:       c.r,
+		shieldSecrets: c.cfg.ShieldSecrets,
+		args:          c.parsedArgs,
+		outcome:       &c.outcome,
+	}
+	live.emitAuditAndLive(ev, c.diagLines)
+}
+
 // BuildMiddlewareHandler wraps a native tool definition in the full 10-step
 // middleware pipeline using live runtime configuration on every call.
 func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		// Step 1: Unique call_id, chat_id extraction/minting, timer, and panic recovery.
-		callID := generateCallID()
-		start := r.now()
-		cfg := r.Config()
-
-		var rawArgs json.RawMessage
-		if req != nil && req.Params != nil && len(bytes.TrimSpace(req.Params.Arguments)) > 0 {
-			rawArgs = req.Params.Arguments
-		} else {
-			rawArgs = json.RawMessage(`{}`)
-		}
-
-		chatID, explicitChatID, handlerArgs, chatIDErr := extractChatID(rawArgs)
-		if chatIDErr == nil {
-			if def.Name == "get_agent_brief" && !explicitChatID {
-				chatID = chatctx.NewID()
-				explicitChatID = true
-				ctx = chatctx.WithMinted(chatctx.WithID(ctx, chatID), true)
-			} else {
-				ctx = chatctx.WithID(ctx, chatID)
-			}
-			if explicitChatID && r.sessions != nil {
-				r.sessions.TouchAndHydrate(chatID, r.workspace)
-			}
-		} else {
-			ctx = chatctx.WithID(ctx, chatctx.DefaultID)
-		}
-		loggedChatID := ""
-		if chatctx.IsExplicitID(chatID) {
-			loggedChatID = chatID
-		}
-
-		activeRoot := r.ActiveRootFor(chatID)
-
-		var outcome tools.ToolOutcome
-		var panicVal any
-		var panicStack []failure.Frame
-
-		if chatIDErr != nil {
-			outcome = tools.ToolOutcome{
-				IsError: true,
-				Text:    fmt.Sprintf("Error: %v", chatIDErr),
-			}
-		} else {
-			func() {
-				defer func() {
-					if p := recover(); p != nil {
-						panicVal = p
-						panicStack = failure.CaptureStack(1)
-						r.logger.Error().
-							Str("tool", def.Name).
-							Interface("panic", p).
-							Str("call_id", callID).
-							Str("chat_id", loggedChatID).
-							Msg("panic recovered in tool execution")
-					}
-				}()
-
-				// Step 2: Live Mode Gate.
-				if def.RequiresWrite && !cfg.AllowWrite {
-					outcome = tools.ToolOutcome{
-						IsError: true,
-						Text:    "Error: write operations are disabled in read-only mode (allowWrite=false).",
-					}
-					return
-				}
-				if def.RequiresShell && !cfg.AllowShell {
-					outcome = tools.ToolOutcome{
-						IsError: true,
-						Text:    "Error: shell execution is disabled (allowShell=false).",
-					}
-					return
-				}
-				if def.RequiresGitPush && !cfg.Git.AllowPush {
-					outcome = tools.ToolOutcome{
-						IsError: true,
-						Text:    "Error: git push is disabled (git.allowPush=false).",
-					}
-					return
-				}
-
-				// Step 3/4: Pre-mutation diff checkpoint.
-				if def.MutatesWorkspace && activeRoot != "" && r.checkpoints != nil {
-					gitCtx := gitops.ContextWithEnv(ctx, r.workspace.EnvForPath(activeRoot))
-					_ = r.checkpoints.RecordPreMutation(gitCtx, activeRoot)
-				}
-
-				// Step 5: Typed handler execution.
-				outcome = def.Handler(ctx, handlerArgs)
-			}()
-		}
-
-		if panicVal != nil {
-			outcome = tools.ToolOutcome{
-				IsError:         true,
-				InternalFailure: true,
-				Text:            fmt.Sprintf("Internal error: tool execution panicked: %v", panicVal),
-			}
-			r.RecordFailure(failure.Input{
-				Class:     failure.ClassPanic,
-				Component: "mcpserver",
-				Tool:      def.Name,
-				CallID:    callID,
-				ChatID:    loggedChatID,
-				Error:     fmt.Sprintf("recovered panic: %v", panicVal),
-				Args:      rawArgs,
-				Stack:     panicStack,
-			})
-		} else if outcome.InternalFailure {
-			r.RecordFailure(failure.Input{
-				Class:     failure.ClassToolInternal,
-				Component: "tools",
-				Tool:      def.Name,
-				CallID:    callID,
-				ChatID:    loggedChatID,
-				Error:     outcome.Text,
-				Args:      rawArgs,
-			})
-		}
-
-		// Refresh activeRoot in case set_project_root changed this chat's active workspace.
-		activeRoot = r.ActiveRootFor(chatID)
-		text := outcome.Text
-
-		// Step 6: Inline LSP diagnostics on modified files (computed here, appended
-		// AFTER Step 7/8 spill and budget truncation so diagnostics are never dropped).
-		var diagLines []string
-		if !outcome.IsError && len(outcome.ModifiedFiles) > 0 && r.lspPool != nil {
-			for _, mf := range outcome.ModifiedFiles {
-				wsRoot := activeRoot
-				if r.workspace != nil && mf.AbsPath != "" {
-					if resolved, rErr := r.workspace.ResolvePathFor(chatID, mf.AbsPath); rErr == nil && resolved.Root != "" {
-						wsRoot = resolved.Root
-					}
-				}
-				if wsRoot == "" {
-					continue
-				}
-				lspRoot := lsp.ResolveProjectRoot(mf.AbsPath, wsRoot)
-				diags, err := r.lspPool.PostEditDiagnostics(ctx, lspRoot, mf.AbsPath, mf.Content)
-				if err != nil || len(diags) == 0 {
-					continue
-				}
-				for _, d := range diags {
-					rel := mf.RelPath
-					if rel == "" {
-						rel = d.RelPath
-					}
-					diagLines = append(diagLines, lsp.FormatDiagnostic(d, rel))
-				}
-			}
-		}
-
-		// Step 7: Raw Artifact Spill before truncation for tools without self-managed spill.
-		if !outcome.IsError && !outcome.SkipBudget && !handlesOwnSpill(def.Name) {
-			store := r.Artifacts()
-			if store != nil && !strings.Contains(text, "artifact://") &&
-				(len(text) > artifact.InlineMaxBytes || countLines(text) > artifact.InlineMaxLines) {
-				spillSession := "tool-" + callID
-				if chatctx.IsExplicitID(chatID) {
-					spillSession = chatctx.StorageKey(chatID)
-				}
-				if ref, spillErr := store.Spill(spillSession, []byte(text)); spillErr == nil {
-					preview, _ := budget.WindowLines(text, artifact.InlineMaxLines, artifact.InlineMaxBytes)
-					text = fmt.Sprintf("%s\n\n[raw: %s]", preview, ref.URI)
-				}
-			}
-		}
-
-		// Step 8: 3-Layer UTF-8 Budget, protected inline LSP diagnostics, LoopGuard warning, Plan Reminder, and chat_id echo.
-		if !outcome.SkipBudget && !handlesOwnBudget(def.Name) {
-			text, _ = budget.TruncateLines(text, budget.DefaultMaxLineBytes)
-			text, _ = budget.TruncateTokens(text, defaultToolMaxTokens)
-		}
-
-		if len(diagLines) > 0 {
-			text += "\n\n<lsp_diagnostics>\n" + strings.Join(diagLines, "\n") + "\n</lsp_diagnostics>"
-		}
-
-		var parsedArgs map[string]any
-		_ = json.Unmarshal(handlerArgs, &parsedArgs)
-		if parsedArgs == nil {
-			parsedArgs = map[string]any{}
-		}
-
-		didMutate := isMutatingCall(def, parsedArgs)
-		mutatedOK := didMutate && isSuccessfulMutation(def.Name, outcome)
-
-		guard := r.GuardFor(ctx)
-		if guard != nil {
-			if warn, _ := guard.RecordCall(def.Name, parsedArgs, text, didMutate, mutatedOK); warn != "" {
-				text += "\n\n" + warn
-			}
-		}
-
-		if !outcome.IsError && guard != nil && didMutate {
-			hasIncomplete := false
-			if r.memoryStore != nil && activeRoot != "" {
-				hasIncomplete = r.memoryStore.HasIncompletePlanForChat(activeRoot, chatID)
-			}
-			if reminder := guard.RecordMutation(def.Name, hasIncomplete); reminder != "" {
-				text += "\n\n" + reminder
-			}
-		}
-
-		if chatIDErr == nil {
-			if chatctx.IsExplicitID(chatID) {
-				text += "\n\n[chat: " + chatID + "]"
-			} else if def.Name != "get_agent_brief" && r.sessions != nil {
-				if activeChats := r.sessions.RecentActiveExplicitCount(); activeChats >= 2 {
-					text += fmt.Sprintf(
-						"\n\n[WARN: chat_id omitted while %d chats are active; pass chat_id=\"...\" from your latest [chat: ...] tag or %s]",
-						activeChats,
-						chatctx.SandboxIDFile,
-					)
-				}
-			}
-		}
-
-		// Step 9: Live reversible Secret Shield masking and complete TextContent serialization.
-		if cfg.ShieldSecrets {
-			if r.vault != nil {
-				text, _ = r.vault.MaskString(text)
-			} else {
-				text, _ = secretshield.MaskString(text)
-			}
-			if outcome.Structured != nil {
-				outcome.Structured = maskStructuredContent(r.vault, outcome.Structured)
-			}
-		}
-
-		contentList := make([]mcp.Content, 0, 1+len(outcome.Images))
-		contentList = append(contentList, &mcp.TextContent{Text: text})
-		for _, img := range outcome.Images {
-			if img != nil {
-				contentList = append(contentList, img)
-			}
-		}
-
-		// Step 10: Rotated JSONL Audit and SSE push.
-		durationMs := r.now().Sub(start).Milliseconds()
-		status := "ok"
-		errField := ""
-		if outcome.IsError {
-			status = "error"
-			errField = truncateRunes(text, maxAuditSummaryRunes)
-		}
-
-		nowUTC := r.now().UTC()
-		ev := audit.Event{
-			Timestamp:  nowUTC,
-			CallID:     callID,
-			ChatID:     loggedChatID,
-			Category:   "tool",
-			Tool:       def.Name,
-			Action:     "call",
-			Status:     status,
-			Workspace:  activeRoot,
-			Summary:    summarizeOutcome(def.Name, text),
-			Error:      errField,
-			DurationMs: durationMs,
-		}
-		live := liveEventBuilder{
-			runtime:       r,
-			shieldSecrets: cfg.ShieldSecrets,
-			args:          parsedArgs,
-			outcome:       &outcome,
-		}
-		live.emitAuditAndLive(ev, diagLines)
-
-		return &mcp.CallToolResult{
-			Content:           contentList,
-			IsError:           outcome.IsError,
-			StructuredContent: outcome.Structured,
-		}, nil
+		c := &pipeCall{r: r, def: def, ctx: ctx, req: req}
+		return c.run()
 	}
 }
 
@@ -336,12 +437,20 @@ func (ev *liveEventBuilder) emitAuditAndLive(event audit.Event, diagLines []stri
 	ev.runtime.emitSSE("tool_live", ev.render(event.Error, diagLines))
 }
 
+func objectArgs(rawArgs json.RawMessage) (map[string]json.RawMessage, bool) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(rawArgs, &obj); err != nil || obj == nil {
+		return nil, false
+	}
+	return obj, true
+}
+
 func extractChatID(rawArgs json.RawMessage) (chatID string, explicit bool, stripped json.RawMessage, err error) {
 	if !bytes.Contains(rawArgs, []byte(chatctx.ParamName)) {
 		return chatctx.DefaultID, false, rawArgs, nil
 	}
-	var obj map[string]json.RawMessage
-	if uErr := json.Unmarshal(rawArgs, &obj); uErr != nil || obj == nil {
+	obj, ok := objectArgs(rawArgs)
+	if !ok {
 		return chatctx.DefaultID, false, rawArgs, nil
 	}
 	rawVal, present := obj[chatctx.ParamName]

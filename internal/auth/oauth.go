@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -125,10 +126,20 @@ func (e *Engine) ServeRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	e.registerClient(w, &ClientRecord{
+		ClientName:              strings.TrimSpace(req.ClientName),
+		RedirectURIs:            req.RedirectURIs,
+		TokenEndpointAuthMethod: authMethod,
+		CreatedAt:               now,
+		LastUsedAt:              now,
+	})
+}
+
+func (e *Engine) registerClient(w http.ResponseWriter, rec *ClientRecord) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	for _, uri := range req.RedirectURIs {
+	for _, uri := range rec.RedirectURIs {
 		if err := e.validateRedirectURILocked(uri); err != nil {
 			writeOAuthJSON(w, http.StatusBadRequest, map[string]string{
 				"error":             "invalid_redirect_uri",
@@ -139,7 +150,7 @@ func (e *Engine) ServeRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(e.state.Clients) >= maxClients {
-		if !e.evictIdleClientLocked(now) {
+		if !e.evictIdleClientLocked(rec.CreatedAt) {
 			writeOAuthJSON(w, http.StatusServiceUnavailable, map[string]string{
 				"error":             "server_error",
 				"error_description": "maximum active client registrations reached",
@@ -154,25 +165,16 @@ func (e *Engine) ServeRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var clientSecret string
-	var secretHash string
-	if authMethod != "none" {
+	if rec.TokenEndpointAuthMethod != "none" {
 		clientSecret, err = randomPrefixedToken(PrefixClientSecret, 24)
 		if err != nil {
 			writeOAuthJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 			return
 		}
-		secretHash = sha256Hex(clientSecret)
+		rec.ClientSecretHash = sha256Hex(clientSecret)
 	}
 
-	rec := &ClientRecord{
-		ClientID:                clientID,
-		ClientName:              strings.TrimSpace(req.ClientName),
-		ClientSecretHash:        secretHash,
-		RedirectURIs:            append([]string(nil), req.RedirectURIs...),
-		TokenEndpointAuthMethod: authMethod,
-		CreatedAt:               now,
-		LastUsedAt:              now,
-	}
+	rec.ClientID = clientID
 	e.state.Clients[clientID] = rec
 	if err := e.saveLocked(); err != nil {
 		delete(e.state.Clients, clientID)
@@ -211,7 +213,7 @@ func (e *Engine) ServeAuthorize(w http.ResponseWriter, r *http.Request) {
 func (e *Engine) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	clientID := strings.TrimSpace(q.Get("client_id"))
-	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
+	requestedURI := strings.TrimSpace(q.Get("redirect_uri"))
 	responseType := strings.TrimSpace(q.Get("response_type"))
 	codeChallenge := strings.TrimSpace(q.Get("code_challenge"))
 	challengeMethod := strings.TrimSpace(q.Get("code_challenge_method"))
@@ -225,8 +227,9 @@ func (e *Engine) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 	}
 
 	e.mu.Lock()
-	client, ok := e.state.Clients[clientID]
-	if !ok || !containsString(client.RedirectURIs, redirectURI) {
+	client := e.state.Clients[clientID]
+	redirectURI, registered := client.registeredRedirect(requestedURI)
+	if !registered {
 		e.mu.Unlock()
 		writeOAuthJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client", "error_description": "unknown client_id or unregistered redirect_uri"})
 		return
@@ -272,7 +275,7 @@ func (e *Engine) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 	profile := e.profile
 	e.mu.Unlock()
 
-	renderConsentHTML(w, http.StatusOK, profile, clientLabel, consentFormActionPath(r), csrfToken, "")
+	renderConsentHTML(w, profile, clientLabel, consentFormActionPath(r), csrfToken, "")
 }
 
 func (e *Engine) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
@@ -313,7 +316,7 @@ func (e *Engine) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 			clientLabel = cl.ClientName
 		}
 		e.mu.Unlock()
-		renderConsentHTML(w, http.StatusForbidden, profile, clientLabel, consentFormActionPath(r), csrfToken, "Invalid approval key.")
+		renderConsentHTML(w, profile, clientLabel, consentFormActionPath(r), csrfToken, "Invalid approval key.")
 		return
 	}
 
@@ -589,28 +592,22 @@ func (e *Engine) authenticateClientLocked(r *http.Request) (*ClientRecord, strin
 		return nil, "invalid_client"
 	}
 	client, ok := e.state.Clients[clientID]
-	if !ok {
+	if !ok || !client.acceptsCredentials(basicSecret, formSecret, hasBasic) {
 		return nil, "invalid_client"
 	}
+	return client, ""
+}
 
-	switch client.TokenEndpointAuthMethod {
+func (c *ClientRecord) acceptsCredentials(basicSecret, formSecret string, hasBasic bool) bool {
+	switch c.TokenEndpointAuthMethod {
 	case "none":
-		if hasBasic || formSecret != "" {
-			return nil, "invalid_client"
-		}
-		return client, ""
+		return !hasBasic && formSecret == ""
 	case "client_secret_basic":
-		if !hasBasic || formSecret != "" || !constantTimeHashEqual(sha256Hex(basicSecret), client.ClientSecretHash) {
-			return nil, "invalid_client"
-		}
-		return client, ""
+		return hasBasic && formSecret == "" && constantTimeHashEqual(sha256Hex(basicSecret), c.ClientSecretHash)
 	case "client_secret_post":
-		if hasBasic || formSecret == "" || !constantTimeHashEqual(sha256Hex(formSecret), client.ClientSecretHash) {
-			return nil, "invalid_client"
-		}
-		return client, ""
+		return !hasBasic && formSecret != "" && constantTimeHashEqual(sha256Hex(formSecret), c.ClientSecretHash)
 	default:
-		return nil, "invalid_client"
+		return false
 	}
 }
 
@@ -820,13 +817,15 @@ func parseScopes(raw string) ([]string, error) {
 	return out, nil
 }
 
-func containsString(list []string, target string) bool {
-	for _, item := range list {
-		if item == target {
-			return true
-		}
+func (c *ClientRecord) registeredRedirect(requested string) (string, bool) {
+	if c == nil {
+		return "", false
 	}
-	return false
+	i := slices.Index(c.RedirectURIs, requested)
+	if i < 0 {
+		return "", false
+	}
+	return c.RedirectURIs[i], true
 }
 
 func redirectOAuthError(w http.ResponseWriter, r *http.Request, redirectURI, code, desc, state string) {
@@ -857,7 +856,7 @@ func consentFormActionPath(r *http.Request) string {
 	return "/oauth/authorize"
 }
 
-func renderConsentHTML(w http.ResponseWriter, status int, profile, clientLabel, actionPath, csrfToken, errMsg string) {
+func renderConsentHTML(w http.ResponseWriter, profile, clientLabel, actionPath, csrfToken, errMsg string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
@@ -868,11 +867,13 @@ func renderConsentHTML(w http.ResponseWriter, status int, profile, clientLabel, 
 	// and redirect targets are strictly allowlisted server-side.
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.WriteHeader(status)
 
 	errBlock := ""
 	if errMsg != "" {
+		w.WriteHeader(http.StatusForbidden)
 		errBlock = `<p class="err" role="alert">` + html.EscapeString(errMsg) + ` Check the profile and try again.</p>`
+	} else {
+		w.WriteHeader(http.StatusOK)
 	}
 	_, _ = fmt.Fprintf(w, consentPageHTML,
 		html.EscapeString(clientLabel),

@@ -98,10 +98,7 @@ func (k *keyedLimiter) Allow(key string, now time.Time) (bool, int) {
 	delay := res.DelayFrom(now)
 	if delay > 0 {
 		res.CancelAt(now)
-		retryAfter := int(math.Ceil(delay.Seconds()))
-		if retryAfter < 1 {
-			retryAfter = 1
-		}
+		retryAfter := max(int(math.Ceil(delay.Seconds())), 1)
 		return false, retryAfter
 	}
 	return true, 0

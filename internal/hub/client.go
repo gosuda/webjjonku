@@ -186,10 +186,10 @@ func EnsureHubAndAttach(ctx context.Context, resolvedConfigDir string, attachReq
 	}
 	args = append(args, spawnOpts.ExtraArgs...)
 
-	cmd := exec.Command(bin, args...)
-	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), bin, args...)
 	if len(spawnOpts.ExtraEnv) > 0 {
 		cmd.Env = append(os.Environ(), spawnOpts.ExtraEnv...)
 	}

@@ -188,48 +188,53 @@ func resolvePathWithSymlinks(path string) (string, error) {
 	for len(parts) > 0 {
 		seg := parts[0]
 		parts = parts[1:]
-		if seg == "" || seg == "." {
+		switch seg {
+		case "", ".":
 			continue
-		}
-		if seg == ".." {
+		case "..":
 			resolved = filepath.Dir(resolved)
 			continue
 		}
 
-		next := filepath.Join(resolved, seg)
-		info, lstatErr := os.Lstat(next)
-		if lstatErr == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				hops++
-				if hops > maxSymlinkHops {
-					return "", errors.New("too many symlink levels")
-				}
-				target, readErr := os.Readlink(next)
-				if readErr != nil {
-					return "", readErr
-				}
-				var targetParts []string
-				if filepath.IsAbs(target) {
-					tVol := filepath.VolumeName(target)
-					resolved = tVol + string(filepath.Separator)
-					targetParts = splitPathSegments(target[len(tVol):])
-				} else {
-					targetParts = splitPathSegments(target)
-				}
-				parts = append(targetParts, parts...)
-				continue
-			}
-			resolved = next
-			continue
+		var extra []string
+		var err error
+		resolved, extra, hops, err = stepSegment(resolved, seg, hops)
+		if err != nil {
+			return "", err
 		}
-		if errors.Is(lstatErr, os.ErrNotExist) {
-			resolved = next
-			continue
+		if len(extra) > 0 {
+			parts = append(extra, parts...)
 		}
-		return "", lstatErr
 	}
 
 	return filepath.Clean(resolved), nil
+}
+
+func stepSegment(resolved, seg string, hops int) (string, []string, int, error) {
+	next := filepath.Join(resolved, seg)
+	info, err := os.Lstat(next)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return next, nil, hops, nil
+		}
+		return "", nil, hops, err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return next, nil, hops, nil
+	}
+	hops++
+	if hops > maxSymlinkHops {
+		return "", nil, hops, errors.New("too many symlink levels")
+	}
+	target, readErr := os.Readlink(next)
+	if readErr != nil {
+		return "", nil, hops, readErr
+	}
+	if filepath.IsAbs(target) {
+		tVol := filepath.VolumeName(target)
+		return tVol + string(filepath.Separator), splitPathSegments(target[len(tVol):]), hops, nil
+	}
+	return filepath.Dir(next), splitPathSegments(target), hops, nil
 }
 
 func splitPathSegments(p string) []string {

@@ -1,14 +1,16 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"gosuda.org/webjjonku/internal/chatctx"
+	"gosuda.org/webjjonku/internal/workspace"
 )
 
 // ListDirRequest specifies parameters for Engine.ListDirectory.
@@ -43,88 +45,102 @@ type ListDirResult struct {
 // directory. Entries are sliced to Limit BEFORE calling stat() on each entry to
 // avoid stat storms in large directories.
 func (e *Engine) ListDirectory(ctx context.Context, req ListDirRequest) (ListDirResult, error) {
-	if err := ctx.Err(); err != nil {
-		return ListDirResult{}, err
-	}
-	if e.workspace == nil {
-		return ListDirResult{}, ErrNoWorkspace
-	}
-
-	target := req.Path
-	if strings.TrimSpace(target) == "" {
-		target = "."
-	}
-	resolved, err := e.workspace.ResolvePathFor(chatctx.FromContext(ctx), target)
+	resolved, err := e.resolveDir(ctx, req.Path)
 	if err != nil {
 		return ListDirResult{}, err
-	}
-	if !resolved.Exists {
-		return ListDirResult{}, fmt.Errorf("directory %q: %w", target, os.ErrNotExist)
-	}
-	info, err := os.Stat(resolved.AbsPath)
-	if err != nil {
-		return ListDirResult{}, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
-	}
-	if !info.IsDir() {
-		return ListDirResult{}, fmt.Errorf("%q: %w", resolved.RelPath, ErrNotDirectory)
 	}
 
 	limit := req.Limit
 	if limit <= 0 {
 		limit = DefaultListLimit
 	}
-	if limit > MaxListLimit {
-		limit = MaxListLimit
-	}
+	limit = min(limit, MaxListLimit)
 
 	baseRel := cleanRelSlash(resolved.RelPath)
-	allowDefaults := explicitDefaultsInPattern(baseRel)
-	matcher := newGitignoreMatcher(resolved.Root, allowDefaults)
+	matcher := newGitignoreMatcher(resolved.Root, explicitDefaultsInPattern(baseRel))
 
 	rawEntries, err := os.ReadDir(resolved.AbsPath)
 	if err != nil {
 		return ListDirResult{}, fmt.Errorf("read directory %q: %w", resolved.RelPath, err)
 	}
 
-	filtered := make([]os.DirEntry, 0, len(rawEntries))
-	for _, entry := range rawEntries {
-		if err := ctx.Err(); err != nil {
-			return ListDirResult{}, err
-		}
-		name := entry.Name()
-		if !req.ShowHidden && strings.HasPrefix(name, ".") {
-			continue
-		}
-		isDir := entry.IsDir()
-
-		childRel := name
-		if baseRel != "" {
-			childRel = baseRel + "/" + name
-		}
-		if matcher.IsIgnoredUnderRoot(childRel, baseRel, isDir) {
-			continue
-		}
-
-		filtered = append(filtered, entry)
+	filtered, err := filterListEntries(ctx, rawEntries, baseRel, matcher, req.ShowHidden)
+	if err != nil {
+		return ListDirResult{}, err
 	}
 
 	// Sort deterministically: directories first, then files, lexically ascending.
-	sort.Slice(filtered, func(i, j int) bool {
-		di := filtered[i].IsDir()
-		dj := filtered[j].IsDir()
-		if di != dj {
-			return di
-		}
-		return filtered[i].Name() < filtered[j].Name()
-	})
+	sortDirEntries(filtered)
 
 	total := len(filtered)
-	truncated := false
-	if len(filtered) > limit {
+	truncated := len(filtered) > limit
+	if truncated {
 		filtered = filtered[:limit]
-		truncated = true
 	}
 
+	entries, dirCount, fileCount, output, err := renderListEntries(ctx, filtered, total, truncated)
+	if err != nil {
+		return ListDirResult{}, err
+	}
+
+	return ListDirResult{
+		Output:    output,
+		AbsPath:   resolved.AbsPath,
+		Entries:   entries,
+		Dirs:      dirCount,
+		Files:     fileCount,
+		Total:     total,
+		Shown:     len(filtered),
+		Truncated: truncated,
+	}, nil
+}
+
+func (e *Engine) resolveDir(ctx context.Context, target string) (workspace.ResolvedPath, error) {
+	if err := ctx.Err(); err != nil {
+		return workspace.ResolvedPath{}, err
+	}
+	if e.workspace == nil {
+		return workspace.ResolvedPath{}, ErrNoWorkspace
+	}
+	if strings.TrimSpace(target) == "" {
+		target = "."
+	}
+	resolved, err := e.workspace.ResolvePathFor(chatctx.FromContext(ctx), target)
+	if err != nil {
+		return workspace.ResolvedPath{}, err
+	}
+	if !resolved.Exists {
+		return workspace.ResolvedPath{}, fmt.Errorf("directory %q: %w", target, os.ErrNotExist)
+	}
+	info, err := os.Stat(resolved.AbsPath)
+	if err != nil {
+		return workspace.ResolvedPath{}, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
+	}
+	if !info.IsDir() {
+		return workspace.ResolvedPath{}, fmt.Errorf("%q: %w", resolved.RelPath, ErrNotDirectory)
+	}
+	return resolved, nil
+}
+
+func filterListEntries(ctx context.Context, rawEntries []os.DirEntry, baseRel string, matcher *gitignoreMatcher, showHidden bool) ([]os.DirEntry, error) {
+	filtered := make([]os.DirEntry, 0, len(rawEntries))
+	for _, entry := range rawEntries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := entry.Name()
+		if !showHidden && strings.HasPrefix(name, ".") {
+			continue
+		}
+		if matcher.IsIgnoredUnderRoot(childRelSlash(baseRel, name), baseRel, entry.IsDir()) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered, nil
+}
+
+func renderListEntries(ctx context.Context, filtered []os.DirEntry, total int, truncated bool) ([]ListDirEntry, int, int, string, error) {
 	// Only call entry.Info() (stat) AFTER slicing to limit.
 	var b strings.Builder
 	entries := make([]ListDirEntry, 0, len(filtered))
@@ -132,33 +148,19 @@ func (e *Engine) ListDirectory(ctx context.Context, req ListDirRequest) (ListDir
 	fileCount := 0
 	for i, entry := range filtered {
 		if err := ctx.Err(); err != nil {
-			return ListDirResult{}, err
+			return nil, 0, 0, "", err
 		}
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		name := entry.Name()
-		if entry.IsDir() {
+		item, line := formatListEntry(entry)
+		entries = append(entries, item)
+		if item.IsDir {
 			dirCount++
-			entries = append(entries, ListDirEntry{Name: name, IsDir: true})
-			fmt.Fprintf(&b, "dir\t-\t%s/", name)
-			continue
+		} else {
+			fileCount++
 		}
-		sizeStr := "-"
-		var sizeBytes int64 = -1
-		if fi, serr := entry.Info(); serr == nil {
-			if fi.IsDir() {
-				dirCount++
-				entries = append(entries, ListDirEntry{Name: name, IsDir: true})
-				fmt.Fprintf(&b, "dir\t-\t%s/", name)
-				continue
-			}
-			sizeBytes = fi.Size()
-			sizeStr = fmt.Sprintf("%d", sizeBytes)
-		}
-		fileCount++
-		entries = append(entries, ListDirEntry{Name: name, IsDir: false, Size: sizeBytes})
-		fmt.Fprintf(&b, "file\t%s\t%s", sizeStr, name)
+		b.WriteString(line)
 	}
 
 	if truncated {
@@ -168,16 +170,36 @@ func (e *Engine) ListDirectory(ctx context.Context, req ListDirRequest) (ListDir
 		fmt.Fprintf(&b, "[...%d more entries omitted; pass higher limit to inspect...]", total-len(filtered))
 	}
 
-	return ListDirResult{
-		Output:    b.String(),
-		AbsPath:   resolved.AbsPath,
-		Entries:   entries,
-		Dirs:      dirCount,
-		Files:     fileCount,
-		Total:     total,
-		Shown:     len(filtered),
-		Truncated: truncated,
-	}, nil
+	return entries, dirCount, fileCount, b.String(), nil
+}
+
+func formatListEntry(entry os.DirEntry) (ListDirEntry, string) {
+	name := entry.Name()
+	if entry.IsDir() {
+		return ListDirEntry{Name: name, IsDir: true}, "dir\t-\t" + name + "/"
+	}
+	sizeStr := "-"
+	var sizeBytes int64 = -1
+	if fi, serr := entry.Info(); serr == nil {
+		if fi.IsDir() {
+			return ListDirEntry{Name: name, IsDir: true}, "dir\t-\t" + name + "/"
+		}
+		sizeBytes = fi.Size()
+		sizeStr = fmt.Sprintf("%d", sizeBytes)
+	}
+	return ListDirEntry{Name: name, Size: sizeBytes}, "file\t" + sizeStr + "\t" + name
+}
+
+func sortDirEntries(entries []os.DirEntry) {
+	slices.SortFunc(entries, func(a, b os.DirEntry) int {
+		if a.IsDir() != b.IsDir() {
+			if a.IsDir() {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.Name(), b.Name())
+	})
 }
 
 // TreeRequest specifies parameters for Engine.Tree.
@@ -199,154 +221,124 @@ type TreeResult struct {
 // Tree renders an ASCII directory tree respecting .gitignore and default
 // ignores while enforcing a shared global node budget across all subtrees.
 func (e *Engine) Tree(ctx context.Context, req TreeRequest) (TreeResult, error) {
-	if err := ctx.Err(); err != nil {
-		return TreeResult{}, err
-	}
-	if e.workspace == nil {
-		return TreeResult{}, ErrNoWorkspace
-	}
-
-	target := req.Path
-	if strings.TrimSpace(target) == "" {
-		target = "."
-	}
-	resolved, err := e.workspace.ResolvePathFor(chatctx.FromContext(ctx), target)
+	resolved, err := e.resolveDir(ctx, req.Path)
 	if err != nil {
 		return TreeResult{}, err
-	}
-	if !resolved.Exists {
-		return TreeResult{}, fmt.Errorf("directory %q: %w", target, os.ErrNotExist)
-	}
-	info, err := os.Stat(resolved.AbsPath)
-	if err != nil {
-		return TreeResult{}, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
-	}
-	if !info.IsDir() {
-		return TreeResult{}, fmt.Errorf("%q: %w", resolved.RelPath, ErrNotDirectory)
 	}
 
 	maxDepth := req.Depth
 	if maxDepth <= 0 {
 		maxDepth = DefaultTreeDepth
 	}
-	if maxDepth > MaxTreeDepth {
-		maxDepth = MaxTreeDepth
-	}
+	maxDepth = min(maxDepth, MaxTreeDepth)
 
 	maxNodes := req.MaxNodes
 	if maxNodes <= 0 {
 		maxNodes = DefaultTreeMaxNodes
 	}
-	if maxNodes > MaxTreeNodes {
-		maxNodes = MaxTreeNodes
-	}
+	maxNodes = min(maxNodes, MaxTreeNodes)
 
 	baseRel := cleanRelSlash(resolved.RelPath)
-	allowDefaults := explicitDefaultsInPattern(baseRel)
-	matcher := newGitignoreMatcher(resolved.Root, allowDefaults)
+	matcher := newGitignoreMatcher(resolved.Root, explicitDefaultsInPattern(baseRel))
 
 	rootLabel := "./"
 	if baseRel != "" {
 		rootLabel = baseRel + "/"
 	}
 
-	var b strings.Builder
-	b.WriteString(rootLabel)
-	nodesUsed := 0
-	truncated := false
-
-	var renderDir func(dirAbs, relFromRoot, prefix string, depth int) error
-	renderDir = func(dirAbs, relFromRoot, prefix string, depth int) error {
-		if depth > maxDepth {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		rawEntries, err := os.ReadDir(dirAbs)
-		if err != nil {
-			return nil
-		}
-
-		filtered := make([]os.DirEntry, 0, len(rawEntries))
-		for _, entry := range rawEntries {
-			name := entry.Name()
-			isDir := entry.IsDir()
-			childRoot := name
-			if relFromRoot != "" {
-				childRoot = relFromRoot + "/" + name
-			}
-			if matcher.IsIgnoredUnderRoot(childRoot, baseRel, isDir) {
-				continue
-			}
-			filtered = append(filtered, entry)
-		}
-
-		sort.Slice(filtered, func(i, j int) bool {
-			di := filtered[i].IsDir()
-			dj := filtered[j].IsDir()
-			if di != dj {
-				return di
-			}
-			return filtered[i].Name() < filtered[j].Name()
-		})
-
-		for idx, entry := range filtered {
-			if nodesUsed >= maxNodes {
-				truncated = true
-				return nil
-			}
-			nodesUsed++
-
-			isLast := idx == len(filtered)-1
-			connector := "|-- "
-			childPrefix := prefix + "|   "
-			if isLast {
-				connector = "`-- "
-				childPrefix = prefix + "    "
-			}
-
-			name := entry.Name()
-			isDir := entry.IsDir()
-			display := name
-			if isDir {
-				display += "/"
-			}
-			b.WriteByte('\n')
-			b.WriteString(prefix)
-			b.WriteString(connector)
-			b.WriteString(display)
-
-			if isDir && depth < maxDepth {
-				childRoot := name
-				if relFromRoot != "" {
-					childRoot = relFromRoot + "/" + name
-				}
-				if err := renderDir(filepath.Join(dirAbs, name), childRoot, childPrefix, depth+1); err != nil {
-					return err
-				}
-				if truncated {
-					return nil
-				}
-			}
-		}
-		return nil
+	renderer := &treeRenderer{
+		ctx:      ctx,
+		matcher:  matcher,
+		baseRel:  baseRel,
+		maxDepth: maxDepth,
+		maxNodes: maxNodes,
 	}
-
-	if err := renderDir(resolved.AbsPath, baseRel, "", 1); err != nil {
+	renderer.builder.WriteString(rootLabel)
+	if err := renderer.renderDir(resolved.AbsPath, baseRel, "", 1); err != nil {
 		return TreeResult{}, err
 	}
-
-	if truncated {
-		fmt.Fprintf(&b, "\n[Tree truncated at %d nodes]", maxNodes)
+	if renderer.truncated {
+		fmt.Fprintf(&renderer.builder, "\n[Tree truncated at %d nodes]", maxNodes)
 	}
 
 	return TreeResult{
-		Output:    b.String(),
+		Output:    renderer.builder.String(),
 		AbsPath:   resolved.AbsPath,
 		Depth:     maxDepth,
-		Nodes:     nodesUsed,
-		Truncated: truncated,
+		Nodes:     renderer.nodesUsed,
+		Truncated: renderer.truncated,
 	}, nil
+}
+
+type treeRenderer struct {
+	ctx       context.Context
+	matcher   *gitignoreMatcher
+	baseRel   string
+	maxDepth  int
+	maxNodes  int
+	builder   strings.Builder
+	nodesUsed int
+	truncated bool
+}
+
+func (r *treeRenderer) renderDir(dirAbs, relFromRoot, prefix string, depth int) error {
+	if depth > r.maxDepth {
+		return nil
+	}
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+
+	filtered := r.visibleEntries(dirAbs, relFromRoot)
+	for idx, entry := range filtered {
+		if r.nodesUsed >= r.maxNodes {
+			r.truncated = true
+			return nil
+		}
+		r.nodesUsed++
+
+		connector, childPrefix, display := treeEntryText(entry, prefix, idx == len(filtered)-1)
+		r.builder.WriteByte('\n')
+		r.builder.WriteString(prefix)
+		r.builder.WriteString(connector)
+		r.builder.WriteString(display)
+
+		if entry.IsDir() && depth < r.maxDepth {
+			childRoot := childRelSlash(relFromRoot, entry.Name())
+			if err := r.renderDir(filepath.Join(dirAbs, entry.Name()), childRoot, childPrefix, depth+1); err != nil {
+				return err
+			}
+			if r.truncated {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (r *treeRenderer) visibleEntries(dirAbs, relFromRoot string) []os.DirEntry {
+	rawEntries := listReadableDirEntries(dirAbs)
+	filtered := make([]os.DirEntry, 0, len(rawEntries))
+	for _, entry := range rawEntries {
+		if r.matcher.IsIgnoredUnderRoot(childRelSlash(relFromRoot, entry.Name()), r.baseRel, entry.IsDir()) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	sortDirEntries(filtered)
+	return filtered
+}
+
+func treeEntryText(entry os.DirEntry, prefix string, isLast bool) (string, string, string) {
+	connector := "|-- "
+	childPrefix := prefix + "|   "
+	if isLast {
+		connector = "`-- "
+		childPrefix = prefix + "    "
+	}
+	display := entry.Name()
+	if entry.IsDir() {
+		display += "/"
+	}
+	return connector, childPrefix, display
 }
