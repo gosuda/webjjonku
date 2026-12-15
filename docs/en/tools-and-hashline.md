@@ -1,6 +1,6 @@
 # Tools and Hashline v2 technical reference
 
-This reference documents the MCP wire contract, all 32 native tools (Categories A through H), multi-mount alias routing, Hashline v2 editing, artifact spilling, inline LSP diagnostics, built-in skills, and SnapCompact visual frame packing.
+Look up the 32 MCP tools, then use the Hashline v2 reference for patch syntax, file tags, and recovery.
 
 ---
 
@@ -9,7 +9,7 @@ This reference documents the MCP wire contract, all 32 native tools (Categories 
 - **Tool naming**: Lowercase `snake_case`, fixed 32-tool catalog.
 - **Annotations**: Every tool declares `destructiveHint: false` and `openWorldHint: false`. `readOnlyHint` reflects the tool's read-only status unless `forceReadOnlyAnnotations` is enabled.
 - **Multi-mount addressing**: When multiple directories are attached to a profile Hub via `webjjonku up`:
-  - Any file path tool accepts `<alias>/<relative-path>` (for example `frontend/src/App.tsx`) to target another mount without switching the active root.
+  - Use `<alias>/<relative-path>` (for example `frontend/src/App.tsx`) to reach another mount without switching roots. If the active directory contains an entry named after the other mount's alias, that entry wins. Use the absolute path to reach the other mount.
   - `exec_command`, `git_status`, `git_log`, `show_diff`, `git_commit`, and `git_push` accept an optional `workspace` parameter (mount alias or canonical root path) and automatically execute using that mount's captured shell environment.
 
 ---
@@ -19,21 +19,21 @@ This reference documents the MCP wire contract, all 32 native tools (Categories 
 ### Category A: Workspace and environment (5 tools)
 
 1. `get_agent_brief`: Returns the 5-layer agent brief (Discipline, Environment, Saved State, Skills, and project doc).
-2. `list_projects`: Lists all attached workspace mounts (aliases, paths, active marker, and effective Git email).
-3. `set_project_root`: Switches the active workspace root within allowed roots, with optional detached git worktree creation (`create_worktree=true`).
+2. `list_projects`: Lists projects under the allowed roots. Mounted roots include their aliases and Git email when available.
+3. `set_project_root`: Switches the active workspace root within allowed roots, with optional detached git worktree creation (`create_worktree=true`). With an explicit `chat_id`, only that chat switches. A failed save leaves the previous selection in place.
 4. `get_environment`: Returns OS/arch, active `cwd`, allowed roots, shell metadata, capability flags, active exec sessions, and active LSP servers.
 5. `get_project_doc`: Re-reads the highest-precedence project instruction file (`AGENTS.override.md` -> `AGENTS.md` -> `GEMINI.md` -> `CLAUDE.md`, `32 KiB` cap).
 
 ### Category B: File operations and search (8 tools)
 
 6. `read_file`: Reads workspace files or `artifact://N` logs with inline selectors (`:N`, `:A-B`, `:A+N`, `:-N`, `:A-B,C-D`, `:raw`), folding on 100+ line files, `[PATH#4HEX]` tags, and duplicate-read caching (`force=true` to re-emit).
-7. `batch_read`: Runs up to 16 parallel `read`, `grep`, and `glob` sub-requests with deduplication, fair water-filling per-item budget quotas, and deferred read-cache/provenance commits (truncated reads never poison the duplicate-read cache).
+7. `batch_read`: Runs up to 16 `read`, `grep`, and `glob` requests in parallel. It runs duplicates once and shares the output budget among distinct requests. A truncated read does not mark the whole file as read.
 8. `write_file`: Atomically writes files via `*os.Root` with optional `expected_tag` guard, NUL byte rejection, edit-boundary reversible secret restoration, and protected inline post-edit LSP diagnostics.
 9. `edit`: Applies Hashline v2 patches (`PUT`, `CUT`, `@name` registers, `REM`, `MV`, `[PATH#NEW]`) with replaced-boundary summaries, delimiter/syntax balance warnings, Myers stale-tag recovery, and protected inline post-edit LSP diagnostics.
 10. `list_directory`: Lists directory entries with type and size metadata.
 11. `tree`: Bounded recursive ASCII directory tree.
 12. `glob`: `doublestar/v4` file matching sorted by mtime descending.
-13. `grep`: Searches file contents via `rg --json` (with Pure Go RE2 fallback), sensitive-path filtering, prefix-folded output, and `EditStore` tag seeding.
+13. `grep`: Searches with `rg --json` or Go's RE2 fallback, filters sensitive paths, and groups results by path. In `files_only` mode, each displayed file counts once.
 
 ### Category C: Language Server Protocol (1 tool)
 
@@ -41,8 +41,8 @@ This reference documents the MCP wire contract, all 32 native tools (Categories 
 
 ### Category D: Execution and shell (2 tools)
 
-15. `exec_command`: Executes commands in the target workspace using its captured shell environment (with `PWD` synced and `WEBJJONKU_*` scrubbed), auto-promoting long runs to a resident `session_id`.
-16. `write_stdin`: Polls output, sends stdin, or sends `\u0003` interrupt to an active exec session.
+15. `exec_command`: Runs commands in the target workspace's shell environment. It sets `PWD`, removes internal `WEBJJONKU_*` variables, and returns a `session_id` for long runs.
+16. `write_stdin`: Polls output, sends stdin, or sends `\u0003` interrupt to an active exec session. On pipes without deadline support, cancelling a blocked write closes the input stream. You can still poll output or interrupt the process. Cancelling a queued write leaves the active one alone.
 
 ### Category E: Git operations (5 tools)
 
@@ -72,12 +72,12 @@ This reference documents the MCP wire contract, all 32 native tools (Categories 
 
 ## Hashline v2 editing reference (agent guide)
 
-`edit` applies line-anchored patches against tracked file snapshots. It is designed so an AI agent does not need to copy unchanged surrounding context, does not silently overwrite concurrent changes, and can batch multi-hunk or cross-file refactors in one tool call.
+`edit` uses snapshot tags and line numbers. You can change several ranges or files in one call without copying the surrounding text.
 
 ### 1. Snapshot tags (`[PATH#4HEX]`)
 
-- Every `read_file` response begins with a header like `[internal/app/server.go#4A12]` where `4A12` is the 4-character uppercase hex tag computed from the lower 16 bits of `xxh32` over the file content (BOM-stripped, CRLF-normalized, trailing spaces/tabs per line ignored).
-- `grep` seeds `EditStore` for matched lines, and every successful `edit` or `write_file` returns the updated `[PATH#NEWTAG]` so you can chain edits without re-reading the file.
+- A tagged `read_file` response begins with a header like `[internal/app/server.go#4A12]` where `4A12` is the 4-character uppercase hex tag computed from the lower 16 bits of `xxh32` over the file content (BOM-stripped, CRLF-normalized, trailing spaces/tabs per line ignored).
+- For files with retained snapshots, `grep` records complete lines shown to the current chat in `EditStore`. Clipped lines, omitted rows, and filenames alone do not count as viewed lines. When `edit` or `write_file` returns `[PATH#NEWTAG]`, use that tag for the next edit.
 - Files up to `4 MiB` retain full snapshots for seen-line tracking and stale-tag recovery; files from `4 MiB` to `64 MiB` are tagged without retained snapshots; files over `64 MiB` are untagged.
 - On write, `edit` preserves the original file's UTF-8 BOM, per-line mixed LF/CRLF line endings, and trailing newline style, and rejects binary files or patches containing NUL bytes.
 - To create a new file inside the same transactional `edit` call (including pasting a `CUT @name` register into the new file), start a section with `[PATH#NEW]` and use `PUT >$:`, `PUT >$ @name`, or `PUT <1:`. `[PATH#NEW]` fails closed if the file already exists (unless removed by an earlier `REM` in the same patch).
@@ -90,7 +90,7 @@ This reference documents the MCP wire contract, all 32 native tools (Categories 
 - Start each target file with `[PATH#4HEX]`, followed by one or more directives (`PUT`, `CUT`, `REM`, `MV`).
 - **Original snapshot coordinates**: Every line number inside a `[PATH#4HEX]` section refers to the 1-based line numbers of that snapshot, even when you put multiple hunks in the same section.
 - **No partial overlap**: Two concrete range operations (`PUT` / `CUT`) in the same section must not partially overlap. (Exact duplicate range hunks coalesce to the last hunk with a warning.)
-- **Transactional staging**: Every section in a multi-file patch is parsed, validated, and staged in memory before any file is written atomically via `*os.Root`. If any section fails, nothing is written to disk.
+- **Transactional staging**: `edit` validates every section before writing. If validation fails, no file changes. Each file replacement through `*os.Root` is atomic, but the patch as a whole is not. If a later write fails, `edit` tries to restore earlier files and their permissions. If a file changed again, rollback reports a conflict. Inspect affected paths before retrying.
 
 ### 3. Payload line rules (`+` prefix)
 
@@ -136,7 +136,7 @@ When you use `N*` (`PUT N*:`, `PUT >N*:`, `CUT N*`, `PUT N* @reg`), Hashline v2 
 
 - **Go (`.go`)**: Parsed with `go/parser`; matches the widest AST construct starting at line `N` (`FuncDecl`, `GenDecl`, `TypeSpec`, `BlockStmt`, `IfStmt`, `ForStmt`, `RangeStmt`, `SwitchStmt`, `SelectStmt`, `CaseClause`, `CompositeLit`, `FuncLit`).
 - **Indentation languages (`.py`, `.pyi`, `.yaml`, `.yml`, `.nim`)**: Line `N` must open an indented block (trailing `:` in Python/Nim, or `:` / leading `-` in YAML) and spans through the last deeper-indented body line.
-- **Markdown (`.md`, `.mdx`)**: Line `N` must be a heading (`#`..`######`) and spans until the next heading of the same or higher level.
+- **Markdown (`.md`, `.mdx`)**: Line `N` must be a heading (`#`..`######`) and spans until the next heading of the same or higher level. Headings inside fenced code blocks do not start or end a section.
 - **Brace languages (JS, TS, Rust, C, C++, Java, etc.)**: Matches balanced `{ ... }` starting on line `N` (or Allman `{` on line `N+1`), skipping comments, strings, and Rust lifetimes.
 - If a block cannot be resolved unambiguously, `edit` fails closed and suggests using an explicit `PUT N.=M:` range.
 
@@ -189,7 +189,7 @@ PUT >12:
 
 ### 8. Provenance, unseen-line reveal, and stale-tag recovery
 
-- **Seen-line provenance**: `EditStore` tracks which lines you have observed via `read_file` or `grep`. If you try to edit unseen lines, `edit` rejects the write and reveals up to `40` unseen lines inline (when lines are at most `512` columns wide) while marking them seen so your immediate retry succeeds without an extra `read_file` call.
+- **Seen-line provenance**: `EditStore` tracks lines shown by `read_file` or `grep`. If `edit` rejects an unseen range, it marks the revealed lines as seen only when it can show the entire range: at most `40` lines, each at most `512` Unicode code points wide. If the preview is truncated or too wide, use `read_file` before retrying.
 - **Myers stale-tag recovery**: If a file changed on disk since `#4HEX` and the old snapshot is still retained, `edit` runs Myers diff recovery guarded by 5 mislanding checks:
   1. Adjacent context match around anchored lines
   2. Uniform line offset across all anchors in the section
@@ -199,4 +199,4 @@ PUT >12:
   - Bare `MV` or `REM` on a stale tag always rejects.
   - If any guard fails, `edit` returns `TagMismatchError` containing the current `[PATH#ACTUAL]` tag and `+/-2` lines around your referenced anchors so you can retry.
 - **No-op loop protection**: Submitting the same no-op patch 3 times in a row triggers a hard stop to prevent infinite agent loops.
-- **Verify without re-reading**: Every successful `edit` returns `[PATH#NEWTAG]`, a compact diff preview, and inline LSP diagnostics. Use that response instead of calling `read_file` again.
+- **Verify without re-reading**: Check the diff preview, `[PATH#NEWTAG]`, and any inline LSP diagnostics in the `edit` response. Use `read_file` if the response omits context you need.
