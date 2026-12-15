@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"gosuda.org/webjjonku/internal/chatctx"
 )
 
 func TestTouchChatRootRefreshesCachedDefault(t *testing.T) {
@@ -127,7 +129,7 @@ func TestGeneratedMountIDDoesNotReplaceLiveMount(t *testing.T) {
 			c := attach("", "c")
 			check := func(mt Mount) {
 				t.Helper()
-				res, err := mgr.ResolvePathInWorkspace(mt.Alias, ".")
+				res, err := mgr.ResolvePathInWorkspaceFor(chatctx.DefaultID, mt.Alias, ".")
 				if err != nil || res.AbsPath != mt.Root {
 					t.Fatalf("resolve %q after mount churn = %q, %v; want %q", mt.Alias, res.AbsPath, err, mt.Root)
 				}
@@ -140,7 +142,7 @@ func TestGeneratedMountIDDoesNotReplaceLiveMount(t *testing.T) {
 				t.Fatal(err)
 			}
 			check(c)
-			if got, err := mgr.RootForWorkspace(static); err != nil || got != static {
+			if got, err := mgr.RootForWorkspaceHintFor(chatctx.DefaultID, static, ""); err != nil || got != static {
 				t.Fatalf("static root after detach = %q, %v; want %q", got, err, static)
 			}
 		})
@@ -177,7 +179,7 @@ func TestExplicitMountReplacementReleasesOnlyUnusedRoots(t *testing.T) {
 		t.Fatal("could not select the original mount")
 	}
 	current := attach(t.TempDir())
-	if got, err := mgr.RootForWorkspace(old.Alias); err != nil || got != current.Root {
+	if got, err := mgr.RootForWorkspaceHintFor(chatctx.DefaultID, old.Alias, ""); err != nil || got != current.Root {
 		t.Fatalf("replacement alias = %q, %v; want %q", got, err, current.Root)
 	}
 	if _, err := mgr.OpenRoot(old.Root); !errors.Is(err, ErrOutsideWorkspace) {
@@ -248,10 +250,9 @@ func TestMountsAliasRoutingEnvIsolationAndDotGitGuard(t *testing.T) {
 		t.Fatalf("got root=%q rel=%q, want root=%q rel=index.ts", resB.Root, resB.RelPath, dirB)
 	}
 
-	// ResolvePathInWorkspace targets a specific alias explicitly.
-	resA, err := mgr.ResolvePathInWorkspace("api", "server.go")
+	resA, err := mgr.ResolvePathInWorkspaceFor(chatctx.DefaultID, "api", "server.go")
 	if err != nil {
-		t.Fatalf("ResolvePathInWorkspace(api, server.go): %v", err)
+		t.Fatalf("ResolvePathInWorkspaceFor(api, server.go): %v", err)
 	}
 	if resA.Root != dirA || resA.RelPath != "server.go" {
 		t.Fatalf("got root=%q rel=%q, want root=%q rel=server.go", resA.Root, resA.RelPath, dirA)

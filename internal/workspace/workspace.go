@@ -478,25 +478,6 @@ func (m *Manager) releaseMountRootLocked(root string) error {
 	return nil
 }
 
-// UpdateMountEnv replaces the in-memory shell environment snapshot for mount id.
-func (m *Manager) UpdateMountEnv(id string, env []string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, mt := range m.mounts {
-		if mt.ID == id {
-			clear(mt.Env)
-			if len(env) > 0 {
-				mt.Env = make([]string, len(env))
-				copy(mt.Env, env)
-			} else {
-				mt.Env = nil
-			}
-			return true
-		}
-	}
-	return false
-}
-
 // Mounts returns a safe snapshot copy of all registered workspace mounts (excluding raw Env).
 func (m *Manager) Mounts() []Mount {
 	m.mu.RLock()
@@ -546,19 +527,6 @@ func (m *Manager) EnvForPath(absOrRoot string) []string {
 	return out
 }
 
-// RootForWorkspace resolves a mount alias or allowed canonical path to its root path.
-func (m *Manager) RootForWorkspace(workspaceRef string) (string, error) {
-	return m.RootForWorkspaceHint(workspaceRef, "")
-}
-
-// RootForWorkspaceHint behaves like RootForWorkspace and enriches ErrRootNotFound
-// with available mount aliases and a nested-subdirectory/git-repo parameter hint
-// (subParam such as "path" or "workdir") when workspaceRef matches a subdirectory
-// under the active workspace root.
-func (m *Manager) RootForWorkspaceHint(workspaceRef, subParam string) (string, error) {
-	return m.RootForWorkspaceHintFor(chatctx.DefaultID, workspaceRef, subParam)
-}
-
 // RootForWorkspaceHintFor resolves workspaceRef using chatID's active workspace root.
 func (m *Manager) RootForWorkspaceHintFor(chatID, workspaceRef, subParam string) (string, error) {
 	ref := strings.TrimSpace(workspaceRef)
@@ -574,21 +542,11 @@ func (m *Manager) RootForWorkspaceHintFor(chatID, workspaceRef, subParam string)
 	if m.closed {
 		return "", ErrClosed
 	}
-	for _, mt := range m.mounts {
-		if mt.Alias == ref {
-			return mt.Root, nil
-		}
+	if mt := m.mountForAliasLocked(ref); mt != nil {
+		return mt.Root, nil
 	}
-	for _, mt := range m.mounts {
-		if strings.EqualFold(mt.Alias, ref) {
-			return mt.Root, nil
-		}
-	}
-	cleaned := filepath.Clean(ref)
-	for _, r := range m.roots {
-		if r == cleaned {
-			return r, nil
-		}
+	if idx := slices.Index(m.roots, filepath.Clean(ref)); idx >= 0 {
+		return m.roots[idx], nil
 	}
 
 	aliases := make([]string, 0, len(m.mounts))
@@ -602,22 +560,8 @@ func (m *Manager) RootForWorkspaceHintFor(chatID, workspaceRef, subParam string)
 	if len(aliases) > 0 {
 		hints = append(hints, fmt.Sprintf("available workspaces: %s", strings.Join(aliases, ", ")))
 	}
-	activeRoot := m.activeRootForLocked(chatID)
-	if activeRoot != "" && !filepath.IsAbs(ref) && !strings.Contains(ref, "..") {
-		cand := filepath.Clean(filepath.Join(activeRoot, ref))
-		if _, ok := withinRoot(activeRoot, cand, isCaseInsensitiveOS(m.env.goos)); ok {
-			if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
-				kind := "subdirectory"
-				if _, gitErr := os.Stat(filepath.Join(cand, ".git")); gitErr == nil {
-					kind = "nested git repository"
-				}
-				paramHint := fmt.Sprintf("path=%q or workdir=%q", ref, ref)
-				if strings.TrimSpace(subParam) != "" {
-					paramHint = fmt.Sprintf("%s=%q", strings.TrimSpace(subParam), ref)
-				}
-				hints = append(hints, fmt.Sprintf("%q is a %s under active root; omit workspace and pass %s instead", ref, kind, paramHint))
-			}
-		}
+	if hint := m.workspaceSubdirHintLocked(chatID, ref, subParam); hint != "" {
+		hints = append(hints, hint)
 	}
 	if len(hints) > 0 {
 		return "", fmt.Errorf("workspace %q: %w (%s)", workspaceRef, ErrRootNotFound, strings.Join(hints, "; "))
@@ -625,10 +569,42 @@ func (m *Manager) RootForWorkspaceHintFor(chatID, workspaceRef, subParam string)
 	return "", fmt.Errorf("workspace %q: %w", workspaceRef, ErrRootNotFound)
 }
 
-// ResolvePathInWorkspace resolves relOrAbs relative to workspaceRef (a mount alias or root path)
-// without mutating global activeRoot. If workspaceRef is empty, it delegates to ResolvePath.
-func (m *Manager) ResolvePathInWorkspace(workspaceRef, relOrAbs string) (ResolvedPath, error) {
-	return m.ResolvePathInWorkspaceFor(chatctx.DefaultID, workspaceRef, relOrAbs)
+func (m *Manager) mountForAliasLocked(ref string) *Mount {
+	var folded *Mount
+	for _, mt := range m.mounts {
+		if mt.Alias == ref {
+			return mt
+		}
+		if folded == nil && strings.EqualFold(mt.Alias, ref) {
+			folded = mt
+		}
+	}
+	return folded
+}
+
+func (m *Manager) workspaceSubdirHintLocked(chatID, ref, subParam string) string {
+	activeRoot := m.activeRootForLocked(chatID)
+	if activeRoot == "" || filepath.IsAbs(ref) || strings.Contains(ref, "..") {
+		return ""
+	}
+	cand := filepath.Join(activeRoot, ref)
+	if _, ok := withinRoot(activeRoot, cand, isCaseInsensitiveOS(m.env.goos)); !ok {
+		return ""
+	}
+	if info, err := os.Stat(cand); err != nil || !info.IsDir() {
+		return ""
+	}
+	kind := "subdirectory"
+	if _, err := os.Stat(filepath.Join(cand, ".git")); err == nil {
+		kind = "nested git repository"
+	}
+	var paramHint string
+	if param := strings.TrimSpace(subParam); param != "" {
+		paramHint = fmt.Sprintf("%s=%q", param, ref)
+	} else {
+		paramHint = fmt.Sprintf("path=%q or workdir=%q", ref, ref)
+	}
+	return fmt.Sprintf("%q is a %s under active root; omit workspace and pass %s instead", ref, kind, paramHint)
 }
 
 // ResolvePathInWorkspaceFor resolves relOrAbs relative to workspaceRef using chatID's active root.
@@ -640,7 +616,7 @@ func (m *Manager) ResolvePathInWorkspaceFor(chatID, workspaceRef, relOrAbs strin
 	if err != nil {
 		return ResolvedPath{}, err
 	}
-	if strings.TrimSpace(relOrAbs) == "" || strings.TrimSpace(relOrAbs) == "." {
+	if trimmed := strings.TrimSpace(relOrAbs); trimmed == "" || trimmed == "." {
 		return m.ResolvePathFor(chatID, baseRoot)
 	}
 	if filepath.IsAbs(relOrAbs) {
