@@ -1,9 +1,9 @@
 # Web MCP System Prompt Guide
 
-WebJjonku uses a three-layer instruction model for **Gemini 4 Carbon / Neon** and **OpenAI Astra / GPT-5 series** over Web MCP (Google Gemini Web Gems, ChatGPT Web Custom GPTs / Projects, and HTTP MCP clients):
+Use these instructions with Gemini Web, ChatGPT Web, or another HTTP MCP client. Keep the client's instructions separate from the project details WebJjonku supplies at runtime:
 
-1. **Client System Prompt (this guide)**: Structured with consistent XML delimiters (`<role>`, `<instruction_hierarchy>`, `<execution_policy>`, `<context_gathering>`, `<editing_protocol>`, `<verification_and_safety>`, `<parallel_and_subagents>`, `<output_contract>`), static cache-friendly ordering, bias toward action (curbing unnecessary approval-pause loops), and indirect prompt-injection boundaries.
-2. **MCP Server Instructions and `get_agent_brief`**: Served dynamically by `webjjonku` (`internal/prompt/prompt.go`), supplying live workspace paths, OS/shell details, capability flags, saved plans/memory notes, and skills that allow implicit invocation. If none qualify, the brief omits the skills section.
+1. **Client system prompt**: Set the assistant's role, instructions, and working rules once. The XML sections (`<role>`, `<instruction_hierarchy>`, `<execution_policy>`, `<context_gathering>`, `<editing_protocol>`, `<verification_and_safety>`, `<parallel_and_subagents>`, `<output_contract>`) separate these rules from the material the assistant reads.
+2. **MCP server instructions and `get_agent_brief`**: `webjjonku` supplies the current workspace, OS, shell, permissions, saved plan, and memory notes (`internal/prompt/prompt.go`). The brief lists skills that allow implicit invocation. It omits the list if none qualify.
 3. **Project Instruction File (repository conventions)**: `AGENTS.override.md` -> `AGENTS.md` -> `GEMINI.md` -> `CLAUDE.md` in the active repository root. The first matching file contributes up to 32 KiB of UTF-8 text after `--- project-doc ---` in `get_agent_brief`.
 
 ---
@@ -72,7 +72,7 @@ You are an autonomous local software engineering agent operating on the user's r
 
 ## Minimal System Prompt (Short Version)
 
-If your client limits custom instructions by character count, paste this compact XML bootstrap prompt and let `get_agent_brief` and `skills_read(name="hashline-edit-verify")` provide the full details:
+If the full prompt exceeds your client's character limit, paste the shorter version. Use `get_agent_brief` and `skills_read(name="hashline-edit-verify")` for the remaining instructions:
 
 ```xml
 <role>
