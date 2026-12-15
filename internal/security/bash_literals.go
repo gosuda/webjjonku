@@ -213,111 +213,126 @@ func decodeAnsiCSpan(s string, start int) (string, int) {
 	return out.String(), len(s)
 }
 
-func decodeAnsiCEscape(out *strings.Builder, s string, i int, truncated bool) (int, bool) {
-	writeByte := func(b byte) bool {
-		if b == 0 {
-			return true
-		}
-		if !truncated {
-			out.WriteByte(b)
-		}
-		return false
-	}
-	writeRune := func(r rune) bool {
-		if r == 0 {
-			return true
-		}
-		if !truncated {
-			out.WriteRune(r)
-		}
-		return false
-	}
+var ansiCSimpleEscapes = map[byte]byte{
+	'a':  '\a',
+	'b':  '\b',
+	'e':  0x1b,
+	'E':  0x1b,
+	'f':  '\f',
+	'n':  '\n',
+	'r':  '\r',
+	't':  '\t',
+	'v':  '\v',
+	'\\': '\\',
+	'\'': '\'',
+	'"':  '"',
+	'?':  '?',
+}
 
+type ansiCEscapeSink struct {
+	out       *strings.Builder
+	truncated bool
+}
+
+func (sink ansiCEscapeSink) writeByte(b byte) bool {
+	if b == 0 {
+		return true
+	}
+	if !sink.truncated {
+		sink.out.WriteByte(b)
+	}
+	return false
+}
+
+func (sink ansiCEscapeSink) writeRune(r rune) bool {
+	if r == 0 {
+		return true
+	}
+	if !sink.truncated {
+		sink.out.WriteRune(r)
+	}
+	return false
+}
+
+func (sink ansiCEscapeSink) writeLiteral(literal string) {
+	if !sink.truncated {
+		sink.out.WriteString(literal)
+	}
+}
+
+func decodeAnsiCEscape(out *strings.Builder, s string, i int, truncated bool) (int, bool) {
+	sink := ansiCEscapeSink{out: out, truncated: truncated}
 	esc := s[i+1]
+	if b, ok := ansiCSimpleEscapes[esc]; ok {
+		return i + 2, sink.writeByte(b)
+	}
 	switch esc {
-	case 'a':
-		return i + 2, writeByte('\a')
-	case 'b':
-		return i + 2, writeByte('\b')
-	case 'e', 'E':
-		return i + 2, writeByte(0x1b)
-	case 'f':
-		return i + 2, writeByte('\f')
-	case 'n':
-		return i + 2, writeByte('\n')
-	case 'r':
-		return i + 2, writeByte('\r')
-	case 't':
-		return i + 2, writeByte('\t')
-	case 'v':
-		return i + 2, writeByte('\v')
-	case '\\', '\'', '"', '?':
-		return i + 2, writeByte(esc)
 	case 'c':
-		if i+2 < len(s) {
-			ctrl := s[i+2]
-			if ctrl == '?' {
-				return i + 3, writeByte(0x7f)
-			}
-			if ctrl == '\\' && i+3 < len(s) && s[i+3] == '\\' {
-				return i + 4, writeByte(0x1c)
-			}
-			return i + 3, writeByte(ctrl & 0x1f)
-		}
-		if !truncated {
-			out.WriteString(`\c`)
-		}
-		return i + 2, false
+		return ansiCControlEscape(sink, s, i)
 	case 'x':
-		end := min(i+4, len(s))
-		hexDigits := takeHex(s[i+2 : end])
-		if len(hexDigits) > 0 {
-			if v, err := strconv.ParseUint(hexDigits, 16, 8); err == nil {
-				return i + 2 + len(hexDigits), writeByte(byte(v))
-			}
-		}
-		if !truncated {
-			out.WriteString(`\x`)
-		}
-		return i + 2, false
-	case 'u':
-		end := min(i+6, len(s))
-		hexDigits := takeHex(s[i+2 : end])
-		if len(hexDigits) > 0 {
-			if v, err := strconv.ParseUint(hexDigits, 16, 32); err == nil && utf8.ValidRune(rune(v)) {
-				return i + 2 + len(hexDigits), writeRune(rune(v))
-			}
-		}
-		if !truncated {
-			out.WriteString(`\u`)
-		}
-		return i + 2, false
-	case 'U':
-		end := min(i+10, len(s))
-		hexDigits := takeHex(s[i+2 : end])
-		if len(hexDigits) > 0 {
-			if v, err := strconv.ParseUint(hexDigits, 16, 32); err == nil && utf8.ValidRune(rune(v)) {
-				return i + 2 + len(hexDigits), writeRune(rune(v))
-			}
-		}
-		if !truncated {
-			out.WriteString(`\U`)
-		}
-		return i + 2, false
+		return ansiCHexEscape(sink, s, i)
+	case 'u', 'U':
+		return ansiCUnicodeEscape(sink, s, i, esc)
 	default:
-		if esc >= '0' && esc <= '7' {
-			end := min(i+4, len(s))
-			octDigits := takeOctal(s[i+1 : end])
-			if v, err := strconv.ParseUint(octDigits, 8, 16); err == nil {
-				return i + 1 + len(octDigits), writeByte(byte(v))
-			}
-		}
-		if !truncated {
-			out.WriteByte('\\')
-			out.WriteByte(esc)
-		}
+		return ansiCOctalEscape(sink, s, i, esc)
+	}
+}
+
+func ansiCControlEscape(sink ansiCEscapeSink, s string, i int) (int, bool) {
+	if i+2 >= len(s) {
+		sink.writeLiteral(`\c`)
 		return i + 2, false
 	}
+	ctrl := s[i+2]
+	if ctrl == '?' {
+		return i + 3, sink.writeByte(0x7f)
+	}
+	if ctrl == '\\' && i+3 < len(s) && s[i+3] == '\\' {
+		return i + 4, sink.writeByte(0x1c)
+	}
+	return i + 3, sink.writeByte(ctrl & 0x1f)
+}
+
+func ansiCHexEscape(sink ansiCEscapeSink, s string, i int) (int, bool) {
+	hexDigits := takeHex(s[i+2 : min(i+4, len(s))])
+	if len(hexDigits) > 0 {
+		if v, err := strconv.ParseUint(hexDigits, 16, 8); err == nil {
+			return i + 2 + len(hexDigits), sink.writeByte(byte(v))
+		}
+	}
+	sink.writeLiteral(`\x`)
+	return i + 2, false
+}
+
+func ansiCUnicodeEscape(sink ansiCEscapeSink, s string, i int, esc byte) (int, bool) {
+	limit := i + 6
+	literal := `\u`
+	if esc == 'U' {
+		limit = i + 10
+		literal = `\U`
+	}
+	hexDigits := takeHex(s[i+2 : min(limit, len(s))])
+	if len(hexDigits) > 0 {
+		if v, err := strconv.ParseUint(hexDigits, 16, 32); err == nil && utf8.ValidRune(rune(v)) {
+			return i + 2 + len(hexDigits), sink.writeRune(rune(v))
+		}
+	}
+	sink.writeLiteral(literal)
+	return i + 2, false
+}
+
+func ansiCOctalEscape(sink ansiCEscapeSink, s string, i int, esc byte) (int, bool) {
+	if esc >= '0' && esc <= '7' {
+		octDigits := takeOctal(s[i+1 : min(i+4, len(s))])
+		if v, err := strconv.ParseUint(octDigits, 8, 16); err == nil {
+			return i + 1 + len(octDigits), sink.writeByte(byte(v))
+		}
+	}
+	if !sink.truncated {
+		sink.out.WriteByte('\\')
+		sink.out.WriteByte(esc)
+	}
+	return i + 2, false
 }
 
 func takeHex(s string) string {
@@ -444,11 +459,8 @@ func needsWindowsPassForAST(file *syntax.File, src string, effectiveSrc string) 
 			return true
 		}
 
-		// Skip descending into quoted heredoc bodies.
-		if r, ok := node.(*syntax.Redirect); ok {
-			if (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) && isQuotedHeredocDelim(r.Word) {
-				return false
-			}
+		if isQuotedHeredocRedirect(node) {
+			return false
 		}
 
 		inDbl := quoteStack[len(quoteStack)-1]
@@ -456,17 +468,14 @@ func needsWindowsPassForAST(file *syntax.File, src string, effectiveSrc string) 
 		switch n := node.(type) {
 		case *syntax.DblQuoted:
 			nextInDbl = true
-			raw := sliceNodeRaw(src, n)
-			if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-				if hasDblQuotedWindowsPathBS(raw[1 : len(raw)-1]) {
-					needed = true
-					return false
-				}
+			if dblQuotedPathNeedsPass(n, src) {
+				needed = true
+				return false
 			}
 		case *syntax.CmdSubst, *syntax.ProcSubst:
 			nextInDbl = false
 		case *syntax.Lit:
-			if !inDbl && hasUnquotedWindowsPathBS(n.Value) {
+			if unquotedLitNeedsPass(n, inDbl) {
 				needed = true
 				return false
 			}
@@ -476,6 +485,23 @@ func needsWindowsPassForAST(file *syntax.File, src string, effectiveSrc string) 
 	})
 
 	return needed
+}
+
+func isQuotedHeredocRedirect(node syntax.Node) bool {
+	r, ok := node.(*syntax.Redirect)
+	return ok && (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) && isQuotedHeredocDelim(r.Word)
+}
+
+func dblQuotedPathNeedsPass(n *syntax.DblQuoted, src string) bool {
+	raw := sliceNodeRaw(src, n)
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	return hasDblQuotedWindowsPathBS(raw[1 : len(raw)-1])
+}
+
+func unquotedLitNeedsPass(lit *syntax.Lit, inDbl bool) bool {
+	return !inDbl && hasUnquotedWindowsPathBS(lit.Value)
 }
 
 func hasDblQuotedWindowsPathBS(body string) bool {

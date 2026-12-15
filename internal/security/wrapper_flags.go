@@ -17,60 +17,26 @@ func skipEnvFlags(args []decodedArg, start int) (int, []string) {
 			i++
 			continue
 		}
-		if tok == "--split-string" {
-			if i+1 < len(args) {
-				payloads = append(payloads, args[i+1].posix)
-				i += 2
-			} else {
-				i++
-			}
+		if tok == "--split-string" && i+1 < len(args) {
+			payloads = append(payloads, args[i+1].posix)
+			i += 2
 			continue
 		}
-		if strings.HasPrefix(tok, "--split-string=") {
-			payloads = append(payloads, strings.TrimPrefix(tok, "--split-string="))
+		if rest, ok := strings.CutPrefix(tok, "--split-string="); ok {
+			payloads = append(payloads, rest)
 			i++
 			continue
 		}
 		if strings.HasPrefix(tok, "--") {
-			if envValueFlags[tok] {
-				i += 2
-			} else {
-				i++
-			}
+			i += longFlagAdvance(tok, envValueFlags)
 			continue
 		}
 		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
-			consumed := false
-			for k := 1; k < len(tok); k++ {
-				c := tok[k]
-				if c == 'S' {
-					rest := tok[k+1:]
-					if rest != "" {
-						payloads = append(payloads, rest)
-						i++
-					} else if i+1 < len(args) {
-						payloads = append(payloads, args[i+1].posix)
-						i += 2
-					} else {
-						i++
-					}
-					consumed = true
-					break
-				}
-				short := "-" + string(c)
-				if envValueFlags[short] {
-					if k == len(tok)-1 {
-						i += 2
-					} else {
-						i++
-					}
-					consumed = true
-					break
-				}
+			advance, payload, hasPayload := envShortFlagAdvance(args, i, tok)
+			if hasPayload {
+				payloads = append(payloads, payload)
 			}
-			if !consumed {
-				i++
-			}
+			i += advance
 			continue
 		}
 		if isEnvAssignment(args[i].raw) || isEnvAssignment(tok) {
@@ -80,6 +46,46 @@ func skipEnvFlags(args []decodedArg, start int) (int, []string) {
 		break
 	}
 	return min(i, len(args)), payloads
+}
+
+func envShortFlagAdvance(args []decodedArg, i int, tok string) (int, string, bool) {
+	for k := 1; k < len(tok); k++ {
+		if tok[k] == 'S' {
+			if rest := tok[k+1:]; rest != "" {
+				return 1, rest, true
+			}
+			if i+1 < len(args) {
+				return 2, args[i+1].posix, true
+			}
+			return 1, "", false
+		}
+		if envValueFlags["-"+string(tok[k])] {
+			if k == len(tok)-1 {
+				return 2, "", false
+			}
+			return 1, "", false
+		}
+	}
+	return 1, "", false
+}
+
+func longFlagAdvance(tok string, valueFlags map[string]bool) int {
+	if valueFlags[tok] {
+		return 2
+	}
+	return 1
+}
+
+func shortFlagAdvance(tok string, valueFlags map[string]bool) int {
+	for k := 1; k < len(tok); k++ {
+		if valueFlags["-"+string(tok[k])] {
+			if k == len(tok)-1 {
+				return 2
+			}
+			return 1
+		}
+	}
+	return 1
 }
 
 func skipWrapperFlags(args []decodedArg, valueFlags map[string]bool, skipAssignments bool) int {
@@ -95,30 +101,11 @@ func skipWrapperFlags(args []decodedArg, valueFlags map[string]bool, skipAssignm
 			continue
 		}
 		if strings.HasPrefix(tok, "--") {
-			if valueFlags[tok] {
-				i += 2
-			} else {
-				i++
-			}
+			i += longFlagAdvance(tok, valueFlags)
 			continue
 		}
 		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
-			consumed := false
-			for k := 1; k < len(tok); k++ {
-				short := "-" + string(tok[k])
-				if valueFlags[short] {
-					if k == len(tok)-1 {
-						i += 2
-					} else {
-						i++
-					}
-					consumed = true
-					break
-				}
-			}
-			if !consumed {
-				i++
-			}
+			i += shortFlagAdvance(tok, valueFlags)
 			continue
 		}
 		if skipAssignments && (isEnvAssignment(args[i].raw) || isEnvAssignment(tok)) {

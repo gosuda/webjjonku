@@ -5,6 +5,45 @@ import (
 	"strings"
 )
 
+type arithSpan struct {
+	start       int
+	end         int
+	isExpansion bool
+	inDblQuote  bool
+}
+
+type arithFrameKind int
+
+const (
+	arithTop arithFrameKind = iota
+	arithDblQuote
+	arithCmdSubst
+	arithBacktick
+	arithParen
+	arithParamExp
+	arithCase
+)
+
+type arithCmdFrame struct {
+	kind            arithFrameKind
+	openIdx         int
+	isInnerOf2      bool
+	isArithCand     bool
+	hasSemi         bool
+	inDblQuote      bool
+	caseInBody      bool
+	caseInPat       bool
+	caseSawPatToken bool
+	atCmdPos        bool
+	afterFuncKw     bool
+}
+
+type arithCmdScan struct {
+	cmd   string
+	stack []arithCmdFrame
+	spans []arithSpan
+}
+
 // neutralizeNonForArithmCmds replaces outermost non-for `(( ... ))` arithmetic commands
 // and `$(( ... ))` arithmetic expansions (closing at `))` with no top-level `;`) with
 // `( true <preserved substs> )` or `$( true <preserved substs> )` so LangBash can parse
@@ -13,450 +52,483 @@ func neutralizeNonForArithmCmds(cmd string) (string, bool) {
 	if !strings.Contains(cmd, "((") {
 		return cmd, false
 	}
-
-	type span struct {
-		start       int
-		end         int
-		isExpansion bool
-		inDblQuote  bool
+	s := &arithCmdScan{
+		cmd:   cmd,
+		stack: []arithCmdFrame{{kind: arithTop, atCmdPos: true}},
 	}
-	var spans []span
+	s.run()
+	return s.result()
+}
 
-	type nFrameKind int
-	const (
-		nTop nFrameKind = iota
-		nDblQuote
-		nCmdSubst
-		nBacktick
-		nParen
-		nParamExp
-		nCase
-	)
-	type nFrame struct {
-		kind            nFrameKind
-		openIdx         int
-		isInnerOf2      bool
-		isArithCand     bool
-		hasSemi         bool
-		inDblQuote      bool
-		caseInBody      bool
-		caseInPat       bool
-		caseSawPatToken bool
-		atCmdPos        bool
-		afterFuncKw     bool
+func (f *arithCmdFrame) markPatToken() {
+	if f.kind == arithCase && f.caseInBody && f.caseInPat {
+		f.caseSawPatToken = true
 	}
+}
 
-	stack := []nFrame{{kind: nTop, atCmdPos: true}}
-	top := func() *nFrame { return &stack[len(stack)-1] }
+func (f *arithCmdFrame) clearCmdPos() {
+	f.atCmdPos = false
+	f.afterFuncKw = false
+}
 
-	for i := 0; i < len(cmd); {
-		cur := top()
-		ch := cmd[i]
+func (s *arithCmdScan) top() *arithCmdFrame {
+	return &s.stack[len(s.stack)-1]
+}
 
+func (s *arithCmdScan) pop() {
+	s.stack = s.stack[:len(s.stack)-1]
+}
+
+func (s *arithCmdScan) run() {
+	for i := 0; i < len(s.cmd); {
+		cur := s.top()
 		switch cur.kind {
-		case nDblQuote:
-			if ch == '\\' && i+1 < len(cmd) {
-				i += 2
-				continue
-			}
-			if ch == '"' {
-				stack = stack[:len(stack)-1]
-				i++
-				continue
-			}
-			if ch == '`' {
-				stack = append(stack, nFrame{kind: nBacktick, atCmdPos: true})
-				i++
-				continue
-			}
-			if ch == '$' && i+1 < len(cmd) {
-				if cmd[i+1] == '(' {
-					if i+2 < len(cmd) && cmd[i+2] == '(' {
-						stack = append(stack,
-							nFrame{kind: nCmdSubst, openIdx: i + 1, inDblQuote: true, atCmdPos: true},
-							nFrame{kind: nParen, openIdx: i + 2, isInnerOf2: true, isArithCand: true, atCmdPos: true},
-						)
-						i += 3
-						continue
-					}
-					stack = append(stack, nFrame{kind: nCmdSubst, openIdx: i + 1, atCmdPos: true})
-					i += 2
-					continue
-				}
-				if cmd[i+1] == '{' {
-					stack = append(stack, nFrame{kind: nParamExp, inDblQuote: true})
-					i += 2
-					continue
-				}
-			}
-			i++
-			continue
-
-		case nParamExp:
-			if ch == '\\' && i+1 < len(cmd) {
-				i += 2
-				continue
-			}
-			if !cur.inDblQuote && ch == '\'' {
-				i++
-				for i < len(cmd) && cmd[i] != '\'' {
-					i++
-				}
-				if i < len(cmd) {
-					i++
-				}
-				continue
-			}
-			if !cur.inDblQuote && ch == '$' && i+1 < len(cmd) && cmd[i+1] == '\'' {
-				_, i = decodeAnsiCSpan(cmd, i+2)
-				continue
-			}
-			if ch == '"' {
-				stack = append(stack, nFrame{kind: nDblQuote})
-				i++
-				continue
-			}
-			if ch == '`' {
-				stack = append(stack, nFrame{kind: nBacktick, atCmdPos: true})
-				i++
-				continue
-			}
-			if ch == '$' && i+1 < len(cmd) {
-				if cmd[i+1] == '{' {
-					stack = append(stack, nFrame{kind: nParamExp, inDblQuote: cur.inDblQuote})
-					i += 2
-					continue
-				}
-				if cmd[i+1] == '(' {
-					if i+2 < len(cmd) && cmd[i+2] == '(' {
-						stack = append(stack,
-							nFrame{kind: nCmdSubst, openIdx: i + 1, inDblQuote: cur.inDblQuote, atCmdPos: true},
-							nFrame{kind: nParen, openIdx: i + 2, isInnerOf2: true, isArithCand: true, atCmdPos: true},
-						)
-						i += 3
-						continue
-					}
-					stack = append(stack, nFrame{kind: nCmdSubst, openIdx: i + 1, atCmdPos: true})
-					i += 2
-					continue
-				}
-			}
-			if ch == '}' {
-				stack = stack[:len(stack)-1]
-				i++
-				continue
-			}
-			i++
-			continue
-		}
-
-		// Command context: nTop, nCmdSubst, nBacktick, nParen, nCase.
-		if ch == '\\' && i+1 < len(cmd) {
-			if cur.kind == nCase && cur.caseInBody && cur.caseInPat {
-				cur.caseSawPatToken = true
-			}
-			cur.atCmdPos = false
-			cur.afterFuncKw = false
-			i += 2
-			continue
-		}
-		if ch == '\'' {
-			if cur.kind == nCase && cur.caseInBody && cur.caseInPat {
-				cur.caseSawPatToken = true
-			}
-			cur.atCmdPos = false
-			cur.afterFuncKw = false
-			i++
-			for i < len(cmd) && cmd[i] != '\'' {
-				i++
-			}
-			if i < len(cmd) {
-				i++
-			}
-			continue
-		}
-		if ch == '$' && i+1 < len(cmd) && cmd[i+1] == '\'' {
-			if cur.kind == nCase && cur.caseInBody && cur.caseInPat {
-				cur.caseSawPatToken = true
-			}
-			cur.atCmdPos = false
-			cur.afterFuncKw = false
-			_, i = decodeAnsiCSpan(cmd, i+2)
-			continue
-		}
-		if ch == '"' {
-			if cur.kind == nCase && cur.caseInBody && cur.caseInPat {
-				cur.caseSawPatToken = true
-			}
-			cur.atCmdPos = false
-			cur.afterFuncKw = false
-			stack = append(stack, nFrame{kind: nDblQuote})
-			i++
-			continue
-		}
-		if ch == '`' {
-			if cur.kind == nBacktick {
-				stack = stack[:len(stack)-1]
-				i++
-				continue
-			}
-			if cur.kind == nCase && cur.caseInBody && cur.caseInPat {
-				cur.caseSawPatToken = true
-			}
-			cur.atCmdPos = false
-			cur.afterFuncKw = false
-			stack = append(stack, nFrame{kind: nBacktick, atCmdPos: true})
-			i++
-			continue
-		}
-		if ch == '#' && (i == 0 || isWinCommentBoundary(cmd[i-1])) {
-			for i < len(cmd) && cmd[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if isWinSpace(ch) {
-			if ch == '\n' || ch == '\r' {
-				cur.atCmdPos = true
-				cur.afterFuncKw = false
-			}
-			i++
-			continue
-		}
-		if ch == '$' && i+1 < len(cmd) {
-			if cmd[i+1] == '{' {
-				if cur.kind == nCase && cur.caseInBody && cur.caseInPat {
-					cur.caseSawPatToken = true
-				}
-				cur.atCmdPos = false
-				cur.afterFuncKw = false
-				stack = append(stack, nFrame{kind: nParamExp})
-				i += 2
-				continue
-			}
-			if cmd[i+1] == '(' {
-				if cur.kind == nCase && cur.caseInBody && cur.caseInPat {
-					cur.caseSawPatToken = true
-				}
-				cur.atCmdPos = false
-				cur.afterFuncKw = false
-				if i+2 < len(cmd) && cmd[i+2] == '(' {
-					stack = append(stack,
-						nFrame{kind: nCmdSubst, openIdx: i + 1, atCmdPos: true},
-						nFrame{kind: nParen, openIdx: i + 2, isInnerOf2: true, isArithCand: true, atCmdPos: true},
-					)
-					i += 3
-					continue
-				}
-				stack = append(stack, nFrame{kind: nCmdSubst, openIdx: i + 1, atCmdPos: true})
-				i += 2
-				continue
-			}
-		}
-		if ch == ';' {
-			if cur.kind == nCase && cur.caseInBody && !cur.caseInPat && i+1 < len(cmd) && (cmd[i+1] == ';' || cmd[i+1] == '&') {
-				if cmd[i+1] == ';' && i+2 < len(cmd) && cmd[i+2] == '&' {
-					i += 3
-				} else {
-					i += 2
-				}
-				cur.caseInPat = true
-				cur.caseSawPatToken = false
-				cur.atCmdPos = true
-				cur.afterFuncKw = false
-				continue
-			}
-			if cur.kind == nParen {
-				cur.hasSemi = true
-			}
-			cur.atCmdPos = true
-			cur.afterFuncKw = false
-			i++
-			continue
-		}
-		if ch == '&' || ch == '|' || ch == '{' {
-			if cur.kind == nCase && cur.caseInBody && cur.caseInPat && ch == '|' {
-				i++
-				continue
-			}
-			cur.atCmdPos = true
-			cur.afterFuncKw = false
-			i++
-			continue
-		}
-		if ch == '}' {
-			cur.atCmdPos = true
-			cur.afterFuncKw = false
-			i++
-			continue
-		}
-		if ch == '(' {
-			if cur.kind == nCase && cur.caseInBody && cur.caseInPat && !cur.caseSawPatToken {
-				i++
-				continue
-			}
-			isInner := i > 0 && cmd[i-1] == '(' &&
-				cur.kind == nParen && cur.openIdx == i-1 &&
-				canStartSubshellAt(cmd, i-1) && !isPrecededByForKeyword(cmd, i-1)
-			stack = append(stack, nFrame{kind: nParen, openIdx: i, isInnerOf2: isInner, atCmdPos: true})
-			i++
-			continue
-		}
-		if ch == ')' {
-			if cur.kind == nCase {
-				if cur.caseInBody && cur.caseInPat && cur.caseSawPatToken {
-					cur.caseInPat = false
-					cur.caseSawPatToken = false
-					cur.atCmdPos = true
-					i++
-					continue
-				}
-				stack = stack[:len(stack)-1]
-				continue
-			}
-			if cur.kind == nParen {
-				popped := *cur
-				stack = stack[:len(stack)-1]
-				if popped.isInnerOf2 && !popped.hasSemi && i+1 < len(cmd) && cmd[i+1] == ')' {
-					if !popped.isArithCand {
-						// Pop the outer `(` of `((` as well.
-						if top().kind == nParen && top().openIdx == popped.openIdx-1 {
-							stack = stack[:len(stack)-1]
-							spans = append(spans, span{start: popped.openIdx - 1, end: i + 2})
-							top().atCmdPos = false
-							i += 2
-							continue
-						}
-					} else if top().kind == nCmdSubst && top().openIdx == popped.openIdx-1 &&
-						popped.openIdx >= 2 && cmd[popped.openIdx-2] == '$' {
-						inDbl := top().inDblQuote
-						stack = stack[:len(stack)-1]
-						spans = append(spans, span{
-							start:       popped.openIdx - 2,
-							end:         i + 2,
-							isExpansion: true,
-							inDblQuote:  inDbl,
-						})
-						top().atCmdPos = false
-						i += 2
-						continue
-					}
-				}
-				if popped.openIdx == i-1 {
-					top().atCmdPos = true
-				}
-				i++
-				continue
-			}
-			if cur.kind == nCmdSubst {
-				stack = stack[:len(stack)-1]
-				i++
-				continue
-			}
-			i++
-			continue
-		}
-
-		wordStart := i
-		for i < len(cmd) && !isRewriteWordBreak(cmd[i]) {
-			i++
-		}
-		if i == wordStart {
-			i++
-			continue
-		}
-		word := cmd[wordStart:i]
-
-		if cur.kind == nCase {
-			if word == "]]" {
-				stack = stack[:len(stack)-1]
-				top().atCmdPos = true
-				continue
-			}
-			if !cur.caseInBody {
-				if word == "in" {
-					cur.caseInBody = true
-					cur.caseInPat = true
-					cur.caseSawPatToken = false
-				}
-				continue
-			}
-			if cur.caseInPat {
-				if word == "esac" && !cur.caseSawPatToken {
-					stack = stack[:len(stack)-1]
-					top().atCmdPos = true
-					continue
-				}
-				cur.caseSawPatToken = true
-				continue
-			}
-			if word == "esac" {
-				stack = stack[:len(stack)-1]
-				top().atCmdPos = true
-				continue
-			}
-		}
-
-		if cur.afterFuncKw {
-			cur.afterFuncKw = false
-			cur.atCmdPos = true
-			continue
-		}
-		if cur.atCmdPos && word == "case" {
-			cur.atCmdPos = false
-			stack = append(stack, nFrame{kind: nCase, atCmdPos: false})
-			continue
-		}
-		if cur.atCmdPos && word == "function" {
-			cur.afterFuncKw = true
-			cur.atCmdPos = false
-			continue
-		}
-		switch word {
-		case "if", "then", "elif", "else", "do", "while", "until", "!", "time", "coproc", "]]":
-			cur.atCmdPos = true
+		case arithDblQuote:
+			i = s.stepDblQuote(i)
+		case arithParamExp:
+			i = s.stepParamExp(i)
 		default:
-			cur.atCmdPos = false
+			i = s.stepCommand(i, cur)
 		}
 	}
+}
 
-	if len(spans) == 0 {
-		return cmd, false
+func (s *arithCmdScan) result() (string, bool) {
+	if len(s.spans) == 0 {
+		return s.cmd, false
 	}
-	slices.SortFunc(spans, func(a, b span) int {
+	slices.SortFunc(s.spans, func(a, b arithSpan) int {
 		if a.start != b.start {
 			return a.start - b.start
 		}
 		return b.end - a.end
 	})
-
 	var out strings.Builder
-	out.Grow(len(cmd))
+	out.Grow(len(s.cmd))
 	cursor := 0
-	for _, sp := range spans {
+	for _, sp := range s.spans {
 		if sp.start < cursor {
 			continue
 		}
-		out.WriteString(cmd[cursor:sp.start])
-		bodyStart := sp.start + 2
-		if sp.isExpansion {
-			bodyStart = sp.start + 3
-		}
-		body := cmd[bodyStart : sp.end-2]
-		substs := extractTopLevelSubstSnippets(body, sp.inDblQuote)
-		if sp.isExpansion {
-			out.WriteString("$( true")
-		} else {
-			out.WriteString("( true")
-		}
-		for _, sub := range substs {
-			out.WriteByte(' ')
-			out.WriteString(sub)
-		}
-		out.WriteString(" )")
+		out.WriteString(s.cmd[cursor:sp.start])
+		s.writeSpan(&out, sp)
 		cursor = sp.end
 	}
-	out.WriteString(cmd[cursor:])
+	out.WriteString(s.cmd[cursor:])
 	res := out.String()
-	return res, res != cmd
+	return res, res != s.cmd
+}
+
+func (s *arithCmdScan) writeSpan(out *strings.Builder, sp arithSpan) {
+	bodyStart := sp.start + 2
+	if sp.isExpansion {
+		bodyStart = sp.start + 3
+	}
+	body := s.cmd[bodyStart : sp.end-2]
+	substs := extractTopLevelSubstSnippets(body, sp.inDblQuote)
+	if sp.isExpansion {
+		out.WriteString("$( true")
+	} else {
+		out.WriteString("( true")
+	}
+	for _, sub := range substs {
+		out.WriteByte(' ')
+		out.WriteString(sub)
+	}
+	out.WriteString(" )")
+}
+
+func (s *arithCmdScan) pushDollar(i int, inDbl bool) int {
+	if s.cmd[i+1] == '{' {
+		s.stack = append(s.stack, arithCmdFrame{kind: arithParamExp, inDblQuote: inDbl})
+		return i + 2
+	}
+	if i+2 < len(s.cmd) && s.cmd[i+2] == '(' {
+		s.stack = append(s.stack,
+			arithCmdFrame{kind: arithCmdSubst, openIdx: i + 1, inDblQuote: inDbl, atCmdPos: true},
+			arithCmdFrame{kind: arithParen, openIdx: i + 2, isInnerOf2: true, isArithCand: true, atCmdPos: true},
+		)
+		return i + 3
+	}
+	s.stack = append(s.stack, arithCmdFrame{kind: arithCmdSubst, openIdx: i + 1, atCmdPos: true})
+	return i + 2
+}
+
+func (s *arithCmdScan) stepDblQuote(i int) int {
+	ch := s.cmd[i]
+	if ch == '\\' && i+1 < len(s.cmd) {
+		return i + 2
+	}
+	if ch == '"' {
+		s.pop()
+		return i + 1
+	}
+	if ch == '`' {
+		s.stack = append(s.stack, arithCmdFrame{kind: arithBacktick, atCmdPos: true})
+		return i + 1
+	}
+	if ch == '$' && i+1 < len(s.cmd) && (s.cmd[i+1] == '(' || s.cmd[i+1] == '{') {
+		return s.pushDollar(i, true)
+	}
+	return i + 1
+}
+
+func (s *arithCmdScan) stepParamExp(i int) int {
+	cur := s.top()
+	if next, ok := s.paramQuote(i, cur); ok {
+		return next
+	}
+	ch := s.cmd[i]
+	if ch == '$' && i+1 < len(s.cmd) && (s.cmd[i+1] == '(' || s.cmd[i+1] == '{') {
+		return s.pushDollar(i, cur.inDblQuote)
+	}
+	if ch == '}' {
+		s.pop()
+		return i + 1
+	}
+	return i + 1
+}
+
+func (s *arithCmdScan) paramQuote(i int, cur *arithCmdFrame) (int, bool) {
+	ch := s.cmd[i]
+	if ch == '\\' && i+1 < len(s.cmd) {
+		return i + 2, true
+	}
+	if !cur.inDblQuote && ch == '\'' {
+		return skipSingleQuoted(s.cmd, i), true
+	}
+	if !cur.inDblQuote && ch == '$' && i+1 < len(s.cmd) && s.cmd[i+1] == '\'' {
+		_, next := decodeAnsiCSpan(s.cmd, i+2)
+		return next, true
+	}
+	if ch == '"' {
+		s.stack = append(s.stack, arithCmdFrame{kind: arithDblQuote})
+		return i + 1, true
+	}
+	if ch == '`' {
+		s.stack = append(s.stack, arithCmdFrame{kind: arithBacktick, atCmdPos: true})
+		return i + 1, true
+	}
+	return i, false
+}
+
+func (s *arithCmdScan) stepCommand(i int, cur *arithCmdFrame) int {
+	if next, ok := s.cmdEarly(i, cur); ok {
+		return next
+	}
+	return s.cmdLate(i, cur)
+}
+
+func (s *arithCmdScan) cmdEarly(i int, cur *arithCmdFrame) (int, bool) {
+	if next, ok := s.cmdEscape(i, cur); ok {
+		return next, true
+	}
+	if next, ok := s.cmdSingle(i, cur); ok {
+		return next, true
+	}
+	if next, ok := s.cmdAnsiOrQuote(i, cur); ok {
+		return next, true
+	}
+	if next, ok := s.cmdBacktick(i, cur); ok {
+		return next, true
+	}
+	if next, ok := s.cmdCommentSpace(i, cur); ok {
+		return next, true
+	}
+	return s.cmdDollar(i, cur)
+}
+
+func (s *arithCmdScan) cmdLate(i int, cur *arithCmdFrame) int {
+	if next, ok := s.cmdSemi(i, cur); ok {
+		return next
+	}
+	if next, ok := s.cmdSep(i, cur); ok {
+		return next
+	}
+	if next, ok := s.cmdOpen(i, cur); ok {
+		return next
+	}
+	if next, ok := s.cmdClose(i, cur); ok {
+		return next
+	}
+	return s.stepWord(i, cur)
+}
+
+func (s *arithCmdScan) cmdEscape(i int, cur *arithCmdFrame) (int, bool) {
+	if s.cmd[i] != '\\' || i+1 >= len(s.cmd) {
+		return i, false
+	}
+	cur.markPatToken()
+	cur.clearCmdPos()
+	return i + 2, true
+}
+
+func (s *arithCmdScan) cmdSingle(i int, cur *arithCmdFrame) (int, bool) {
+	if s.cmd[i] != '\'' {
+		return i, false
+	}
+	cur.markPatToken()
+	cur.clearCmdPos()
+	return skipSingleQuoted(s.cmd, i), true
+}
+
+func (s *arithCmdScan) cmdAnsiOrQuote(i int, cur *arithCmdFrame) (int, bool) {
+	if s.cmd[i] == '$' && i+1 < len(s.cmd) && s.cmd[i+1] == '\'' {
+		cur.markPatToken()
+		cur.clearCmdPos()
+		_, next := decodeAnsiCSpan(s.cmd, i+2)
+		return next, true
+	}
+	if s.cmd[i] == '"' {
+		cur.markPatToken()
+		cur.clearCmdPos()
+		s.stack = append(s.stack, arithCmdFrame{kind: arithDblQuote})
+		return i + 1, true
+	}
+	return i, false
+}
+
+func (s *arithCmdScan) cmdBacktick(i int, cur *arithCmdFrame) (int, bool) {
+	if s.cmd[i] != '`' {
+		return i, false
+	}
+	if cur.kind == arithBacktick {
+		s.pop()
+		return i + 1, true
+	}
+	cur.markPatToken()
+	cur.clearCmdPos()
+	s.stack = append(s.stack, arithCmdFrame{kind: arithBacktick, atCmdPos: true})
+	return i + 1, true
+}
+
+func (s *arithCmdScan) cmdCommentSpace(i int, cur *arithCmdFrame) (int, bool) {
+	ch := s.cmd[i]
+	if ch == '#' && (i == 0 || isWinCommentBoundary(s.cmd[i-1])) {
+		for i < len(s.cmd) && s.cmd[i] != '\n' {
+			i++
+		}
+		return i, true
+	}
+	if isWinSpace(ch) {
+		if ch == '\n' || ch == '\r' {
+			cur.atCmdPos = true
+			cur.afterFuncKw = false
+		}
+		return i + 1, true
+	}
+	return i, false
+}
+
+func (s *arithCmdScan) cmdDollar(i int, cur *arithCmdFrame) (int, bool) {
+	if s.cmd[i] != '$' || i+1 >= len(s.cmd) {
+		return i, false
+	}
+	if s.cmd[i+1] != '{' && s.cmd[i+1] != '(' {
+		return i, false
+	}
+	cur.markPatToken()
+	cur.clearCmdPos()
+	return s.pushDollar(i, false), true
+}
+
+func (s *arithCmdScan) cmdSemi(i int, cur *arithCmdFrame) (int, bool) {
+	if s.cmd[i] != ';' {
+		return i, false
+	}
+	if next, ok := s.caseSemi(i, cur); ok {
+		return next, true
+	}
+	if cur.kind == arithParen {
+		cur.hasSemi = true
+	}
+	cur.atCmdPos = true
+	cur.afterFuncKw = false
+	return i + 1, true
+}
+
+func (s *arithCmdScan) caseSemi(i int, cur *arithCmdFrame) (int, bool) {
+	if cur.kind != arithCase || !cur.caseInBody || cur.caseInPat {
+		return i, false
+	}
+	if i+1 >= len(s.cmd) || (s.cmd[i+1] != ';' && s.cmd[i+1] != '&') {
+		return i, false
+	}
+	advance := 2
+	if s.cmd[i+1] == ';' && i+2 < len(s.cmd) && s.cmd[i+2] == '&' {
+		advance = 3
+	}
+	cur.caseInPat = true
+	cur.caseSawPatToken = false
+	cur.atCmdPos = true
+	cur.afterFuncKw = false
+	return i + advance, true
+}
+
+func (s *arithCmdScan) cmdSep(i int, cur *arithCmdFrame) (int, bool) {
+	ch := s.cmd[i]
+	if ch != '&' && ch != '|' && ch != '{' && ch != '}' {
+		return i, false
+	}
+	if cur.kind == arithCase && cur.caseInBody && cur.caseInPat && ch == '|' {
+		return i + 1, true
+	}
+	cur.atCmdPos = true
+	cur.afterFuncKw = false
+	return i + 1, true
+}
+
+func (s *arithCmdScan) cmdOpen(i int, cur *arithCmdFrame) (int, bool) {
+	if s.cmd[i] != '(' {
+		return i, false
+	}
+	if cur.kind == arithCase && cur.caseInBody && cur.caseInPat && !cur.caseSawPatToken {
+		return i + 1, true
+	}
+	s.stack = append(s.stack, arithCmdFrame{
+		kind: arithParen, openIdx: i, isInnerOf2: s.innerParen(i, cur), atCmdPos: true,
+	})
+	return i + 1, true
+}
+
+func (s *arithCmdScan) innerParen(i int, cur *arithCmdFrame) bool {
+	return i > 0 && s.cmd[i-1] == '(' &&
+		cur.kind == arithParen && cur.openIdx == i-1 &&
+		canStartSubshellAt(s.cmd, i-1) && !isPrecededByForKeyword(s.cmd, i-1)
+}
+
+func (s *arithCmdScan) cmdClose(i int, cur *arithCmdFrame) (int, bool) {
+	if s.cmd[i] != ')' {
+		return i, false
+	}
+	if cur.kind == arithCase {
+		return s.closeCase(i, cur), true
+	}
+	if cur.kind == arithParen {
+		return s.closeParen(i, cur), true
+	}
+	if cur.kind == arithCmdSubst {
+		s.pop()
+		return i + 1, true
+	}
+	return i + 1, true
+}
+
+func (s *arithCmdScan) closeCase(i int, cur *arithCmdFrame) int {
+	if cur.caseInBody && cur.caseInPat && cur.caseSawPatToken {
+		cur.caseInPat = false
+		cur.caseSawPatToken = false
+		cur.atCmdPos = true
+		return i + 1
+	}
+	s.pop()
+	return i
+}
+
+func (s *arithCmdScan) closeParen(i int, cur *arithCmdFrame) int {
+	popped := *cur
+	s.pop()
+	if s.arithSpanReady(popped, i) {
+		if next, ok := s.closeArithSpan(popped, i); ok {
+			return next
+		}
+	}
+	if popped.openIdx == i-1 {
+		s.top().atCmdPos = true
+	}
+	return i + 1
+}
+
+func (s *arithCmdScan) arithSpanReady(popped arithCmdFrame, i int) bool {
+	return popped.isInnerOf2 && !popped.hasSemi && i+1 < len(s.cmd) && s.cmd[i+1] == ')'
+}
+
+func (s *arithCmdScan) closeArithSpan(popped arithCmdFrame, i int) (int, bool) {
+	if !popped.isArithCand {
+		if s.top().kind != arithParen || s.top().openIdx != popped.openIdx-1 {
+			return i, false
+		}
+		s.pop()
+		s.spans = append(s.spans, arithSpan{start: popped.openIdx - 1, end: i + 2})
+		s.top().atCmdPos = false
+		return i + 2, true
+	}
+	if s.top().kind != arithCmdSubst || s.top().openIdx != popped.openIdx-1 ||
+		popped.openIdx < 2 || s.cmd[popped.openIdx-2] != '$' {
+		return i, false
+	}
+	inDbl := s.top().inDblQuote
+	s.pop()
+	s.spans = append(s.spans, arithSpan{
+		start: popped.openIdx - 2, end: i + 2, isExpansion: true, inDblQuote: inDbl,
+	})
+	s.top().atCmdPos = false
+	return i + 2, true
+}
+
+func (s *arithCmdScan) stepWord(i int, cur *arithCmdFrame) int {
+	wordStart := i
+	for i < len(s.cmd) && !isRewriteWordBreak(s.cmd[i]) {
+		i++
+	}
+	if i == wordStart {
+		return i + 1
+	}
+	word := s.cmd[wordStart:i]
+	if cur.kind == arithCase && s.caseWord(word, cur) {
+		return i
+	}
+	if cur.afterFuncKw {
+		cur.afterFuncKw = false
+		cur.atCmdPos = true
+		return i
+	}
+	if cur.atCmdPos && word == "case" {
+		cur.atCmdPos = false
+		s.stack = append(s.stack, arithCmdFrame{kind: arithCase, atCmdPos: false})
+		return i
+	}
+	if cur.atCmdPos && word == "function" {
+		cur.afterFuncKw = true
+		cur.atCmdPos = false
+		return i
+	}
+	switch word {
+	case "if", "then", "elif", "else", "do", "while", "until", "!", "time", "coproc", "]]":
+		cur.atCmdPos = true
+	default:
+		cur.atCmdPos = false
+	}
+	return i
+}
+
+func (s *arithCmdScan) caseWord(word string, cur *arithCmdFrame) bool {
+	if word == "]]" {
+		s.pop()
+		s.top().atCmdPos = true
+		return true
+	}
+	if !cur.caseInBody {
+		if word == "in" {
+			cur.caseInBody = true
+			cur.caseInPat = true
+			cur.caseSawPatToken = false
+		}
+		return true
+	}
+	if cur.caseInPat {
+		if word == "esac" && !cur.caseSawPatToken {
+			s.pop()
+			s.top().atCmdPos = true
+			return true
+		}
+		cur.caseSawPatToken = true
+		return true
+	}
+	if word == "esac" {
+		s.pop()
+		s.top().atCmdPos = true
+		return true
+	}
+	return false
 }

@@ -23,6 +23,119 @@ func (st *checkState) checkDblQuotedSubsts(cmd string, depth int, winNoEscape bo
 	return nil
 }
 
+type dblQuotedSubstKind int
+
+const (
+	dblqTop dblQuotedSubstKind = iota
+	dblqDblQuote
+	dblqCmdSubst
+	dblqParen
+	dblqCase
+)
+
+type dblQuotedSubstFrame struct {
+	kind            dblQuotedSubstKind
+	bodyStart       int
+	isArithOuter    bool
+	isArithInner    bool
+	hasSemi         bool
+	caseInBody      bool
+	caseInPat       bool
+	caseSawPatToken bool
+	atCmdPos        bool
+	afterFuncKw     bool
+}
+
+func (f *dblQuotedSubstFrame) noteToken() {
+	if f.kind == dblqCase && f.caseInBody && f.caseInPat {
+		f.caseSawPatToken = true
+	}
+	f.atCmdPos = false
+	f.afterFuncKw = false
+}
+
+type dblQuotedSubstScan struct {
+	s           string
+	winNoEscape bool
+	i           int
+	stack       []dblQuotedSubstFrame
+	out         []string
+	overflow    bool
+}
+
+func (sc *dblQuotedSubstScan) top() *dblQuotedSubstFrame {
+	return &sc.stack[len(sc.stack)-1]
+}
+
+func (sc *dblQuotedSubstScan) push(f dblQuotedSubstFrame) {
+	sc.stack = append(sc.stack, f)
+}
+
+func (sc *dblQuotedSubstScan) pop() {
+	sc.stack = sc.stack[:len(sc.stack)-1]
+}
+
+func (sc *dblQuotedSubstScan) addSubst(raw string) {
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	if len(sc.out) >= maxDblQuoteSubsts {
+		sc.overflow = true
+		return
+	}
+	sc.out = append(sc.out, raw)
+}
+
+func (sc *dblQuotedSubstScan) atQuotedSpan() bool {
+	ch := sc.s[sc.i]
+	return ch == '\'' || (ch == '$' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '\'')
+}
+
+func (sc *dblQuotedSubstScan) atComment() bool {
+	return sc.s[sc.i] == '#' && (sc.i == 0 || isWinCommentBoundary(sc.s[sc.i-1]))
+}
+
+func (sc *dblQuotedSubstScan) atDollarParen() bool {
+	return sc.s[sc.i] == '$' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '('
+}
+
+func (sc *dblQuotedSubstScan) atBacktickNewline() bool {
+	return sc.i+1 < len(sc.s) && (sc.s[sc.i+1] == '\n' || sc.s[sc.i+1] == '\r')
+}
+
+func (sc *dblQuotedSubstScan) skipComment() {
+	for sc.i < len(sc.s) && sc.s[sc.i] != '\n' {
+		sc.i++
+	}
+}
+
+func (sc *dblQuotedSubstScan) pushDollarParen() {
+	if sc.i+2 < len(sc.s) && sc.s[sc.i+2] == '(' {
+		sc.stack = append(sc.stack,
+			dblQuotedSubstFrame{kind: dblqCmdSubst, bodyStart: sc.i + 2, isArithOuter: true, atCmdPos: true},
+			dblQuotedSubstFrame{kind: dblqParen, bodyStart: sc.i + 3, isArithInner: true, atCmdPos: true},
+		)
+		sc.i += 3
+		return
+	}
+	sc.push(dblQuotedSubstFrame{kind: dblqCmdSubst, bodyStart: sc.i + 2, atCmdPos: true})
+	sc.i += 2
+}
+
+func (sc *dblQuotedSubstScan) consumeBacktick(unescapeBacktick func(string) string) {
+	end := scanBacktickSpan(sc.s, sc.i+1, sc.winNoEscape)
+	if end > sc.i+1 {
+		raw := sc.s[sc.i+1 : end-1]
+		if !sc.winNoEscape && strings.ContainsRune(raw, '\\') {
+			raw = unescapeBacktick(raw)
+		}
+		sc.addSubst(raw)
+		sc.i = end
+		return
+	}
+	sc.i++
+}
+
 // extractDblQuotedSubsts linearly scans double-quoted spans and unquoted backticks
 // (skipping single quotes, ANSI-C quotes, and comments) in a single O(n) pass and extracts
 // unescaped `$(...)` (ignoring genuine `$((...))` except nested `$(...)` and backtracking
@@ -33,379 +146,398 @@ func extractDblQuotedSubsts(s string, winNoEscape bool) ([]string, bool) {
 	if !strings.Contains(s, "$(") && !strings.ContainsRune(s, '`') {
 		return nil, false
 	}
-
-	type dqKind int
-	const (
-		dqTop dqKind = iota
-		dqDblQuote
-		dqCmdSubst
-		dqParen
-		dqCase
-	)
-	type dqFrame struct {
-		kind            dqKind
-		bodyStart       int
-		isArithOuter    bool
-		isArithInner    bool
-		hasSemi         bool
-		caseInBody      bool
-		caseInPat       bool
-		caseSawPatToken bool
-		atCmdPos        bool
-		afterFuncKw     bool
+	sc := &dblQuotedSubstScan{
+		s:           s,
+		winNoEscape: winNoEscape,
+		stack:       []dblQuotedSubstFrame{{kind: dblqTop, atCmdPos: true}},
 	}
+	sc.run()
+	return sc.out, sc.overflow
+}
 
-	stack := []dqFrame{{kind: dqTop, atCmdPos: true}}
-	top := func() *dqFrame { return &stack[len(stack)-1] }
+func (sc *dblQuotedSubstScan) run() {
+	for sc.i < len(sc.s) && !sc.overflow {
+		sc.step()
+	}
+}
 
-	var out []string
-	overflow := false
-	appendSubst := func(raw string) {
-		if strings.TrimSpace(raw) == "" {
+func (sc *dblQuotedSubstScan) step() {
+	switch sc.top().kind {
+	case dblqTop:
+		sc.stepTop()
+	case dblqDblQuote:
+		sc.stepDblQuote()
+	default:
+		sc.stepInner()
+	}
+}
+
+func (sc *dblQuotedSubstScan) stepTop() {
+	ch := sc.s[sc.i]
+	if sc.atQuotedSpan() {
+		sc.i = scanQuotedSpan(sc.s, sc.i, sc.winNoEscape)
+		return
+	}
+	if sc.atComment() {
+		sc.skipComment()
+		return
+	}
+	if !sc.winNoEscape && ch == '\\' && sc.i+1 < len(sc.s) {
+		sc.i += 2
+		return
+	}
+	if ch == '`' {
+		if sc.atBacktickNewline() {
+			sc.i++
 			return
 		}
-		if len(out) >= maxDblQuoteSubsts {
-			overflow = true
+		sc.consumeBacktick(unescapeUnquotedBacktick)
+		return
+	}
+	if ch == '"' {
+		sc.push(dblQuotedSubstFrame{kind: dblqDblQuote, bodyStart: sc.i + 1})
+		sc.i++
+		return
+	}
+	sc.i++
+}
+
+func (sc *dblQuotedSubstScan) dblQuoteEscape(cur *dblQuotedSubstFrame) bool {
+	if sc.winNoEscape || sc.s[sc.i] != '\\' || sc.i+1 >= len(sc.s) {
+		return false
+	}
+	if sc.s[sc.i+1] == '"' && isQuotedWindowsPath(sc.s[cur.bodyStart:sc.i]) {
+		sc.pop()
+	}
+	sc.i += 2
+	return true
+}
+
+func (sc *dblQuotedSubstScan) stepDblQuote() {
+	cur := sc.top()
+	if sc.dblQuoteEscape(cur) {
+		return
+	}
+	ch := sc.s[sc.i]
+	if sc.winNoEscape && ch == '`' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '"' {
+		sc.i += 2
+		return
+	}
+	if ch == '"' {
+		sc.pop()
+		sc.i++
+		return
+	}
+	if sc.atDollarParen() {
+		sc.pushDollarParen()
+		return
+	}
+	if ch == '`' {
+		if sc.atBacktickNewline() {
+			sc.i++
 			return
 		}
-		out = append(out, raw)
+		sc.consumeBacktick(unescapeDblQuoteLit)
+		return
 	}
+	sc.i++
+}
 
-	for i := 0; i < len(s) && !overflow; {
-		cur := top()
-		ch := s[i]
+func (sc *dblQuotedSubstScan) stepInner() {
+	cur := sc.top()
+	if sc.innerToken(cur) {
+		return
+	}
+	if sc.innerSemi(cur) {
+		return
+	}
+	if sc.innerOperator(cur) {
+		return
+	}
+	if sc.innerOpenParen(cur) {
+		return
+	}
+	if sc.innerCloseParen(cur) {
+		return
+	}
+	sc.innerWord(cur)
+}
 
-		switch cur.kind {
-		case dqTop:
-			if ch == '\'' || (ch == '$' && i+1 < len(s) && s[i+1] == '\'') {
-				i = scanQuotedSpan(s, i, winNoEscape)
-				continue
-			}
-			if ch == '#' && (i == 0 || isWinCommentBoundary(s[i-1])) {
-				for i < len(s) && s[i] != '\n' {
-					i++
-				}
-				continue
-			}
-			if !winNoEscape && ch == '\\' && i+1 < len(s) {
-				i += 2
-				continue
-			}
-			if ch == '`' {
-				if i+1 < len(s) && (s[i+1] == '\n' || s[i+1] == '\r') {
-					i++
-					continue
-				}
-				end := scanBacktickSpan(s, i+1, winNoEscape)
-				if end > i+1 {
-					rawInner := s[i+1 : end-1]
-					if !winNoEscape && strings.ContainsRune(rawInner, '\\') {
-						rawInner = unescapeUnquotedBacktick(rawInner)
-					}
-					appendSubst(rawInner)
-					i = end
-					continue
-				}
-				i++
-				continue
-			}
-			if ch == '"' {
-				stack = append(stack, dqFrame{kind: dqDblQuote, bodyStart: i + 1})
-				i++
-				continue
-			}
-			i++
-			continue
+func (sc *dblQuotedSubstScan) innerToken(cur *dblQuotedSubstFrame) bool {
+	if sc.innerEscape(cur) {
+		return true
+	}
+	if sc.innerQuote(cur) {
+		return true
+	}
+	if sc.atComment() {
+		sc.skipComment()
+		return true
+	}
+	if sc.innerSpace(cur) {
+		return true
+	}
+	if sc.innerBacktick(cur) {
+		return true
+	}
+	if sc.innerDollarParen(cur) {
+		return true
+	}
+	return false
+}
 
-		case dqDblQuote:
-			if !winNoEscape && ch == '\\' && i+1 < len(s) {
-				if s[i+1] == '"' && isQuotedWindowsPath(s[cur.bodyStart:i]) {
-					stack = stack[:len(stack)-1]
-					i += 2
-					continue
-				}
-				i += 2
-				continue
-			}
-			if winNoEscape && ch == '`' && i+1 < len(s) && s[i+1] == '"' {
-				i += 2
-				continue
-			}
-			if ch == '"' {
-				stack = stack[:len(stack)-1]
-				i++
-				continue
-			}
-			if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
-				if i+2 < len(s) && s[i+2] == '(' {
-					stack = append(stack,
-						dqFrame{kind: dqCmdSubst, bodyStart: i + 2, isArithOuter: true, atCmdPos: true},
-						dqFrame{kind: dqParen, bodyStart: i + 3, isArithInner: true, atCmdPos: true},
-					)
-					i += 3
-					continue
-				}
-				stack = append(stack, dqFrame{kind: dqCmdSubst, bodyStart: i + 2, atCmdPos: true})
-				i += 2
-				continue
-			}
-			if ch == '`' {
-				if i+1 < len(s) && (s[i+1] == '\n' || s[i+1] == '\r') {
-					i++
-					continue
-				}
-				end := scanBacktickSpan(s, i+1, winNoEscape)
-				if end > i+1 {
-					rawInner := s[i+1 : end-1]
-					if !winNoEscape && strings.ContainsRune(rawInner, '\\') {
-						rawInner = unescapeDblQuoteLit(rawInner)
-					}
-					appendSubst(rawInner)
-					i = end
-					continue
-				}
-				i++
-				continue
-			}
-			i++
-			continue
+func (sc *dblQuotedSubstScan) innerEscape(cur *dblQuotedSubstFrame) bool {
+	ch := sc.s[sc.i]
+	if !sc.winNoEscape && ch == '\\' && sc.i+1 < len(sc.s) {
+		cur.noteToken()
+		sc.i += 2
+		return true
+	}
+	if sc.winNoEscape && ch == '`' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '"' {
+		cur.noteToken()
+		sc.i += 2
+		return true
+	}
+	return false
+}
 
-		default: // dqCmdSubst, dqParen, dqCase
-			if !winNoEscape && ch == '\\' && i+1 < len(s) {
-				if cur.kind == dqCase && cur.caseInBody && cur.caseInPat {
-					cur.caseSawPatToken = true
-				}
-				cur.atCmdPos = false
-				cur.afterFuncKw = false
-				i += 2
-				continue
-			}
-			if winNoEscape && ch == '`' && i+1 < len(s) && s[i+1] == '"' {
-				if cur.kind == dqCase && cur.caseInBody && cur.caseInPat {
-					cur.caseSawPatToken = true
-				}
-				cur.atCmdPos = false
-				cur.afterFuncKw = false
-				i += 2
-				continue
-			}
-			if ch == '\'' || (ch == '$' && i+1 < len(s) && s[i+1] == '\'') {
-				if cur.kind == dqCase && cur.caseInBody && cur.caseInPat {
-					cur.caseSawPatToken = true
-				}
-				cur.atCmdPos = false
-				cur.afterFuncKw = false
-				i = scanQuotedSpan(s, i, winNoEscape)
-				continue
-			}
-			if ch == '#' && (i == 0 || isWinCommentBoundary(s[i-1])) {
-				for i < len(s) && s[i] != '\n' {
-					i++
-				}
-				continue
-			}
-			if isWinSpace(ch) {
-				if ch == '\n' || ch == '\r' {
-					cur.atCmdPos = true
-					cur.afterFuncKw = false
-				}
-				i++
-				continue
-			}
-			if ch == '"' {
-				if cur.kind == dqCase && cur.caseInBody && cur.caseInPat {
-					cur.caseSawPatToken = true
-				}
-				cur.atCmdPos = false
-				cur.afterFuncKw = false
-				stack = append(stack, dqFrame{kind: dqDblQuote, bodyStart: i + 1})
-				i++
-				continue
-			}
-			if ch == '`' {
-				if i+1 < len(s) && (s[i+1] == '\n' || s[i+1] == '\r') {
-					i++
-					continue
-				}
-				if cur.kind == dqCase && cur.caseInBody && cur.caseInPat {
-					cur.caseSawPatToken = true
-				}
-				cur.atCmdPos = false
-				cur.afterFuncKw = false
-				end := scanBacktickSpan(s, i+1, winNoEscape)
-				if end > i+1 {
-					rawInner := s[i+1 : end-1]
-					if !winNoEscape && strings.ContainsRune(rawInner, '\\') {
-						rawInner = unescapeUnquotedBacktick(rawInner)
-					}
-					appendSubst(rawInner)
-					i = end
-					continue
-				}
-				i++
-				continue
-			}
-			if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
-				if cur.kind == dqCase && cur.caseInBody && cur.caseInPat {
-					cur.caseSawPatToken = true
-				}
-				cur.atCmdPos = false
-				cur.afterFuncKw = false
-				if i+2 < len(s) && s[i+2] == '(' {
-					stack = append(stack,
-						dqFrame{kind: dqCmdSubst, bodyStart: i + 2, isArithOuter: true, atCmdPos: true},
-						dqFrame{kind: dqParen, bodyStart: i + 3, isArithInner: true, atCmdPos: true},
-					)
-					i += 3
-					continue
-				}
-				stack = append(stack, dqFrame{kind: dqCmdSubst, bodyStart: i + 2, atCmdPos: true})
-				i += 2
-				continue
-			}
-			if ch == ';' {
-				if cur.kind == dqCase && cur.caseInBody && !cur.caseInPat && i+1 < len(s) && (s[i+1] == ';' || s[i+1] == '&') {
-					if s[i+1] == ';' && i+2 < len(s) && s[i+2] == '&' {
-						i += 3
-					} else {
-						i += 2
-					}
-					cur.caseInPat = true
-					cur.caseSawPatToken = false
-					cur.atCmdPos = true
-					cur.afterFuncKw = false
-					continue
-				}
-				if cur.kind == dqParen {
-					cur.hasSemi = true
-				}
-				cur.atCmdPos = true
-				cur.afterFuncKw = false
-				i++
-				continue
-			}
-			if ch == '&' || ch == '|' || ch == '{' {
-				if cur.kind == dqCase && cur.caseInBody && cur.caseInPat && ch == '|' {
-					i++
-					continue
-				}
-				cur.atCmdPos = true
-				cur.afterFuncKw = false
-				i++
-				continue
-			}
-			if ch == '}' {
-				cur.atCmdPos = true
-				cur.afterFuncKw = false
-				i++
-				continue
-			}
-			if ch == '(' {
-				if cur.kind == dqCase && cur.caseInBody && cur.caseInPat && !cur.caseSawPatToken {
-					i++
-					continue
-				}
-				stack = append(stack, dqFrame{kind: dqParen, bodyStart: i + 1, atCmdPos: true})
-				i++
-				continue
-			}
-			if ch == ')' {
-				if cur.kind == dqCase {
-					if cur.caseInBody && cur.caseInPat && cur.caseSawPatToken {
-						cur.caseInPat = false
-						cur.caseSawPatToken = false
-						cur.atCmdPos = true
-						i++
-						continue
-					}
-					stack = stack[:len(stack)-1]
-					continue
-				}
-				popped := *cur
-				stack = stack[:len(stack)-1]
-				if popped.kind == dqParen {
-					if popped.isArithInner && (i+1 >= len(s) || s[i+1] != ')' || popped.hasSemi) {
-						if parent := top(); parent.kind == dqCmdSubst && parent.isArithOuter {
-							parent.isArithOuter = false
-						}
-					}
-					if popped.bodyStart == i {
-						top().atCmdPos = true
-					}
-					i++
-					continue
-				}
-				if popped.kind == dqCmdSubst && !popped.isArithOuter {
-					appendSubst(s[popped.bodyStart:i])
-				}
-				i++
-				continue
-			}
+func (sc *dblQuotedSubstScan) innerQuote(cur *dblQuotedSubstFrame) bool {
+	if sc.atQuotedSpan() {
+		cur.noteToken()
+		sc.i = scanQuotedSpan(sc.s, sc.i, sc.winNoEscape)
+		return true
+	}
+	if sc.s[sc.i] == '"' {
+		cur.noteToken()
+		sc.push(dblQuotedSubstFrame{kind: dblqDblQuote, bodyStart: sc.i + 1})
+		sc.i++
+		return true
+	}
+	return false
+}
 
-			wordStart := i
-			for i < len(s) && !isRewriteWordBreak(s[i]) {
-				i++
-			}
-			if i == wordStart {
-				i++
-				continue
-			}
-			word := s[wordStart:i]
+func (sc *dblQuotedSubstScan) innerSpace(cur *dblQuotedSubstFrame) bool {
+	if !isWinSpace(sc.s[sc.i]) {
+		return false
+	}
+	if sc.s[sc.i] == '\n' || sc.s[sc.i] == '\r' {
+		cur.atCmdPos = true
+		cur.afterFuncKw = false
+	}
+	sc.i++
+	return true
+}
 
-			if cur.kind == dqCase {
-				if word == "]]" {
-					stack = stack[:len(stack)-1]
-					top().atCmdPos = true
-					continue
-				}
-				if !cur.caseInBody {
-					if word == "in" {
-						cur.caseInBody = true
-						cur.caseInPat = true
-						cur.caseSawPatToken = false
-					}
-					continue
-				}
-				if cur.caseInPat {
-					if word == "esac" && !cur.caseSawPatToken {
-						stack = stack[:len(stack)-1]
-						top().atCmdPos = true
-						continue
-					}
-					cur.caseSawPatToken = true
-					continue
-				}
-				if word == "esac" {
-					stack = stack[:len(stack)-1]
-					top().atCmdPos = true
-					continue
-				}
-			}
+func (sc *dblQuotedSubstScan) innerBacktick(cur *dblQuotedSubstFrame) bool {
+	if sc.s[sc.i] != '`' {
+		return false
+	}
+	if sc.atBacktickNewline() {
+		sc.i++
+		return true
+	}
+	cur.noteToken()
+	sc.consumeBacktick(unescapeUnquotedBacktick)
+	return true
+}
 
-			if cur.afterFuncKw {
-				cur.afterFuncKw = false
-				cur.atCmdPos = true
-				continue
-			}
-			if cur.atCmdPos && word == "case" {
-				cur.atCmdPos = false
-				stack = append(stack, dqFrame{kind: dqCase, atCmdPos: false})
-				continue
-			}
-			if cur.atCmdPos && word == "function" {
-				cur.afterFuncKw = true
-				cur.atCmdPos = false
-				continue
-			}
-			switch word {
-			case "if", "then", "elif", "else", "do", "while", "until", "!", "time", "coproc", "]]":
-				cur.atCmdPos = true
-			default:
-				cur.atCmdPos = false
-			}
+func (sc *dblQuotedSubstScan) innerDollarParen(cur *dblQuotedSubstFrame) bool {
+	if !sc.atDollarParen() {
+		return false
+	}
+	cur.noteToken()
+	sc.pushDollarParen()
+	return true
+}
+
+func (sc *dblQuotedSubstScan) caseSemiTerminator(cur *dblQuotedSubstFrame) bool {
+	if cur.kind != dblqCase || !cur.caseInBody || cur.caseInPat || sc.i+1 >= len(sc.s) {
+		return false
+	}
+	if sc.s[sc.i+1] != ';' && sc.s[sc.i+1] != '&' {
+		return false
+	}
+	if sc.s[sc.i+1] == ';' && sc.i+2 < len(sc.s) && sc.s[sc.i+2] == '&' {
+		sc.i += 3
+	} else {
+		sc.i += 2
+	}
+	cur.caseInPat = true
+	cur.caseSawPatToken = false
+	cur.atCmdPos = true
+	cur.afterFuncKw = false
+	return true
+}
+
+func (sc *dblQuotedSubstScan) innerSemi(cur *dblQuotedSubstFrame) bool {
+	if sc.s[sc.i] != ';' {
+		return false
+	}
+	if sc.caseSemiTerminator(cur) {
+		return true
+	}
+	if cur.kind == dblqParen {
+		cur.hasSemi = true
+	}
+	cur.atCmdPos = true
+	cur.afterFuncKw = false
+	sc.i++
+	return true
+}
+
+func (sc *dblQuotedSubstScan) innerOperator(cur *dblQuotedSubstFrame) bool {
+	ch := sc.s[sc.i]
+	if ch == '&' || ch == '|' || ch == '{' {
+		if cur.kind == dblqCase && cur.caseInBody && cur.caseInPat && ch == '|' {
+			sc.i++
+			return true
+		}
+		cur.atCmdPos = true
+		cur.afterFuncKw = false
+		sc.i++
+		return true
+	}
+	if ch == '}' {
+		cur.atCmdPos = true
+		cur.afterFuncKw = false
+		sc.i++
+		return true
+	}
+	return false
+}
+
+func (sc *dblQuotedSubstScan) innerOpenParen(cur *dblQuotedSubstFrame) bool {
+	if sc.s[sc.i] != '(' {
+		return false
+	}
+	if cur.kind == dblqCase && cur.caseInBody && cur.caseInPat && !cur.caseSawPatToken {
+		sc.i++
+		return true
+	}
+	sc.push(dblQuotedSubstFrame{kind: dblqParen, bodyStart: sc.i + 1, atCmdPos: true})
+	sc.i++
+	return true
+}
+
+func (sc *dblQuotedSubstScan) popCaseFrame() {
+	sc.pop()
+	sc.top().atCmdPos = true
+}
+
+func (sc *dblQuotedSubstScan) closeCaseParen(cur *dblQuotedSubstFrame) {
+	if cur.caseInBody && cur.caseInPat && cur.caseSawPatToken {
+		cur.caseInPat = false
+		cur.caseSawPatToken = false
+		cur.atCmdPos = true
+		sc.i++
+		return
+	}
+	sc.pop()
+}
+
+func (sc *dblQuotedSubstScan) finishParenClose(popped dblQuotedSubstFrame) {
+	if popped.isArithInner && (sc.i+1 >= len(sc.s) || sc.s[sc.i+1] != ')' || popped.hasSemi) {
+		if parent := sc.top(); parent.kind == dblqCmdSubst && parent.isArithOuter {
+			parent.isArithOuter = false
 		}
 	}
-	return out, overflow
+	if popped.bodyStart == sc.i {
+		sc.top().atCmdPos = true
+	}
+}
+
+func (sc *dblQuotedSubstScan) innerCloseParen(cur *dblQuotedSubstFrame) bool {
+	if sc.s[sc.i] != ')' {
+		return false
+	}
+	if cur.kind == dblqCase {
+		sc.closeCaseParen(cur)
+		return true
+	}
+	popped := *cur
+	sc.pop()
+	if popped.kind == dblqParen {
+		sc.finishParenClose(popped)
+	} else if popped.kind == dblqCmdSubst && !popped.isArithOuter {
+		sc.addSubst(sc.s[popped.bodyStart:sc.i])
+	}
+	sc.i++
+	return true
+}
+
+func (sc *dblQuotedSubstScan) innerWord(cur *dblQuotedSubstFrame) {
+	wordStart := sc.i
+	for sc.i < len(sc.s) && !isRewriteWordBreak(sc.s[sc.i]) {
+		sc.i++
+	}
+	if sc.i == wordStart {
+		sc.i++
+		return
+	}
+	word := sc.s[wordStart:sc.i]
+	if sc.caseWord(cur, word) {
+		return
+	}
+	sc.plainWord(cur, word)
+}
+
+func (sc *dblQuotedSubstScan) caseWord(cur *dblQuotedSubstFrame, word string) bool {
+	if cur.kind != dblqCase {
+		return false
+	}
+	if word == "]]" {
+		sc.popCaseFrame()
+		return true
+	}
+	if !cur.caseInBody {
+		if word == "in" {
+			cur.caseInBody = true
+			cur.caseInPat = true
+			cur.caseSawPatToken = false
+		}
+		return true
+	}
+	if cur.caseInPat {
+		if word == "esac" && !cur.caseSawPatToken {
+			sc.popCaseFrame()
+			return true
+		}
+		cur.caseSawPatToken = true
+		return true
+	}
+	if word == "esac" {
+		sc.popCaseFrame()
+		return true
+	}
+	return false
+}
+
+func (sc *dblQuotedSubstScan) plainWord(cur *dblQuotedSubstFrame, word string) {
+	if cur.afterFuncKw {
+		cur.afterFuncKw = false
+		cur.atCmdPos = true
+		return
+	}
+	if cur.atCmdPos && word == "case" {
+		cur.atCmdPos = false
+		sc.push(dblQuotedSubstFrame{kind: dblqCase, atCmdPos: false})
+		return
+	}
+	if cur.atCmdPos && word == "function" {
+		cur.afterFuncKw = true
+		cur.atCmdPos = false
+		return
+	}
+	cur.atCmdPos = wordStartsCmd(word)
+}
+
+func wordStartsCmd(word string) bool {
+	switch word {
+	case "if", "then", "elif", "else", "do", "while", "until", "!", "time", "coproc", "]]":
+		return true
+	default:
+		return false
+	}
 }
 
 // scanBacktickSpan scans from start (immediately after "`") to the next unescaped "`",

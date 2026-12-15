@@ -3,6 +3,7 @@ package security
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -22,126 +23,161 @@ func (st *checkState) checkBashAST(cmd string, depth int) (file *syntax.File, sr
 	if file == nil {
 		return nil, src, parseErr, nil
 	}
+	w := &bashASTWalkState{st: st, src: src, depth: depth, quoteStack: []bool{false}}
+	syntax.Walk(file, w.walkNode)
+	return file, src, parseErr, w.blockedErr
+}
 
-	var isSubstStack []bool
-	quoteStack := []bool{false}
-	substDepth := 0
+type bashASTWalkState struct {
+	st           *checkState
+	src          string
+	depth        int
+	blockedErr   error
+	isSubstStack []bool
+	quoteStack   []bool
+	substDepth   int
+}
 
-	syntax.Walk(file, func(node syntax.Node) bool {
-		if blockedErr != nil {
-			return false
-		}
-		if node == nil {
-			if len(isSubstStack) > 0 {
-				if isSubstStack[len(isSubstStack)-1] {
-					substDepth--
-				}
-				isSubstStack = isSubstStack[:len(isSubstStack)-1]
-			}
-			if len(quoteStack) > 1 {
-				quoteStack = quoteStack[:len(quoteStack)-1]
-			}
-			return true
-		}
-
-		inDbl := quoteStack[len(quoteStack)-1]
-		nextInDbl := inDbl
-		isSubst := false
-		switch node.(type) {
-		case *syntax.DblQuoted:
-			nextInDbl = true
-		case *syntax.CmdSubst, *syntax.ProcSubst:
-			nextInDbl = false
-			isSubst = true
-			substDepth++
-			if depth+substDepth > maxParseDepth {
-				blockedErr = fmt.Errorf("%w: command nesting depth exceeded limit (%d)", ErrBlockedCommand, maxParseDepth)
-				return false
-			}
-		}
-		isSubstStack = append(isSubstStack, isSubst)
-		quoteStack = append(quoteStack, nextInDbl)
-
-		switch n := node.(type) {
-		case *syntax.CmdSubst:
-			if raw := sliceNodeRaw(src, n); raw != "" {
-				var inner string
-				if n.Backquotes && len(raw) >= 2 && raw[0] == '`' && raw[len(raw)-1] == '`' {
-					inner = raw[1 : len(raw)-1]
-					if inDbl && strings.Contains(inner, `\"`) {
-						inner = unescapeDblQuoteLit(inner)
-					}
-				} else if len(raw) >= 3 && strings.HasPrefix(raw, "$(") && raw[len(raw)-1] == ')' {
-					inner = raw[2 : len(raw)-1]
-				}
-				if inner != "" {
-					if berr := st.checkOuterCmdNestedQuotes(inner, depth+substDepth, false, modeWin); berr != nil {
-						blockedErr = berr
-						return false
-					}
-				}
-			}
-		case *syntax.FuncDecl:
-			if berr := checkFuncDeclForkBomb(n, src); berr != nil {
-				blockedErr = berr
-				return false
-			}
-		case *syntax.TimeClause:
-			// mvdan.cc/sh/v3 timeClause consumes only `-p`; flags such as `time -po /tmp/t reboot`
-			// appear as a CallExpr whose first arg starts with `-`.
-			if n.Stmt != nil {
-				if call, ok := n.Stmt.Cmd.(*syntax.CallExpr); ok && len(call.Args) > 0 {
-					first := decodeWord(call.Args[0], src)
-					if strings.HasPrefix(first.posix, "-") {
-						args := make([]decodedArg, 0, len(call.Args)+1)
-						args = append(args, decodedArg{posix: "time", win: "time", raw: "time"})
-						for _, w := range call.Args {
-							args = append(args, decodeWord(w, src))
-						}
-						rawLine := "time " + sliceCallRawFromFirstArg(src, call)
-						if berr := st.checkCallArgs(args, depth+substDepth, rawLine, modeFull); berr != nil {
-							blockedErr = berr
-							return false
-						}
-					}
-				}
-			}
-		case *syntax.CallExpr:
-			if len(n.Args) == 0 {
-				return true
-			}
-			args := make([]decodedArg, len(n.Args))
-			hasUnquotedWinPath := false
-			for i, w := range n.Args {
-				args[i] = decodeWord(w, src)
-				if !hasUnquotedWinPath && hasUnquotedWindowsPathBS(args[i].raw) {
-					hasUnquotedWinPath = true
-				}
-			}
-			if !hasUnquotedWinPath && isWinDestructiveCall(args) {
-				for _, w := range n.Args[1:] {
-					if wordHasUnquotedRootBS(w) {
-						hasUnquotedWinPath = true
-						break
-					}
-				}
-			}
-			rawCall := sliceCallRawFromFirstArg(src, n)
-			if berr := st.checkCallArgs(args, depth+substDepth, rawCall, modeFull); berr != nil {
-				blockedErr = berr
-				return false
-			}
-			if hasUnquotedWinPath && rawCall != "" {
-				if berr := st.checkWindowsSegment(rawCall, depth+substDepth, false, modeWin); berr != nil {
-					blockedErr = berr
-					return false
-				}
-			}
-		}
+func (w *bashASTWalkState) walkNode(node syntax.Node) bool {
+	if w.blockedErr != nil {
+		return false
+	}
+	if node == nil {
+		w.leaveNode()
 		return true
-	})
+	}
+	inDbl, proceed := w.enterNode(node)
+	if !proceed {
+		return false
+	}
+	if berr := w.dispatchNode(node, inDbl); berr != nil {
+		w.blockedErr = berr
+		return false
+	}
+	return true
+}
 
-	return file, src, parseErr, blockedErr
+func (w *bashASTWalkState) leaveNode() {
+	if len(w.isSubstStack) > 0 {
+		if w.isSubstStack[len(w.isSubstStack)-1] {
+			w.substDepth--
+		}
+		w.isSubstStack = w.isSubstStack[:len(w.isSubstStack)-1]
+	}
+	if len(w.quoteStack) > 1 {
+		w.quoteStack = w.quoteStack[:len(w.quoteStack)-1]
+	}
+}
+
+func (w *bashASTWalkState) enterNode(node syntax.Node) (bool, bool) {
+	inDbl := w.quoteStack[len(w.quoteStack)-1]
+	nextInDbl := inDbl
+	isSubst := false
+	switch node.(type) {
+	case *syntax.DblQuoted:
+		nextInDbl = true
+	case *syntax.CmdSubst, *syntax.ProcSubst:
+		nextInDbl = false
+		isSubst = true
+		w.substDepth++
+		if w.depth+w.substDepth > maxParseDepth {
+			w.blockedErr = fmt.Errorf("%w: command nesting depth exceeded limit (%d)", ErrBlockedCommand, maxParseDepth)
+			return inDbl, false
+		}
+	}
+	w.isSubstStack = append(w.isSubstStack, isSubst)
+	w.quoteStack = append(w.quoteStack, nextInDbl)
+	return inDbl, true
+}
+
+func (w *bashASTWalkState) dispatchNode(node syntax.Node, inDbl bool) error {
+	switch n := node.(type) {
+	case *syntax.CmdSubst:
+		return w.checkCmdSubst(n, inDbl)
+	case *syntax.FuncDecl:
+		return checkFuncDeclForkBomb(n, w.src)
+	case *syntax.TimeClause:
+		return w.checkTimeClause(n)
+	case *syntax.CallExpr:
+		return w.checkCallExpr(n)
+	}
+	return nil
+}
+
+func (w *bashASTWalkState) checkCmdSubst(n *syntax.CmdSubst, inDbl bool) error {
+	raw := sliceNodeRaw(w.src, n)
+	if raw == "" {
+		return nil
+	}
+	inner := cmdSubstInner(raw, n.Backquotes, inDbl)
+	if inner == "" {
+		return nil
+	}
+	return w.st.checkOuterCmdNestedQuotes(inner, w.depth+w.substDepth, false, modeWin)
+}
+
+func cmdSubstInner(raw string, backquotes, inDbl bool) string {
+	if backquotes && len(raw) >= 2 && raw[0] == '`' && raw[len(raw)-1] == '`' {
+		inner := raw[1 : len(raw)-1]
+		if inDbl && strings.Contains(inner, `\"`) {
+			inner = unescapeDblQuoteLit(inner)
+		}
+		return inner
+	}
+	if len(raw) >= 3 && strings.HasPrefix(raw, "$(") && raw[len(raw)-1] == ')' {
+		return raw[2 : len(raw)-1]
+	}
+	return ""
+}
+
+func (w *bashASTWalkState) checkTimeClause(n *syntax.TimeClause) error {
+	// mvdan.cc/sh/v3 timeClause consumes only `-p`; flags such as `time -po /tmp/t reboot`
+	// appear as a CallExpr whose first arg starts with `-`.
+	if n.Stmt == nil {
+		return nil
+	}
+	call, ok := n.Stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return nil
+	}
+	args := decodeCallArgs(call, w.src)
+	if !strings.HasPrefix(args[0].posix, "-") {
+		return nil
+	}
+	fullArgs := make([]decodedArg, 0, len(args)+1)
+	fullArgs = append(fullArgs, decodedArg{posix: "time", win: "time", raw: "time"})
+	fullArgs = append(fullArgs, args...)
+	rawLine := "time " + sliceCallRawFromFirstArg(w.src, call)
+	return w.st.checkCallArgs(fullArgs, w.depth+w.substDepth, rawLine, modeFull)
+}
+
+func (w *bashASTWalkState) checkCallExpr(n *syntax.CallExpr) error {
+	if len(n.Args) == 0 {
+		return nil
+	}
+	args := decodeCallArgs(n, w.src)
+	hasUnquotedWinPath := slices.ContainsFunc(args, func(arg decodedArg) bool {
+		return hasUnquotedWindowsPathBS(arg.raw)
+	})
+	if !hasUnquotedWinPath && isWinDestructiveCall(args) {
+		hasUnquotedWinPath = slices.ContainsFunc(n.Args[1:], wordHasUnquotedRootBS)
+	}
+	rawCall := sliceCallRawFromFirstArg(w.src, n)
+	if berr := w.st.checkCallArgs(args, w.depth+w.substDepth, rawCall, modeFull); berr != nil {
+		return berr
+	}
+	if hasUnquotedWinPath && rawCall != "" {
+		return w.st.checkWindowsSegment(rawCall, w.depth+w.substDepth, false, modeWin)
+	}
+	return nil
+}
+
+func decodeCallArgs(call *syntax.CallExpr, src string) []decodedArg {
+	args := make([]decodedArg, len(call.Args))
+	for i, word := range call.Args {
+		args[i] = decodeWord(word, src)
+	}
+	return args
 }
 
 func parseBashAST(cmd string) (*syntax.File, string, error) {
@@ -152,62 +188,39 @@ func parseBashAST(cmd string) (*syntax.File, string, error) {
 
 	base := cmd
 	if rewritten, ok := rewriteBashParserQuirks(cmd); ok {
-		if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(rewritten), ""); err2 == nil {
+		if f2, ok2 := tryParseVariant(rewritten, syntax.LangBash); ok2 {
 			return f2, rewritten, nil
 		}
 		base = rewritten
 	}
 
-	if rewritten, ok := rewriteNonArithNestedSubshells(base, false); ok {
-		if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(rewritten), ""); err2 == nil {
-			return f2, rewritten, nil
-		}
-	}
-	if base != cmd {
-		if rewritten, ok := rewriteNonArithNestedSubshells(cmd, false); ok {
-			if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(rewritten), ""); err2 == nil {
-				return f2, rewritten, nil
-			}
-		}
+	if f, src, ok := tryRewriteBothParse(cmd, base, func(s string) (string, bool) {
+		return rewriteNonArithNestedSubshells(s, false)
+	}); ok {
+		return f, src, nil
 	}
 
 	// LangPOSIX handles nested subshells `((echo 1); (...))` without committing to ArithmCmd.
-	if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangPOSIX)).Parse(strings.NewReader(cmd), ""); err2 == nil {
-		return f2, cmd, nil
+	if f, ok := tryParseVariant(cmd, syntax.LangPOSIX); ok {
+		return f, cmd, nil
 	}
 	// LangZsh handles Zsh-style forms such as `for x { ... }` and `echo a=(1)`.
-	if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangZsh)).Parse(strings.NewReader(cmd), ""); err2 == nil {
-		return f2, cmd, nil
+	if f, ok := tryParseVariant(cmd, syntax.LangZsh); ok {
+		return f, cmd, nil
 	}
 
 	// Parse-error fallback: rewrite non-for `((...))` (which GNU Bash evaluates at runtime
 	// as non-fatal arithmetic errors) into `( (...))` so LangBash can parse the rest of the script.
-	if rewritten, ok := rewriteNonArithNestedSubshells(base, true); ok {
-		if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(rewritten), ""); err2 == nil {
-			return f2, rewritten, nil
-		}
-	}
-	if base != cmd {
-		if rewritten, ok := rewriteNonArithNestedSubshells(cmd, true); ok {
-			if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(rewritten), ""); err2 == nil {
-				return f2, rewritten, nil
-			}
-		}
+	if f, src, ok := tryRewriteBothParse(cmd, base, func(s string) (string, bool) {
+		return rewriteNonArithNestedSubshells(s, true)
+	}); ok {
+		return f, src, nil
 	}
 
 	// Second fallback for malformed arithmetic commands containing non-command parens such as
 	// `(( 1 + (2) 3 ))`: replace with `( true <preserved substitutions> )` so LangBash parses trailing code.
-	if rewritten, ok := neutralizeNonForArithmCmds(base); ok {
-		if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(rewritten), ""); err2 == nil {
-			return f2, rewritten, nil
-		}
-	}
-	if base != cmd {
-		if rewritten, ok := neutralizeNonForArithmCmds(cmd); ok {
-			if f2, err2 := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(rewritten), ""); err2 == nil {
-				return f2, rewritten, nil
-			}
-		}
+	if f, src, ok := tryRewriteBothParse(cmd, base, neutralizeNonForArithmCmds); ok {
+		return f, src, nil
 	}
 
 	// Recover partial AST for commands preceding a trailing syntax error (e.g. `reboot; (`).
@@ -217,6 +230,36 @@ func parseBashAST(cmd string) (*syntax.File, string, error) {
 		syntax.RecoverErrors(16),
 	).Parse(strings.NewReader(cmd), "")
 	return partial, cmd, err
+}
+
+func tryParseVariant(src string, lang syntax.LangVariant) (*syntax.File, bool) {
+	file, err := syntax.NewParser(syntax.Variant(lang)).Parse(strings.NewReader(src), "")
+	if err != nil {
+		return nil, false
+	}
+	return file, true
+}
+
+func tryRewriteParse(src string, rewrite func(string) (string, bool)) (*syntax.File, string, bool) {
+	rewritten, ok := rewrite(src)
+	if !ok {
+		return nil, "", false
+	}
+	file, parsed := tryParseVariant(rewritten, syntax.LangBash)
+	if !parsed {
+		return nil, "", false
+	}
+	return file, rewritten, true
+}
+
+func tryRewriteBothParse(cmd, base string, rewrite func(string) (string, bool)) (*syntax.File, string, bool) {
+	if file, src, ok := tryRewriteParse(base, rewrite); ok {
+		return file, src, true
+	}
+	if base != cmd {
+		return tryRewriteParse(cmd, rewrite)
+	}
+	return nil, "", false
 }
 
 func rewriteBashParserQuirks(cmd string) (string, bool) {

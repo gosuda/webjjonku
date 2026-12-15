@@ -115,6 +115,40 @@ func (st *checkState) checkDepth(cmd string, depth int, mode checkMode) error {
 	if strings.TrimSpace(cmd) == "" {
 		return nil
 	}
+	if err := st.chargeParseBudget(cmd); err != nil {
+		return err
+	}
+	if mode != modeFull {
+		return st.checkWindowsMemoPass(cmd, depth, false, mode)
+	}
+	if prev, ok := st.seenBash[cmd]; ok && depth <= prev {
+		return nil
+	}
+	file, src, parseErr, blockedErr := st.checkBashAST(cmd, depth)
+	if blockedErr != nil {
+		return blockedErr
+	}
+	if parseErr != nil {
+		if err := st.checkWindowsMemoPass(cmd, depth, true, modeFull); err != nil {
+			return err
+		}
+		st.seenBash[cmd] = depth
+		return nil
+	}
+	effective := stripQuotedHeredocBodies(file, src)
+	if err := st.checkOuterCmdNestedQuotes(effective, depth, false, modeWin); err != nil {
+		return err
+	}
+	if needsWindowsPassForAST(file, src, effective) {
+		if err := st.checkWindowsMemoPass(effective, depth, false, modeFull); err != nil {
+			return err
+		}
+	}
+	st.seenBash[cmd] = depth
+	return nil
+}
+
+func (st *checkState) chargeParseBudget(cmd string) error {
 	st.steps++
 	if st.steps > maxParseSteps {
 		return fmt.Errorf("%w: command parse step budget exceeded (%d)", ErrBlockedCommand, maxParseSteps)
@@ -123,57 +157,18 @@ func (st *checkState) checkDepth(cmd string, depth int, mode checkMode) error {
 	if st.parsedBytes > maxParseBytes {
 		return fmt.Errorf("%w: command parsed byte budget exceeded (%d)", ErrBlockedCommand, maxParseBytes)
 	}
+	return nil
+}
 
-	if mode != modeFull {
-		key := winMemoKey{cmd: cmd, bashParseFailed: false, mode: mode}
-		if prev, ok := st.seenWin[key]; !ok || depth > prev {
-			if err := st.checkWindowsPass(cmd, depth, false, mode); err != nil {
-				return err
-			}
-			st.seenWin[key] = depth
-		}
+func (st *checkState) checkWindowsMemoPass(cmd string, depth int, bashParseFailed bool, mode checkMode) error {
+	key := winMemoKey{cmd: cmd, bashParseFailed: bashParseFailed, mode: mode}
+	if prev, ok := st.seenWin[key]; ok && depth <= prev {
 		return nil
 	}
-
-	if prev, ok := st.seenBash[cmd]; ok && depth <= prev {
-		return nil
-	}
-
-	file, src, parseErr, blockedErr := st.checkBashAST(cmd, depth)
-	if blockedErr != nil {
-		return blockedErr
-	}
-
-	if parseErr != nil {
-		key := winMemoKey{cmd: cmd, bashParseFailed: true, mode: modeFull}
-		if prev, ok := st.seenWin[key]; !ok || depth > prev {
-			if err := st.checkWindowsPass(cmd, depth, true, modeFull); err != nil {
-				return err
-			}
-			st.seenWin[key] = depth
-		}
-		st.seenBash[cmd] = depth
-		return nil
-	}
-
-	// Valid Bash AST: exclude quoted heredoc bodies before inspecting for nested-quote
-	// cmd /c invocations or genuine Windows-vs-Bash quoting/continuation ambiguities.
-	effective := stripQuotedHeredocBodies(file, src)
-	if err := st.checkOuterCmdNestedQuotes(effective, depth, false, modeWin); err != nil {
+	if err := st.checkWindowsPass(cmd, depth, bashParseFailed, mode); err != nil {
 		return err
 	}
-
-	if needsWindowsPassForAST(file, src, effective) {
-		key := winMemoKey{cmd: effective, bashParseFailed: false, mode: modeFull}
-		if prev, ok := st.seenWin[key]; !ok || depth > prev {
-			if err := st.checkWindowsPass(effective, depth, false, modeFull); err != nil {
-				return err
-			}
-			st.seenWin[key] = depth
-		}
-	}
-
-	st.seenBash[cmd] = depth
+	st.seenWin[key] = depth
 	return nil
 }
 
@@ -184,54 +179,15 @@ func (st *checkState) checkCallArgs(args []decodedArg, depth int, rawLine string
 	for len(cur) > 0 {
 		base := argExecutableBasename(cur[0])
 		switch base {
-		case "sudo":
-			next := skipWrapperFlags(cur, sudoValueFlags, true)
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
-			continue
-		case "doas":
-			next := skipWrapperFlags(cur, doasValueFlags, false)
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
+		case "sudo", "doas", "exec", "time", "nohup", "builtin":
+			cur, rawLine = advancePastSimpleWrapper(cur, base, rawLine)
 			continue
 		case "env":
-			next, payloads := skipEnvFlags(cur, 1)
-			hasComment := false
-			for _, p := range payloads {
-				if strings.ContainsRune(p, '#') {
-					hasComment = true
-				}
-				if strings.TrimSpace(p) == "" {
-					continue
-				}
-				if err := st.checkDepth("env "+p, depth+1, modeFull); err != nil {
-					return err
-				}
+			nextArgs, nextRaw, finished, err := st.unwrapEnvWrapper(cur, depth, rawLine)
+			if finished {
+				return err
 			}
-			if len(payloads) > 0 && next < len(cur) {
-				remParts := make([]string, 0, len(cur)-next)
-				for _, a := range cur[next:] {
-					if a.raw != "" {
-						remParts = append(remParts, a.raw)
-					} else {
-						remParts = append(remParts, a.posix)
-					}
-				}
-				combined := "env " + strings.Join(payloads, " ") + " " + strings.Join(remParts, " ")
-				if err := st.checkDepth(combined, depth+1, modeFull); err != nil {
-					return err
-				}
-			}
-			if len(payloads) > 0 && !hasComment {
-				return nil
-			}
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
-			continue
-		case "exec":
-			next := skipWrapperFlags(cur, execValueFlags, false)
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
+			cur, rawLine = nextArgs, nextRaw
 			continue
 		case "command":
 			next, lookupOnly := skipCommandFlags(cur, 1)
@@ -241,68 +197,152 @@ func (st *checkState) checkCallArgs(args []decodedArg, depth int, rawLine string
 			rawLine = skipLeadingRawTokens(rawLine, next)
 			cur = cur[next:]
 			continue
-		case "nohup", "builtin":
-			next := 1
-			if next < len(cur) && cur[next].posix == "--" {
-				next++
-			}
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
-			continue
-		case "time":
-			next := skipWrapperFlags(cur, timeValueFlags, false)
-			rawLine = skipLeadingRawTokens(rawLine, next)
-			cur = cur[next:]
-			continue
 		}
+		return st.checkEffectiveCmd(cur, depth, rawLine, mode)
+	}
+	return nil
+}
 
-		// Reached effective executable.
-		if blockedExecutables[base] {
-			return fmt.Errorf("%w: blocked system power command %q", ErrBlockedCommand, base)
+func advancePastSimpleWrapper(cur []decodedArg, base string, rawLine string) ([]decodedArg, string) {
+	var next int
+	switch base {
+	case "sudo":
+		next = skipWrapperFlags(cur, sudoValueFlags, true)
+	case "doas":
+		next = skipWrapperFlags(cur, doasValueFlags, false)
+	case "exec":
+		next = skipWrapperFlags(cur, execValueFlags, false)
+	case "time":
+		next = skipWrapperFlags(cur, timeValueFlags, false)
+	default:
+		next = 1
+		if next < len(cur) && cur[next].posix == "--" {
+			next++
 		}
-		if isMKFSCommand(base) {
-			return fmt.Errorf("%w: filesystem formatting command (%s)", ErrBlockedCommand, base)
-		}
-		if base == "diskpart" {
-			return fmt.Errorf("%w: diskpart disk management command", ErrBlockedCommand)
-		}
-		if base == "stop-computer" || base == "restart-computer" {
-			return fmt.Errorf("%w: system power command (%s)", ErrBlockedCommand, base)
-		}
+	}
+	return cur[next:], skipLeadingRawTokens(rawLine, next)
+}
 
-		rest := cur[1:]
-		switch base {
-		case "rm":
-			return checkRMArgs(rest)
-		case "dd":
-			return checkDDArgs(rest)
-		case "diskutil":
-			return checkDiskutilArgs(rest)
-		case "remove-item", "ri", "del":
-			return checkPSRemoveArgs(rest)
-		case "rd", "rmdir":
-			return checkCmdRDArgs(rest)
-		case "format", "format.com":
-			return checkFormatArgs(rest)
-		case "eval":
-			for len(rest) > 0 && rest[0].posix == "--" {
-				rest = rest[1:]
-			}
-			if len(rest) > 0 {
-				parts := make([]string, len(rest))
-				for i, a := range rest {
-					parts[i] = a.posix
-				}
-				return st.checkDepth(strings.Join(parts, " "), depth+1, modeFull)
-			}
-		case "sh", "bash", "zsh", "dash", "ksh", "ash":
-			return st.checkPOSIXShellArgs(rest, depth)
-		case "cmd":
-			return st.checkCmdArgs(rest, depth, buildRedirFreeRawLine(cur, rawLine), mode)
-		case "pwsh", "powershell":
-			return st.checkPWSHArgs(rest, depth, mode)
+func (st *checkState) unwrapEnvWrapper(cur []decodedArg, depth int, rawLine string) ([]decodedArg, string, bool, error) {
+	next, payloads := skipEnvFlags(cur, 1)
+	hasComment, err := st.checkEnvPayloads(payloads, depth)
+	if err != nil {
+		return cur, rawLine, true, err
+	}
+	if err := st.checkEnvCombined(payloads, cur, next, depth); err != nil {
+		return cur, rawLine, true, err
+	}
+	if len(payloads) > 0 && !hasComment {
+		return cur, rawLine, true, nil
+	}
+	return cur[next:], skipLeadingRawTokens(rawLine, next), false, nil
+}
+
+func (st *checkState) checkEnvPayloads(payloads []string, depth int) (bool, error) {
+	hasComment := false
+	for _, p := range payloads {
+		if strings.ContainsRune(p, '#') {
+			hasComment = true
 		}
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if err := st.checkDepth("env "+p, depth+1, modeFull); err != nil {
+			return hasComment, err
+		}
+	}
+	return hasComment, nil
+}
+
+func (st *checkState) checkEnvCombined(payloads []string, cur []decodedArg, next, depth int) error {
+	if len(payloads) == 0 || next >= len(cur) {
 		return nil
+	}
+	remParts := make([]string, 0, len(cur)-next)
+	for _, a := range cur[next:] {
+		if a.raw != "" {
+			remParts = append(remParts, a.raw)
+		} else {
+			remParts = append(remParts, a.posix)
+		}
+	}
+	combined := "env " + strings.Join(payloads, " ") + " " + strings.Join(remParts, " ")
+	return st.checkDepth(combined, depth+1, modeFull)
+}
+
+func checkBlockedExe(base string) error {
+	if blockedExecutables[base] {
+		return fmt.Errorf("%w: blocked system power command %q", ErrBlockedCommand, base)
+	}
+	if isMKFSCommand(base) {
+		return fmt.Errorf("%w: filesystem formatting command (%s)", ErrBlockedCommand, base)
+	}
+	if base == "diskpart" {
+		return fmt.Errorf("%w: diskpart disk management command", ErrBlockedCommand)
+	}
+	if base == "stop-computer" || base == "restart-computer" {
+		return fmt.Errorf("%w: system power command (%s)", ErrBlockedCommand, base)
+	}
+	return nil
+}
+
+func joinEvalArgs(rest []decodedArg) (string, bool) {
+	for len(rest) > 0 && rest[0].posix == "--" {
+		rest = rest[1:]
+	}
+	if len(rest) == 0 {
+		return "", false
+	}
+	parts := make([]string, len(rest))
+	for i, a := range rest {
+		parts[i] = a.posix
+	}
+	return strings.Join(parts, " "), true
+}
+
+func (st *checkState) checkEffectiveCmd(cur []decodedArg, depth int, rawLine string, mode checkMode) error {
+	base := argExecutableBasename(cur[0])
+	if err := checkBlockedExe(base); err != nil {
+		return err
+	}
+	rest := cur[1:]
+	if handled, err := checkDestructiveCmd(base, rest); handled {
+		return err
+	}
+	return st.checkInterpreterCmd(cur, base, depth, rawLine, mode)
+}
+
+func checkDestructiveCmd(base string, rest []decodedArg) (bool, error) {
+	switch base {
+	case "rm":
+		return true, checkRMArgs(rest)
+	case "dd":
+		return true, checkDDArgs(rest)
+	case "diskutil":
+		return true, checkDiskutilArgs(rest)
+	case "remove-item", "ri", "del":
+		return true, checkPSRemoveArgs(rest)
+	case "rd", "rmdir":
+		return true, checkCmdRDArgs(rest)
+	case "format", "format.com":
+		return true, checkFormatArgs(rest)
+	}
+	return false, nil
+}
+
+func (st *checkState) checkInterpreterCmd(cur []decodedArg, base string, depth int, rawLine string, mode checkMode) error {
+	rest := cur[1:]
+	switch base {
+	case "eval":
+		if joined, ok := joinEvalArgs(rest); ok {
+			return st.checkDepth(joined, depth+1, modeFull)
+		}
+	case "sh", "bash", "zsh", "dash", "ksh", "ash":
+		return st.checkPOSIXShellArgs(rest, depth)
+	case "cmd":
+		return st.checkCmdArgs(rest, depth, buildRedirFreeRawLine(cur, rawLine), mode)
+	case "pwsh", "powershell":
+		return st.checkPWSHArgs(rest, depth, mode)
 	}
 	return nil
 }
@@ -375,10 +415,7 @@ func isASCIIAlpha(b byte) bool {
 func ScrubEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
-		key := entry
-		if idx := strings.IndexByte(entry, '='); idx >= 0 {
-			key = entry[:idx]
-		}
+		key, _, _ := strings.Cut(entry, "=")
 		if isServerInternalEnvKey(key) {
 			continue
 		}

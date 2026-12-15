@@ -70,54 +70,85 @@ func splitWindowsTokens(seg string, winNoEscape bool) []string {
 func findWindowsExecutableStart(tokens []string) int {
 	i := 0
 	for i < len(tokens) {
-		raw := tokens[i]
-		if isWinStandaloneRedir(raw) {
-			i += 2
+		if next, ok := winSkipRedir(tokens, i); ok {
+			i = next
 			continue
 		}
-		if isWinCombinedRedir(raw) {
-			i++
+		if next, ok := winSkipFunctionHead(tokens, i); ok {
+			i = next
 			continue
 		}
-		if raw == "function" {
-			i++
-			if i < len(tokens) && tokens[i] != "{" {
-				i++
-			}
-			if i < len(tokens) && tokens[i] == "{" {
-				i++
-			}
+		if next, ok := winSkipCoprocHead(tokens, i); ok {
+			i = next
 			continue
 		}
-		if raw == "coproc" {
-			i++
-			if i+1 < len(tokens) && winCoprocStarters[tokens[i+1]] && !winLeadingKeywords[tokens[i]] {
-				i++
-			}
+		if next, ok := winSkipLoopHead(tokens, i); ok {
+			i = next
 			continue
 		}
-		if raw == "time" {
-			if i+1 < len(tokens) && strings.HasPrefix(tokens[i+1], "-") {
-				return i
-			}
-			i++
-			continue
-		}
-		if (raw == "for" || raw == "select") && i+2 < len(tokens) && (tokens[i+2] == "do" || tokens[i+2] == "{") {
-			i += 3
-			continue
-		}
-		if winLeadingKeywords[raw] {
-			i++
-			continue
-		}
-		if isEnvAssignment(raw) {
-			i++
+		if next, ok := winSkipLeadingWord(tokens, i); ok {
+			i = next
 			continue
 		}
 		return i
 	}
 	return -1
+}
+
+func winSkipRedir(tokens []string, i int) (int, bool) {
+	if isWinStandaloneRedir(tokens[i]) {
+		return i + 2, true
+	}
+	if isWinCombinedRedir(tokens[i]) {
+		return i + 1, true
+	}
+	return i, false
+}
+
+func winSkipFunctionHead(tokens []string, i int) (int, bool) {
+	if tokens[i] != "function" {
+		return i, false
+	}
+	i++
+	if i < len(tokens) && tokens[i] != "{" {
+		i++
+	}
+	if i < len(tokens) && tokens[i] == "{" {
+		i++
+	}
+	return i, true
+}
+
+func winSkipCoprocHead(tokens []string, i int) (int, bool) {
+	if tokens[i] != "coproc" {
+		return i, false
+	}
+	i++
+	if i+1 < len(tokens) && winCoprocStarters[tokens[i+1]] && !winLeadingKeywords[tokens[i]] {
+		i++
+	}
+	return i, true
+}
+
+func winSkipLoopHead(tokens []string, i int) (int, bool) {
+	if (tokens[i] == "for" || tokens[i] == "select") && i+2 < len(tokens) && (tokens[i+2] == "do" || tokens[i+2] == "{") {
+		return i + 3, true
+	}
+	return i, false
+}
+
+func winSkipLeadingWord(tokens []string, i int) (int, bool) {
+	raw := tokens[i]
+	if raw == "time" {
+		if i+1 < len(tokens) && strings.HasPrefix(tokens[i+1], "-") {
+			return i, false
+		}
+		return i + 1, true
+	}
+	if winLeadingKeywords[raw] || isEnvAssignment(raw) {
+		return i + 1, true
+	}
+	return i, false
 }
 
 func decodeWindowsToken(raw string, winNoEscape bool) decodedArg {
@@ -151,12 +182,8 @@ func unquoteWinPosixWord(word string, winNoEscape bool) string {
 	for i := 0; i < len(word); {
 		ch := word[i]
 		if ch == '\'' {
-			end := scanQuotedSpan(word, i, winNoEscape)
-			innerEnd := end
-			if end > i+1 && word[end-1] == '\'' {
-				innerEnd = end - 1
-			}
-			out.WriteString(word[i+1 : innerEnd])
+			text, end := decodeWinPosixSingleSpan(word, i, winNoEscape)
+			out.WriteString(text)
 			i = end
 			continue
 		}
@@ -167,18 +194,8 @@ func unquoteWinPosixWord(word string, winNoEscape bool) string {
 			continue
 		}
 		if ch == '"' {
-			bodyStart := i + 1
-			end := scanQuotedSpan(word, i, winNoEscape)
-			innerEnd := end
-			if end > bodyStart && word[end-1] == '"' {
-				innerEnd = end - 1
-			}
-			body := word[bodyStart:innerEnd]
-			if winNoEscape || (len(body) > 0 && body[len(body)-1] == '\\' && isQuotedWindowsPath(body[:len(body)-1])) {
-				out.WriteString(body)
-			} else {
-				out.WriteString(unescapeDblQuoteLit(body))
-			}
+			text, end := decodeWinPosixDoubleSpan(word, i, winNoEscape)
+			out.WriteString(text)
 			i = end
 			continue
 		}
@@ -191,6 +208,29 @@ func unquoteWinPosixWord(word string, winNoEscape bool) string {
 		i++
 	}
 	return out.String()
+}
+
+func decodeWinPosixSingleSpan(word string, i int, winNoEscape bool) (string, int) {
+	end := scanQuotedSpan(word, i, winNoEscape)
+	innerEnd := end
+	if end > i+1 && word[end-1] == '\'' {
+		innerEnd = end - 1
+	}
+	return word[i+1 : innerEnd], end
+}
+
+func decodeWinPosixDoubleSpan(word string, i int, winNoEscape bool) (string, int) {
+	bodyStart := i + 1
+	end := scanQuotedSpan(word, i, winNoEscape)
+	innerEnd := end
+	if end > bodyStart && word[end-1] == '"' {
+		innerEnd = end - 1
+	}
+	body := word[bodyStart:innerEnd]
+	if winNoEscape || (len(body) > 0 && body[len(body)-1] == '\\' && isQuotedWindowsPath(body[:len(body)-1])) {
+		return body, end
+	}
+	return unescapeDblQuoteLit(body), end
 }
 
 func unquoteWinPreservingWord(word string, winNoEscape bool) string {

@@ -14,73 +14,153 @@ func (st *checkState) checkOuterCmdNestedQuotes(cmd string, depth int, bashParse
 	if !containsFoldASCII(cmd, "cmd") || strings.Count(cmd, `"`) < 4 {
 		return nil
 	}
+	scan := outerCmdNestedScan{st: st, cmd: cmd, depth: depth, failed: bashParseFailed, mode: recurseMode, atStart: true}
+	return scan.run()
+}
 
-	atCmdStart := true
-	for i := 0; i < len(cmd); {
-		ch := cmd[i]
-		if isWinSpace(ch) {
-			i++
-			continue
-		}
-		if ch == '#' && (i == 0 || isWinCommentBoundary(cmd[i-1])) {
-			for i < len(cmd) && cmd[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if ch == '\n' || ch == '\r' || ch == ';' || ch == '&' || ch == '|' || ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == '`' {
-			atCmdStart = true
-			i++
-			continue
-		}
-		if atCmdStart {
-			if payloads, consumed, ok, overflow := extractOuterCmdNestedQuotePayloads(cmd[i:], bashParseFailed); ok || overflow {
-				for _, payload := range payloads {
-					if err := st.checkDepth(payload, depth+1, recurseMode); err != nil {
-						return err
-					}
-				}
-				if overflow {
-					return fmt.Errorf("%w: nested cmd quote candidate count exceeded limit (%d)", ErrBlockedCommand, maxOuterCmdCandidates)
-				}
-				i += consumed
-				atCmdStart = false
-				continue
-			}
-			atCmdStart = false
-		}
-		if ch == '\'' || (ch == '$' && i+1 < len(cmd) && cmd[i+1] == '\'') {
-			i = scanQuotedSpan(cmd, i, bashParseFailed)
-			continue
-		}
-		if ch == '"' {
-			end := scanQuotedSpan(cmd, i, bashParseFailed)
-			if substPos, ok := findEmbeddedSubstInDblQuote(cmd[i+1:end], bashParseFailed); ok {
-				i = i + 1 + substPos
-				atCmdStart = true
-				continue
-			}
-			i = end
-			continue
-		}
-		if ch == '\\' && i+1 < len(cmd) && !bashParseFailed {
-			i += 2
-			continue
-		}
-		wordStart := i
-		for i < len(cmd) && !isOuterCmdWordBreak(cmd[i]) {
-			i++
-		}
-		if i == wordStart {
-			i++
-			continue
-		}
-		switch cmd[wordStart:i] {
-		case "then", "do", "else", "elif", "if", "while", "until", "]]", "}", "!", "time", "coproc":
-			atCmdStart = true
+type outerCmdNestedScan struct {
+	st      *checkState
+	cmd     string
+	depth   int
+	failed  bool
+	mode    checkMode
+	pos     int
+	atStart bool
+}
+
+func (sc *outerCmdNestedScan) run() error {
+	for sc.pos < len(sc.cmd) {
+		if err := sc.step(); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (sc *outerCmdNestedScan) step() error {
+	ch := sc.cmd[sc.pos]
+	if isWinSpace(ch) {
+		sc.pos++
+		return nil
+	}
+	if ch == '#' && (sc.pos == 0 || isWinCommentBoundary(sc.cmd[sc.pos-1])) {
+		sc.pos = skipWinLineEnd(sc.cmd, sc.pos)
+		return nil
+	}
+	if isOuterCmdSep(ch) {
+		sc.atStart = true
+		sc.pos++
+		return nil
+	}
+	handled, err := sc.tryPayload()
+	if err != nil {
+		return err
+	}
+	if handled {
+		return nil
+	}
+	if isOuterSingleQuoteStart(sc.cmd, sc.pos) {
+		sc.pos = scanQuotedSpan(sc.cmd, sc.pos, sc.failed)
+		return nil
+	}
+	if ch == '"' {
+		sc.scanDoubleQuote()
+		return nil
+	}
+	sc.scanWordOrEscape()
+	return nil
+}
+
+func (sc *outerCmdNestedScan) tryPayload() (bool, error) {
+	if !sc.atStart {
+		return false, nil
+	}
+	payloads, consumed, ok, overflow := extractOuterCmdNestedQuotePayloads(sc.cmd[sc.pos:], sc.failed)
+	sc.atStart = false
+	if !ok && !overflow {
+		return false, nil
+	}
+	for _, payload := range payloads {
+		if err := sc.st.checkDepth(payload, sc.depth+1, sc.mode); err != nil {
+			return false, err
+		}
+	}
+	if overflow {
+		return true, fmt.Errorf("%w: nested cmd quote candidate count exceeded limit (%d)", ErrBlockedCommand, maxOuterCmdCandidates)
+	}
+	sc.pos += consumed
+	return true, nil
+}
+
+func (sc *outerCmdNestedScan) scanDoubleQuote() {
+	end := scanQuotedSpan(sc.cmd, sc.pos, sc.failed)
+	if substPos, ok := findEmbeddedSubstInDblQuote(sc.cmd[sc.pos+1:end], sc.failed); ok {
+		sc.pos = sc.pos + 1 + substPos
+		sc.atStart = true
+		return
+	}
+	sc.pos = end
+}
+
+func (sc *outerCmdNestedScan) scanWordOrEscape() {
+	if sc.cmd[sc.pos] == '\\' && sc.pos+1 < len(sc.cmd) && !sc.failed {
+		sc.pos += 2
+		return
+	}
+	sc.scanWord()
+}
+
+func (sc *outerCmdNestedScan) scanWord() {
+	wordStart := sc.pos
+	for sc.pos < len(sc.cmd) && !isOuterCmdWordBreak(sc.cmd[sc.pos]) {
+		sc.pos++
+	}
+	if sc.pos == wordStart {
+		sc.pos++
+		return
+	}
+	if isOuterCmdKeyword(sc.cmd[wordStart:sc.pos]) {
+		sc.atStart = true
+	}
+}
+
+func isOuterCmdSep(b byte) bool {
+	switch b {
+	case '\n', '\r', ';', '&', '|', '(', ')', '{', '}', '`':
+		return true
+	}
+	return false
+}
+
+func isOuterCmdKeyword(word string) bool {
+	switch word {
+	case "then", "do", "else", "elif", "if", "while", "until", "]]", "}", "!", "time", "coproc":
+		return true
+	}
+	return false
+}
+
+func isOuterSingleQuoteStart(s string, pos int) bool {
+	return s[pos] == '\'' || (s[pos] == '$' && pos+1 < len(s) && s[pos+1] == '\'')
+}
+
+func skipWinLineEnd(s string, pos int) int {
+	for pos < len(s) && s[pos] != '\n' {
+		pos++
+	}
+	return pos
+}
+
+func skipWinSpaces(s string, pos int) int {
+	for pos < len(s) && isWinSpace(s[pos]) {
+		pos++
+	}
+	return pos
+}
+
+func skipNextRawToken(s string, pos int) int {
+	remAfter := skipLeadingRawTokens(s[pos:], 1)
+	return len(s) - len(remAfter)
 }
 
 func isOuterCmdWordBreak(b byte) bool {
@@ -112,55 +192,67 @@ func findEmbeddedSubstInDblQuote(body string, winNoEscape bool) (int, bool) {
 }
 
 func extractOuterCmdNestedQuotePayloads(s string, bashParseFailed bool) (payloads []string, consumed int, ok bool, overflow bool) {
+	pos, ok := unwrapToCmdToken(s, bashParseFailed)
+	if !ok {
+		return nil, 0, false, false
+	}
+	return payloadAfterCmdSwitch(s, pos, bashParseFailed)
+}
+
+func unwrapToCmdToken(s string, bashParseFailed bool) (int, bool) {
 	pos := 0
-	// Unwrap leading redirections, env assignments, keywords, and transparent wrappers.
 	for pos < len(s) {
-		for pos < len(s) && isWinSpace(s[pos]) {
-			pos++
-		}
+		pos = skipWinSpaces(s, pos)
 		if pos >= len(s) {
-			return nil, 0, false, false
+			return 0, false
 		}
 		tok, nextPos := readRawToken(s, pos, bashParseFailed)
 		if tok == "" {
-			return nil, 0, false, false
+			return 0, false
 		}
 		if isWinStandaloneRedir(tok) {
-			remAfter := skipLeadingRawTokens(s[nextPos:], 1)
-			pos = len(s) - len(remAfter)
+			pos = skipNextRawToken(s, nextPos)
 			continue
 		}
-		if isWinCombinedRedir(tok) || isEnvAssignment(tok) || (winLeadingKeywords[tok] && tok != "time") {
+		if isLeadingCmdSkipToken(tok) {
 			pos = nextPos
 			continue
 		}
 		base := argExecutableBasename(decodeWindowsToken(tok, bashParseFailed))
-		switch base {
-		case "sudo", "doas", "env", "exec", "command", "nohup", "builtin", "time":
+		if isOuterWrapperBase(base) {
 			pos = skipWrapperRawPrefix(s, pos, base, bashParseFailed)
 			continue
-		case "cmd":
-			pos = nextPos
-			goto foundCmd
-		default:
-			return nil, 0, false, false
 		}
+		if base != "cmd" {
+			return 0, false
+		}
+		return nextPos, true
 	}
-	return nil, 0, false, false
+	return 0, false
+}
 
-foundCmd:
+func isLeadingCmdSkipToken(tok string) bool {
+	return isWinCombinedRedir(tok) || isEnvAssignment(tok) || (winLeadingKeywords[tok] && tok != "time")
+}
+
+func isOuterWrapperBase(base string) bool {
+	switch base {
+	case "sudo", "doas", "env", "exec", "command", "nohup", "builtin", "time":
+		return true
+	}
+	return false
+}
+
+func payloadAfterCmdSwitch(s string, pos int, bashParseFailed bool) (payloads []string, consumed int, ok bool, overflow bool) {
 	for pos < len(s) {
-		for pos < len(s) && isWinSpace(s[pos]) {
-			pos++
-		}
+		pos = skipWinSpaces(s, pos)
 		if pos >= len(s) {
 			return nil, 0, false, false
 		}
 		tokStart := pos
 		tok, nextPos := readRawToken(s, pos, bashParseFailed)
 		if isWinStandaloneRedir(tok) {
-			remAfter := skipLeadingRawTokens(s[nextPos:], 1)
-			pos = len(s) - len(remAfter)
+			pos = skipNextRawToken(s, nextPos)
 			continue
 		}
 		if isWinCombinedRedir(tok) {
@@ -168,15 +260,7 @@ foundCmd:
 			continue
 		}
 		if remStart, matched := matchCmdSwitchOffset(tok, tokStart, nextPos); matched {
-			rem := s[remStart:]
-			leadTrim := len(rem) - len(strings.TrimLeft(rem, " \t"))
-			remStart += leadTrim
-			rem = rem[leadTrim:]
-			cands, innerEnd, ok, overflow := extractBalancedOuterCmdQuotes(rem, bashParseFailed)
-			if !ok && !overflow {
-				return nil, 0, false, false
-			}
-			return cands, remStart + innerEnd, ok, overflow
+			return cmdSwitchPayloads(s, remStart)
 		}
 		unq := strings.ToLower(unquoteWindowsArg(tok))
 		if strings.HasPrefix(unq, "/") {
@@ -188,77 +272,117 @@ foundCmd:
 	return nil, 0, false, false
 }
 
+func cmdSwitchPayloads(s string, remStart int) (payloads []string, consumed int, ok bool, overflow bool) {
+	rem := s[remStart:]
+	leadTrim := len(rem) - len(strings.TrimLeft(rem, " \t"))
+	remStart += leadTrim
+	rem = rem[leadTrim:]
+	cands, innerEnd, ok, overflow := extractBalancedOuterCmdQuotes(rem)
+	if !ok && !overflow {
+		return nil, 0, false, false
+	}
+	return cands, remStart + innerEnd, ok, overflow
+}
+
 func skipWrapperRawPrefix(s string, start int, base string, winNoEscape bool) int {
 	_, pos := readRawToken(s, start, winNoEscape)
-	var valFlags map[string]bool
-	skipAssign := false
-	switch base {
-	case "sudo":
-		valFlags = sudoValueFlags
-		skipAssign = true
-	case "doas":
-		valFlags = doasValueFlags
-	case "env":
-		valFlags = envValueFlags
-		skipAssign = true
-	case "exec":
-		valFlags = execValueFlags
-	case "time":
-		valFlags = timeValueFlags
+	flags, skipAssign := wrapperValueFlags(base)
+	sc := wrapperRawScan{s: s, pos: pos, flags: flags, skipAssign: skipAssign, noEscape: winNoEscape}
+	sc.run()
+	return sc.pos
+}
+
+type wrapperRawScan struct {
+	s          string
+	pos        int
+	flags      map[string]bool
+	skipAssign bool
+	noEscape   bool
+}
+
+func (sc *wrapperRawScan) run() {
+	for sc.pos < len(sc.s) {
+		if sc.step() {
+			break
+		}
 	}
-	for pos < len(s) {
-		for pos < len(s) && isWinSpace(s[pos]) {
-			pos++
+}
+
+func (sc *wrapperRawScan) step() bool {
+	sc.pos = skipWinSpaces(sc.s, sc.pos)
+	if sc.pos >= len(sc.s) {
+		return true
+	}
+	tok, nextPos := readRawToken(sc.s, sc.pos, sc.noEscape)
+	if isWinStandaloneRedir(tok) {
+		sc.pos = skipNextRawToken(sc.s, nextPos)
+		return false
+	}
+	if isWinCombinedRedir(tok) {
+		sc.pos = nextPos
+		return false
+	}
+	dec := unquoteWinPosixWord(tok, sc.noEscape)
+	if dec == "--" {
+		sc.pos = nextPos
+		return true
+	}
+	if sc.advanceDashToken(dec, nextPos) {
+		return false
+	}
+	if sc.skipAssign && (isEnvAssignment(tok) || isEnvAssignment(dec)) {
+		sc.pos = nextPos
+		return false
+	}
+	return true
+}
+
+func (sc *wrapperRawScan) advanceDashToken(dec string, nextPos int) bool {
+	if dec == "-" {
+		sc.pos = nextPos
+		return true
+	}
+	if strings.HasPrefix(dec, "--") {
+		sc.pos = nextPos
+		if sc.flags[dec] {
+			sc.pos = skipNextRawToken(sc.s, sc.pos)
 		}
-		if pos >= len(s) {
-			return pos
-		}
-		tok, nextPos := readRawToken(s, pos, winNoEscape)
-		if isWinStandaloneRedir(tok) {
-			remAfter := skipLeadingRawTokens(s[nextPos:], 1)
-			pos = len(s) - len(remAfter)
+		return true
+	}
+	if strings.HasPrefix(dec, "-") && len(dec) > 1 {
+		sc.pos = afterShortFlagValue(dec, sc.flags, sc.s, nextPos)
+		return true
+	}
+	return false
+}
+
+func afterShortFlagValue(dec string, flags map[string]bool, s string, pos int) int {
+	for k := 1; k < len(dec); k++ {
+		if !flags["-"+string(dec[k])] {
 			continue
 		}
-		if isWinCombinedRedir(tok) {
-			pos = nextPos
-			continue
+		if k == len(dec)-1 {
+			return skipNextRawToken(s, pos)
 		}
-		dec := unquoteWinPosixWord(tok, winNoEscape)
-		if dec == "--" {
-			return nextPos
-		}
-		if dec == "-" {
-			pos = nextPos
-			continue
-		}
-		if strings.HasPrefix(dec, "--") {
-			pos = nextPos
-			if valFlags[dec] {
-				remAfter := skipLeadingRawTokens(s[pos:], 1)
-				pos = len(s) - len(remAfter)
-			}
-			continue
-		}
-		if strings.HasPrefix(dec, "-") && len(dec) > 1 {
-			pos = nextPos
-			for k := 1; k < len(dec); k++ {
-				if valFlags["-"+string(dec[k])] {
-					if k == len(dec)-1 {
-						remAfter := skipLeadingRawTokens(s[pos:], 1)
-						pos = len(s) - len(remAfter)
-					}
-					break
-				}
-			}
-			continue
-		}
-		if skipAssign && (isEnvAssignment(tok) || isEnvAssignment(dec)) {
-			pos = nextPos
-			continue
-		}
-		return pos
+		break
 	}
 	return pos
+}
+
+func wrapperValueFlags(base string) (map[string]bool, bool) {
+	switch base {
+	case "sudo":
+		return sudoValueFlags, true
+	case "doas":
+		return doasValueFlags, false
+	case "env":
+		return envValueFlags, true
+	case "exec":
+		return execValueFlags, false
+	case "time":
+		return timeValueFlags, false
+	}
+	return nil, false
 }
 
 func matchCmdSwitchOffset(tok string, tokStart, nextPos int) (remStart int, matched bool) {
@@ -288,59 +412,81 @@ func matchCmdSwitchOffset(tok string, tokStart, nextPos int) (remStart int, matc
 // while rejecting cleanly balanced 2-quote outer chains like `cmd /c "echo ok" && echo " && reboot "`.
 // It returns overflow=true when more than maxOuterCmdCandidates distinct closing candidates exist
 // so callers fail closed.
-func extractBalancedOuterCmdQuotes(rem string, bashParseFailed bool) (candidates []string, consumed int, ok bool, overflow bool) {
+func extractBalancedOuterCmdQuotes(rem string) (candidates []string, consumed int, ok bool, overflow bool) {
 	if len(rem) < 4 || rem[0] != '"' {
 		return nil, 0, false, false
 	}
-
 	q2Rel := strings.IndexByte(rem[1:], '"')
 	if q2Rel < 0 {
 		return nil, 0, false, false
 	}
 	q2 := q2Rel + 1
-	// Reject normal 2-quote `cmd /c "echo ok" && echo " ... "` followed by a cleanly balanced outer chain.
-	if q2 > 1 && !isWinSpace(rem[q2-1]) && startsChainedCommandAfterQuote(rem[q2+1:], false) && hasCleanBalancedTailQuotes(rem[q2+1:]) {
+	if isCleanBalancedOuterChain(rem, q2) {
 		return nil, 0, false, false
 	}
+	scan := balancedCmdQuoteScan{rem: rem, quotes: 1}
+	scan.run()
+	if scan.firstEnd == 0 {
+		return nil, 0, false, false
+	}
+	return scan.candidates, scan.firstEnd, true, scan.overflow
+}
 
-	var out []string
-	firstConsumed := 0
-	quoteCount := 1
-	for i := 1; i < len(rem); i++ {
-		if rem[i] != '"' {
-			continue
-		}
-		quoteCount++
-		if quoteCount < 4 || quoteCount%2 != 0 {
-			continue
-		}
-		// Never terminate an outer cmd payload at a quote preceded by whitespace (inner opener).
-		if isWinSpace(rem[i-1]) {
-			continue
-		}
-		tail := rem[i+1:]
-		if !isOuterCmdPayloadEnd(tail) {
-			continue
-		}
-		candidate := rem[1:i]
-		if !hasUnescapedOrWinPathInnerQuote(candidate) {
-			continue
-		}
-		if firstConsumed == 0 {
-			firstConsumed = i + 1
-		}
-		if len(out) == 0 || out[len(out)-1] != candidate {
-			if len(out) >= maxOuterCmdCandidates {
-				overflow = true
-				break
-			}
-			out = append(out, candidate)
-		}
+func isCleanBalancedOuterChain(rem string, q2 int) bool {
+	if q2 <= 1 || isWinSpace(rem[q2-1]) {
+		return false
 	}
-	if firstConsumed == 0 {
-		return nil, 0, false, false
+	tail := rem[q2+1:]
+	return startsChainedCommandAfterQuote(tail, false) && hasCleanBalancedTailQuotes(tail)
+}
+
+type balancedCmdQuoteScan struct {
+	rem        string
+	candidates []string
+	quotes     int
+	firstEnd   int
+	overflow   bool
+}
+
+func (sc *balancedCmdQuoteScan) run() {
+	for i := 1; i < len(sc.rem) && !sc.overflow; i++ {
+		sc.consider(i)
 	}
-	return out, firstConsumed, true, overflow
+}
+
+func (sc *balancedCmdQuoteScan) consider(i int) {
+	if sc.rem[i] != '"' {
+		return
+	}
+	sc.quotes++
+	if sc.quotes < 4 || sc.quotes%2 != 0 {
+		return
+	}
+	if isWinSpace(sc.rem[i-1]) {
+		return
+	}
+	if !isOuterCmdPayloadEnd(sc.rem[i+1:]) {
+		return
+	}
+	candidate := sc.rem[1:i]
+	if !hasUnescapedOrWinPathInnerQuote(candidate) {
+		return
+	}
+	sc.addCandidate(i, candidate)
+}
+
+func (sc *balancedCmdQuoteScan) addCandidate(i int, candidate string) {
+	if sc.firstEnd == 0 {
+		sc.firstEnd = i + 1
+	}
+	if len(sc.candidates) > 0 && sc.candidates[len(sc.candidates)-1] == candidate {
+		return
+	}
+	if len(sc.candidates) >= maxOuterCmdCandidates {
+		sc.overflow = true
+		return
+	}
+	sc.candidates = append(sc.candidates, candidate)
 }
 
 // hasCleanBalancedTailQuotes reports whether every double-quoted span in tail opens
@@ -394,31 +540,38 @@ func isOuterCmdPayloadEnd(tail string) bool {
 }
 
 func skipSpacesAndWinRedirs(tail string) int {
-	i := 0
-	for i < len(tail) && (tail[i] == ' ' || tail[i] == '\t') {
-		i++
-	}
+	i := skipSpacesTabs(tail, 0)
 	for i < len(tail) {
-		c := tail[i]
-		if c == '\n' || c == '\r' || c == ';' || c == '&' || c == '|' || c == ')' || c == '}' || c == '`' {
+		if isWinRedirStop(tail[i]) {
 			break
 		}
 		tok, next := readRawToken(tail, i, true)
 		if isWinStandaloneRedir(tok) {
-			rem := skipLeadingRawTokens(tail[next:], 1)
-			i = len(tail) - len(rem)
+			i = skipNextRawToken(tail, next)
 			continue
 		}
 		if isWinCombinedRedir(tok) {
-			i = next
-			for i < len(tail) && (tail[i] == ' ' || tail[i] == '\t') {
-				i++
-			}
+			i = skipSpacesTabs(tail, next)
 			continue
 		}
 		break
 	}
 	return i
+}
+
+func skipSpacesTabs(s string, pos int) int {
+	for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+		pos++
+	}
+	return pos
+}
+
+func isWinRedirStop(b byte) bool {
+	switch b {
+	case '\n', '\r', ';', '&', '|', ')', '}', '`':
+		return true
+	}
+	return false
 }
 
 // startsChainedCommandAfterQuote reports whether tail (immediately following a `"`)
@@ -450,9 +603,7 @@ func startsChainedCommandAfterQuote(tail string, allowQuotedExec bool) bool {
 	default:
 		return false
 	}
-	for i < len(tail) && (tail[i] == ' ' || tail[i] == '\t') {
-		i++
-	}
+	i = skipSpacesTabs(tail, i)
 	return i < len(tail) && (allowQuotedExec || tail[i] != '"')
 }
 

@@ -50,60 +50,95 @@ func containsFoldASCII(s, needle string) bool {
 }
 
 func (st *checkState) checkWindowsPass(cmd string, depth int, bashParseFailed bool, mode checkMode) error {
-	var candidates []string
-	if mode != modeFull {
-		// Parent already expanded PowerShell backtick-newline continuations across the full command.
-		candidates = []string{cmd}
-	} else {
-		candidates = expandPSLineContinuations(cmd)
-	}
-	for _, candidate := range candidates {
-		// Windows-pass segments keep recursive cmd/pwsh checks in Windows mode so nested
-		// backtick-newline or escaped-quote chains do not fan out into repeated 5-dialect Bash parses.
-		// Any inner POSIX shell (sh/bash/eval/env -S) still re-enters modeFull.
-		candMode := mode
-		if candMode == modeFull {
-			candMode = modeWin
-		}
-		if err := st.checkOuterCmdNestedQuotes(candidate, depth, bashParseFailed, candMode); err != nil {
+	for _, candidate := range windowsPassCandidates(cmd, mode) {
+		if err := st.checkWindowsPassCandidate(candidate, depth, bashParseFailed, mode); err != nil {
 			return err
 		}
-		var noEscModes []bool
-		switch mode {
-		case modeWinNoEscape:
-			noEscModes = []bool{true}
-		case modeWin:
-			noEscModes = []bool{false}
-			if strings.Contains(candidate, `\"`) {
-				noEscModes = append(noEscModes, true)
-			}
-		default:
-			noEscModes = []bool{false}
-			if bashParseFailed && strings.Contains(candidate, `\"`) {
-				noEscModes = append(noEscModes, true)
-			}
+	}
+	return nil
+}
+
+func windowsPassCandidates(cmd string, mode checkMode) []string {
+	if mode != modeFull {
+		// Parent already expanded PowerShell backtick-newline continuations across the full command.
+		return []string{cmd}
+	}
+	return expandPSLineContinuations(cmd)
+}
+
+func windowsPassEscapeModes(candidate string, bashParseFailed bool, mode checkMode) []bool {
+	switch mode {
+	case modeWinNoEscape:
+		return []bool{true}
+	case modeWin:
+		noEscModes := []bool{false}
+		if strings.Contains(candidate, `\"`) {
+			noEscModes = append(noEscModes, true)
 		}
-		for _, winNoEscape := range noEscModes {
-			if err := checkFallbackForkBomb(candidate, winNoEscape); err != nil {
-				return err
-			}
-			segMode := candMode
-			if winNoEscape {
-				segMode = modeWinNoEscape
-			}
-			subMode := segMode
-			if mode == modeFull {
-				subMode = modeFull
-			}
-			if err := st.checkDblQuotedSubsts(candidate, depth, winNoEscape, subMode); err != nil {
-				return err
-			}
-			segments := splitWindowsSegments(candidate, bashParseFailed, winNoEscape)
-			for _, seg := range segments {
-				if err := st.checkWindowsSegment(seg, depth, winNoEscape, segMode); err != nil {
-					return err
-				}
-			}
+		return noEscModes
+	default:
+		noEscModes := []bool{false}
+		if bashParseFailed && strings.Contains(candidate, `\"`) {
+			noEscModes = append(noEscModes, true)
+		}
+		return noEscModes
+	}
+}
+
+func (st *checkState) checkWindowsPassCandidate(candidate string, depth int, bashParseFailed bool, mode checkMode) error {
+	// Windows-pass segments keep recursive cmd/pwsh checks in Windows mode so nested
+	// backtick-newline or escaped-quote chains do not fan out into repeated 5-dialect Bash parses.
+	// Any inner POSIX shell (sh/bash/eval/env -S) still re-enters modeFull.
+	candMode := mode
+	if candMode == modeFull {
+		candMode = modeWin
+	}
+	if err := st.checkOuterCmdNestedQuotes(candidate, depth, bashParseFailed, candMode); err != nil {
+		return err
+	}
+	for _, winNoEscape := range windowsPassEscapeModes(candidate, bashParseFailed, mode) {
+		segMode := candMode
+		if winNoEscape {
+			segMode = modeWinNoEscape
+		}
+		subMode := segMode
+		if mode == modeFull {
+			subMode = modeFull
+		}
+		pass := windowsPassEscapePass{
+			candidate:       candidate,
+			depth:           depth,
+			bashParseFailed: bashParseFailed,
+			segMode:         segMode,
+			subMode:         subMode,
+			winNoEscape:     winNoEscape,
+		}
+		if err := st.checkWindowsPassEscape(pass); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type windowsPassEscapePass struct {
+	candidate       string
+	depth           int
+	bashParseFailed bool
+	segMode         checkMode
+	subMode         checkMode
+	winNoEscape     bool
+}
+
+func (st *checkState) checkWindowsPassEscape(pass windowsPassEscapePass) error {
+	if err := checkFallbackForkBomb(pass.candidate, pass.winNoEscape); err != nil {
+		return err
+	}
+	if err := st.checkDblQuotedSubsts(pass.candidate, pass.depth, pass.winNoEscape, pass.subMode); err != nil {
+		return err
+	}
+	for _, seg := range splitWindowsSegments(pass.candidate, pass.bashParseFailed, pass.winNoEscape) {
+		if err := st.checkWindowsSegment(seg, pass.depth, pass.winNoEscape, pass.segMode); err != nil {
+			return err
 		}
 	}
 	return nil

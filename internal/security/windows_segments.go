@@ -9,18 +9,14 @@ import (
 )
 
 func checkFallbackForkBomb(s string, winNoEscape bool) error {
-	if (!strings.Contains(s, "(") && !strings.Contains(s, "function")) || !strings.ContainsAny(s, "&|") {
+	if !hasFallbackCallSignal(s) {
 		return nil
 	}
 	stripped := stripWindowsQuotedLiterals(s, winNoEscape)
-	for _, re := range []*regexp.Regexp{fallbackForkBombPipeRE, fallbackForkBombBgRE} {
-		for _, m := range re.FindAllStringSubmatch(stripped, -1) {
-			if m[1] == m[2] && m[2] == m[3] {
-				return fmt.Errorf("%w: fork bomb pattern detected", ErrBlockedCommand)
-			}
-		}
+	if err := matchFallbackForkBombREs(stripped); err != nil {
+		return err
 	}
-	if (!strings.Contains(stripped, "()") && !strings.Contains(stripped, "function")) || !strings.ContainsAny(stripped, "&|") {
+	if !hasFallbackDeclSignal(stripped) {
 		return nil
 	}
 	if err := checkASTForkBombsInSnippet(stripped); err != nil {
@@ -28,9 +24,32 @@ func checkFallbackForkBomb(s string, winNoEscape bool) error {
 	}
 	// If stripped still contains an earlier syntax error (e.g. unbalanced `(`), also
 	// inspect top-level chunks containing `()` or `function` using the exact AST detector.
+	return checkFallbackChunks(stripped)
+}
+
+func hasFallbackCallSignal(s string) bool {
+	return (strings.Contains(s, "(") || strings.Contains(s, "function")) && strings.ContainsAny(s, "&|")
+}
+
+func hasFallbackDeclSignal(s string) bool {
+	return (strings.Contains(s, "()") || strings.Contains(s, "function")) && strings.ContainsAny(s, "&|")
+}
+
+func matchFallbackForkBombREs(stripped string) error {
+	for _, re := range []*regexp.Regexp{fallbackForkBombPipeRE, fallbackForkBombBgRE} {
+		for _, m := range re.FindAllStringSubmatch(stripped, -1) {
+			if m[1] == m[2] && m[2] == m[3] {
+				return fmt.Errorf("%w: fork bomb pattern detected", ErrBlockedCommand)
+			}
+		}
+	}
+	return nil
+}
+
+func checkFallbackChunks(stripped string) error {
 	checked := 0
 	for _, chunk := range splitTopLevelFallbackChunks(stripped) {
-		if (!strings.Contains(chunk, "()") && !strings.Contains(chunk, "function")) || !strings.ContainsAny(chunk, "&|") {
+		if !hasFallbackDeclSignal(chunk) {
 			continue
 		}
 		if err := checkASTForkBombsInSnippet(chunk); err != nil {
@@ -65,63 +84,73 @@ func checkASTForkBombsInSnippet(snippet string) error {
 	return foundErr
 }
 
+type fallbackChunkScanner struct {
+	s          string
+	chunks     []string
+	start      int
+	braceDepth int
+	parenDepth int
+	i          int
+}
+
 func splitTopLevelFallbackChunks(s string) []string {
-	var chunks []string
-	start := 0
-	braceDepth := 0
-	parenDepth := 0
-	flush := func(end int) {
-		if seg := strings.TrimSpace(s[start:end]); seg != "" {
-			chunks = append(chunks, seg)
+	sc := fallbackChunkScanner{s: s}
+	for sc.i < len(sc.s) {
+		if !sc.adjustFallbackDepth(sc.s[sc.i]) {
+			sc.stepFallbackSeparator(sc.s[sc.i])
 		}
 	}
-	for i := 0; i < len(s); {
-		ch := s[i]
-		switch ch {
-		case '{':
-			braceDepth++
-			i++
-		case '}':
-			if braceDepth > 0 {
-				braceDepth--
-			}
-			i++
-		case '(':
-			parenDepth++
-			i++
-		case ')':
-			if parenDepth > 0 {
-				parenDepth--
-			}
-			i++
-		case '\n', '\r', ';':
-			if braceDepth == 0 && parenDepth == 0 {
-				flush(i)
-				start = i + 1
-			}
-			i++
-		case '&':
-			if braceDepth == 0 && parenDepth == 0 && i+1 < len(s) && s[i+1] == '&' {
-				flush(i)
-				i += 2
-				start = i
-				continue
-			}
-			i++
-		case '|':
-			if braceDepth == 0 && parenDepth == 0 && i+1 < len(s) && s[i+1] == '|' {
-				flush(i)
-				i += 2
-				start = i
-				continue
-			}
-			i++
-		default:
-			i++
-		}
+	sc.flushFallbackChunk(len(sc.s))
+	return sc.chunks
+}
+
+func (sc *fallbackChunkScanner) flushFallbackChunk(end int) {
+	if seg := strings.TrimSpace(sc.s[sc.start:end]); seg != "" {
+		sc.chunks = append(sc.chunks, seg)
 	}
-	flush(len(s))
-	return chunks
+}
+
+func (sc *fallbackChunkScanner) atFallbackTopLevel() bool {
+	return sc.braceDepth == 0 && sc.parenDepth == 0
+}
+
+func (sc *fallbackChunkScanner) adjustFallbackDepth(ch byte) bool {
+	switch ch {
+	case '{':
+		sc.braceDepth++
+	case '}':
+		if sc.braceDepth > 0 {
+			sc.braceDepth--
+		}
+	case '(':
+		sc.parenDepth++
+	case ')':
+		if sc.parenDepth > 0 {
+			sc.parenDepth--
+		}
+	default:
+		return false
+	}
+	sc.i++
+	return true
+}
+
+func (sc *fallbackChunkScanner) stepFallbackSeparator(ch byte) {
+	if ch == '\n' || ch == '\r' || ch == ';' {
+		if sc.atFallbackTopLevel() {
+			sc.flushFallbackChunk(sc.i)
+			sc.start = sc.i + 1
+		}
+		sc.i++
+		return
+	}
+	if sc.atFallbackTopLevel() && sc.i+1 < len(sc.s) && (ch == '&' || ch == '|') && sc.s[sc.i+1] == ch {
+		sc.flushFallbackChunk(sc.i)
+		sc.i += 2
+		sc.start = sc.i
+		return
+	}
+	sc.i++
 }
 
 func stripWindowsQuotedLiterals(s string, winNoEscape bool) string {
@@ -157,35 +186,43 @@ func scanQuotedSpan(s string, start int, winNoEscape bool) int {
 		return len(s)
 	}
 	if s[start] == '\'' {
-		for i := start + 1; i < len(s); i++ {
-			if s[i] == '\'' {
-				return i + 1
-			}
-		}
-		return len(s)
+		return scanSingleQuotedSpan(s, start)
 	}
 	if s[start] == '$' && start+1 < len(s) && s[start+1] == '\'' {
 		_, next := decodeAnsiCSpan(s, start+2)
 		return next
 	}
 	if s[start] == '"' {
-		bodyStart := start + 1
-		for i := bodyStart; i < len(s); {
-			if !winNoEscape && s[i] == '\\' && i+1 < len(s) {
-				if s[i+1] == '"' && isQuotedWindowsPath(s[bodyStart:i]) {
-					return i + 2
-				}
-				i += 2
-				continue
-			}
-			if s[i] == '"' {
-				return i + 1
-			}
-			i++
-		}
-		return len(s)
+		return scanDoubleQuotedSpan(s, start, winNoEscape)
 	}
 	return start + 1
+}
+
+func scanSingleQuotedSpan(s string, start int) int {
+	for i := start + 1; i < len(s); i++ {
+		if s[i] == '\'' {
+			return i + 1
+		}
+	}
+	return len(s)
+}
+
+func scanDoubleQuotedSpan(s string, start int, winNoEscape bool) int {
+	bodyStart := start + 1
+	for i := bodyStart; i < len(s); {
+		if !winNoEscape && s[i] == '\\' && i+1 < len(s) {
+			if s[i+1] == '"' && isQuotedWindowsPath(s[bodyStart:i]) {
+				return i + 2
+			}
+			i += 2
+			continue
+		}
+		if s[i] == '"' {
+			return i + 1
+		}
+		i++
+	}
+	return len(s)
 }
 
 // isQuotedWindowsPath reports whether body (the double-quoted content preceding `\"`)
@@ -204,95 +241,169 @@ func isQuotedWindowsPath(body string) bool {
 	return false
 }
 
+type windowsSegmentScanner struct {
+	s               string
+	splitBraces     bool
+	winNoEscape     bool
+	segments        []string
+	cur             strings.Builder
+	inDoubleBracket bool
+	i               int
+}
+
 func splitWindowsSegments(s string, splitBraces bool, winNoEscape bool) []string {
-	var segments []string
-	var cur strings.Builder
-	inDoubleBracket := false
-
-	flush := func() {
-		if trimmed := strings.TrimSpace(cur.String()); trimmed != "" {
-			segments = append(segments, trimmed)
+	sc := windowsSegmentScanner{s: s, splitBraces: splitBraces, winNoEscape: winNoEscape}
+	for sc.i < len(sc.s) {
+		if !sc.stepWindowsSegment() {
+			sc.cur.WriteByte(sc.s[sc.i])
+			sc.i++
 		}
-		cur.Reset()
 	}
+	sc.flushWindowsSegment()
+	return sc.segments
+}
 
-	for i := 0; i < len(s); {
-		ch := s[i]
-		if ch == '\'' || ch == '"' || (ch == '$' && i+1 < len(s) && s[i+1] == '\'') {
-			next := scanQuotedSpan(s, i, winNoEscape)
-			cur.WriteString(s[i:next])
-			i = next
-			continue
-		}
-		if ch == '#' && (i == 0 || isWinCommentBoundary(s[i-1])) {
-			for i < len(s) && s[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if ch == '[' && i+1 < len(s) && s[i+1] == '[' && isWinTokenBoundaryBefore(s, i) && isWinTokenBoundaryAfter(s, i+2) {
-			if isOnlyLeadingKeywords(cur.String()) {
-				inDoubleBracket = true
-			}
-			cur.WriteString("[[")
-			i += 2
-			continue
-		}
-		if inDoubleBracket && ch == ']' && i+1 < len(s) && s[i+1] == ']' && isWinTokenBoundaryBefore(s, i) && isWinTokenBoundaryAfter(s, i+2) {
-			flush()
-			inDoubleBracket = false
-			i += 2
-			continue
-		}
-		if ch == '\n' || ch == '\r' || ch == ';' || ch == '(' || ch == ')' {
-			flush()
-			i++
-			continue
-		}
-		if ch == '&' {
-			// Preserve fd redirections (>&1, <&0, &>, &>>).
-			if (i > 0 && (s[i-1] == '>' || s[i-1] == '<')) || (i+1 < len(s) && s[i+1] == '>') {
-				cur.WriteByte(ch)
-				i++
-				continue
-			}
-			flush()
-			if i+1 < len(s) && s[i+1] == '&' {
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-		if ch == '|' {
-			// Preserve clobber redirection (>|).
-			if i > 0 && s[i-1] == '>' {
-				cur.WriteByte(ch)
-				i++
-				continue
-			}
-			flush()
-			if i+1 < len(s) && (s[i+1] == '|' || s[i+1] == '&') {
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-		if splitBraces && (ch == '{' || ch == '}') {
-			prevOK := i == 0 || isWinSpace(s[i-1]) || strings.ContainsRune(";|&()", rune(s[i-1]))
-			nextOK := i+1 >= len(s) || isWinSpace(s[i+1]) || strings.ContainsRune(";|&()", rune(s[i+1]))
-			if prevOK && nextOK {
-				flush()
-				i++
-				continue
-			}
-		}
-		cur.WriteByte(ch)
-		i++
+func (sc *windowsSegmentScanner) flushWindowsSegment() {
+	if trimmed := strings.TrimSpace(sc.cur.String()); trimmed != "" {
+		sc.segments = append(sc.segments, trimmed)
 	}
-	flush()
-	return segments
+	sc.cur.Reset()
+}
+
+func (sc *windowsSegmentScanner) stepWindowsSegment() bool {
+	if sc.scanWindowsQuoted() {
+		return true
+	}
+	if sc.scanWindowsComment() {
+		return true
+	}
+	if sc.scanWindowsBracketOpen() {
+		return true
+	}
+	if sc.scanWindowsBracketClose() {
+		return true
+	}
+	if sc.scanWindowsSeparator() {
+		return true
+	}
+	if sc.scanWindowsAmpersand() {
+		return true
+	}
+	if sc.scanWindowsPipe() {
+		return true
+	}
+	return sc.scanWindowsBrace()
+}
+
+func (sc *windowsSegmentScanner) scanWindowsQuoted() bool {
+	ch := sc.s[sc.i]
+	if ch == '\'' || ch == '"' || (ch == '$' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '\'') {
+		next := scanQuotedSpan(sc.s, sc.i, sc.winNoEscape)
+		sc.cur.WriteString(sc.s[sc.i:next])
+		sc.i = next
+		return true
+	}
+	return false
+}
+
+func (sc *windowsSegmentScanner) scanWindowsComment() bool {
+	ch := sc.s[sc.i]
+	if ch == '#' && (sc.i == 0 || isWinCommentBoundary(sc.s[sc.i-1])) {
+		for sc.i < len(sc.s) && sc.s[sc.i] != '\n' {
+			sc.i++
+		}
+		return true
+	}
+	return false
+}
+
+func (sc *windowsSegmentScanner) scanWindowsBracketOpen() bool {
+	ch := sc.s[sc.i]
+	if ch == '[' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '[' && isWinTokenBoundaryBefore(sc.s, sc.i) && isWinTokenBoundaryAfter(sc.s, sc.i+2) {
+		if isOnlyLeadingKeywords(sc.cur.String()) {
+			sc.inDoubleBracket = true
+		}
+		sc.cur.WriteString("[[")
+		sc.i += 2
+		return true
+	}
+	return false
+}
+
+func (sc *windowsSegmentScanner) scanWindowsBracketClose() bool {
+	ch := sc.s[sc.i]
+	if sc.inDoubleBracket && ch == ']' && sc.i+1 < len(sc.s) && sc.s[sc.i+1] == ']' && isWinTokenBoundaryBefore(sc.s, sc.i) && isWinTokenBoundaryAfter(sc.s, sc.i+2) {
+		sc.flushWindowsSegment()
+		sc.inDoubleBracket = false
+		sc.i += 2
+		return true
+	}
+	return false
+}
+
+func (sc *windowsSegmentScanner) scanWindowsSeparator() bool {
+	ch := sc.s[sc.i]
+	if ch == '\n' || ch == '\r' || ch == ';' || ch == '(' || ch == ')' {
+		sc.flushWindowsSegment()
+		sc.i++
+		return true
+	}
+	return false
+}
+
+func (sc *windowsSegmentScanner) scanWindowsAmpersand() bool {
+	ch := sc.s[sc.i]
+	if ch != '&' {
+		return false
+	}
+	// Preserve fd redirections (>&1, <&0, &>, &>>).
+	if (sc.i > 0 && (sc.s[sc.i-1] == '>' || sc.s[sc.i-1] == '<')) || (sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '>') {
+		sc.cur.WriteByte(ch)
+		sc.i++
+		return true
+	}
+	sc.flushWindowsSegment()
+	if sc.i+1 < len(sc.s) && sc.s[sc.i+1] == '&' {
+		sc.i += 2
+	} else {
+		sc.i++
+	}
+	return true
+}
+
+func (sc *windowsSegmentScanner) scanWindowsPipe() bool {
+	ch := sc.s[sc.i]
+	if ch != '|' {
+		return false
+	}
+	// Preserve clobber redirection (>|).
+	if sc.i > 0 && sc.s[sc.i-1] == '>' {
+		sc.cur.WriteByte(ch)
+		sc.i++
+		return true
+	}
+	sc.flushWindowsSegment()
+	if sc.i+1 < len(sc.s) && (sc.s[sc.i+1] == '|' || sc.s[sc.i+1] == '&') {
+		sc.i += 2
+	} else {
+		sc.i++
+	}
+	return true
+}
+
+func (sc *windowsSegmentScanner) scanWindowsBrace() bool {
+	ch := sc.s[sc.i]
+	if !sc.splitBraces || (ch != '{' && ch != '}') {
+		return false
+	}
+	prevOK := sc.i == 0 || isWinSpace(sc.s[sc.i-1]) || strings.ContainsRune(";|&()", rune(sc.s[sc.i-1]))
+	nextOK := sc.i+1 >= len(sc.s) || isWinSpace(sc.s[sc.i+1]) || strings.ContainsRune(";|&()", rune(sc.s[sc.i+1]))
+	if prevOK && nextOK {
+		sc.flushWindowsSegment()
+		sc.i++
+		return true
+	}
+	return false
 }
 
 func isWinTokenBoundaryBefore(s string, pos int) bool {
