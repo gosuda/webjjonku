@@ -111,33 +111,7 @@ func TestGrepBothEnginesFeaturesAndEditStoreSeeding(t *testing.T) {
 			}, "\n")+"\n")
 
 			// 1. Multi-path + !glob exclusion + gitignore verification.
-			res, err := eng.Grep(ctx, GrepRequest{
-				Pattern:     "NEEDLE_TOKEN",
-				Path:        "src/core;src/other;keep.log;ignored.log",
-				IncludeGlob: "!*_test.go",
-			})
-			if err != nil {
-				t.Fatalf("Grep: %v", err)
-			}
-			if tc.requireRG && !res.UsedRipgrep {
-				t.Errorf("expected UsedRipgrep=true when rg is on PATH")
-			}
-			if tc.forceGo && res.UsedRipgrep {
-				t.Errorf("expected UsedRipgrep=false when forceGo=true")
-			}
-			if strings.Contains(res.Output, "engine_test.go") {
-				t.Errorf("!glob exclusion failed to exclude engine_test.go:\n%s", res.Output)
-			}
-			if strings.Contains(res.Output, "node_modules") {
-				t.Errorf("default ignore failed to exclude node_modules:\n%s", res.Output)
-			}
-			// Prefix-folded format checks: "# src/" -> "## core/" -> "### engine.go#TAG" and "..." between non-adjacent lines.
-			if !strings.Contains(res.Output, "# src/") || !strings.Contains(res.Output, "### engine.go#") {
-				t.Errorf("expected prefix-folded '# src/' -> '### engine.go#TAG' headers, got:\n%s", res.Output)
-			}
-			if !strings.Contains(res.Output, "\n...\n") {
-				t.Errorf("expected '...' separator between non-adjacent matched lines in engine.go:\n%s", res.Output)
-			}
+			checkBothEnginesMulti(t, eng, tc.forceGo, tc.requireRG)
 
 			// 2. Artifact search via artifact://N.
 			ref, err := artStore.Spill("grep-sess", []byte("first\nartifact NEEDLE_TOKEN hit\nlast\n"))
@@ -156,95 +130,140 @@ func TestGrepBothEnginesFeaturesAndEditStoreSeeding(t *testing.T) {
 			}
 
 			// 3. 512B match-centered truncation + EditStore seeding invariant.
-			wideRes, err := eng.Grep(ctx, GrepRequest{
-				Pattern: "NEEDLE_TOKEN",
-				Path:    "src/wide.txt",
-			})
-			if err != nil {
-				t.Fatalf("Grep wide.txt: %v", err)
-			}
-			if !utf8.ValidString(wideRes.Output) {
-				t.Fatalf("match-centered truncation produced invalid UTF-8")
-			}
-			if !strings.Contains(wideRes.Output, "[col ") || !strings.Contains(wideRes.Output, "...") {
-				t.Errorf("expected 512B match-centered truncation with '...' and '[col C]', got:\n%s", wideRes.Output)
-			}
-
-			// Verify EditStore seeding on wide.txt:
-			// Line 1 (short, non-truncated) MUST be immediately editable!
-			// Line 2 (column-truncated >512B) MUST NOT be marked seen (ErrUnseenLines)!
-			wideData, err := os.ReadFile(wideAbs)
-			if err != nil {
-				t.Fatalf("ReadFile wide.txt: %v", err)
-			}
-			wideTag := hashline.FileHash(string(wideData))
-
-			patchTruncatedLine := fmt.Sprintf("[src/wide.txt#%s]\nPUT 2:\n+replaced wide line\n", wideTag)
-			if _, err := edits.Apply(ctx, patchTruncatedLine, &hashline.OSFileIO{BaseDir: root}); !errors.Is(err, hashline.ErrUnseenLines) {
-				t.Errorf("editing column-truncated line 2 error = %v, want ErrUnseenLines", err)
-			}
-
-			patchSurvivingLine := fmt.Sprintf("[src/wide.txt#%s]\nPUT 1:\n+edited line one\n", wideTag)
-			if _, err := edits.Apply(ctx, patchSurvivingLine, &hashline.OSFileIO{BaseDir: root}); err != nil {
-				t.Errorf("editing surviving non-truncated line 1 failed: %v", err)
-			}
+			checkBothEnginesWide(t, eng, edits, root, wideAbs)
 
 			// 4. Header-only seeding sentinel [0] when byte budget truncates before any full line.
-			headerOnlyAbs := writeTestFile(t, root, "src/only_header.txt", "NEEDLE_TOKEN_HEADER_ONLY "+strings.Repeat("X", 80)+"\n")
-			hoRes, err := eng.Grep(ctx, GrepRequest{
-				Pattern:  "NEEDLE_TOKEN_HEADER_ONLY",
-				Path:     "src/only_header.txt",
-				MaxBytes: 38, // Fits "# src/\n## only_header.txt#TAG" but NOT the match row!
-			})
-			if err != nil {
-				t.Fatalf("Grep header-only: %v", err)
-			}
-			if !hoRes.Truncated {
-				t.Errorf("expected byte budget truncation on header-only test, out=%q", hoRes.Output)
-			}
-			hoData, _ := os.ReadFile(headerOnlyAbs)
-			hoTag := hashline.FileHash(string(hoData))
-			if snap, ok := edits.ByHash(headerOnlyAbs, hoTag); ok {
-				if snap.SeenLines == nil {
-					t.Errorf("header-only snapshot must be restricted (sentinel [0]), got nil")
-				}
-				if _, line1Seen := snap.SeenLines[1]; line1Seen {
-					t.Errorf("truncated line 1 must not be marked seen in header-only snapshot")
-				}
-			}
+			checkBothEnginesHeader(t, eng, edits, root)
 
 			// 5. Directory walk respects root .gitignore negation, nested .gitignore, Context, and FilesOnly.
-			writeTestFile(t, root, "nested/.gitignore", "secret.txt\n")
-			writeTestFile(t, root, "nested/secret.txt", "DIR_WALK_TOKEN secret\n")
-			writeTestFile(t, root, "nested/public.txt", "before\nDIR_WALK_TOKEN public\nafter\n")
-			writeTestFile(t, root, "keep.log", "DIR_WALK_TOKEN kept\n")
-			writeTestFile(t, root, "ignored.log", "DIR_WALK_TOKEN ignored\n")
-
-			dirRes, err := eng.Grep(ctx, GrepRequest{
-				Pattern: "DIR_WALK_TOKEN",
-				Context: 1,
-			})
-			if err != nil {
-				t.Fatalf("Grep dir walk: %v", err)
-			}
-			if strings.Contains(dirRes.Output, "secret.txt") || strings.Contains(dirRes.Output, "ignored.log") {
-				t.Errorf("gitignore failed during directory grep:\n%s", dirRes.Output)
-			}
-			if !strings.Contains(dirRes.Output, "keep.log#") || !strings.Contains(dirRes.Output, "1:before") || !strings.Contains(dirRes.Output, "3:after") {
-				t.Errorf("expected negated keep.log and context lines in dir walk:\n%s", dirRes.Output)
-			}
-
-			filesOnlyRes, err := eng.Grep(ctx, GrepRequest{
-				Pattern:   "DIR_WALK_TOKEN",
-				FilesOnly: true,
-			})
-			if err != nil {
-				t.Fatalf("Grep FilesOnly: %v", err)
-			}
-			if !strings.Contains(filesOnlyRes.Output, "public.txt") || strings.Contains(filesOnlyRes.Output, "2:DIR_WALK_TOKEN") {
-				t.Errorf("FilesOnly output unexpected:\n%s", filesOnlyRes.Output)
-			}
+			checkBothEnginesDirWalk(t, eng, root)
 		})
+	}
+}
+
+func checkBothEnginesMulti(t *testing.T, eng *Engine, forceGo, requireRG bool) {
+	t.Helper()
+	ctx := context.Background()
+	res, err := eng.Grep(ctx, GrepRequest{
+		Pattern:     "NEEDLE_TOKEN",
+		Path:        "src/core;src/other;keep.log;ignored.log",
+		IncludeGlob: "!*_test.go",
+	})
+	if err != nil {
+		t.Fatalf("Grep: %v", err)
+	}
+	if requireRG && !res.UsedRipgrep {
+		t.Errorf("expected UsedRipgrep=true when rg is on PATH")
+	}
+	if forceGo && res.UsedRipgrep {
+		t.Errorf("expected UsedRipgrep=false when forceGo=true")
+	}
+	if strings.Contains(res.Output, "engine_test.go") {
+		t.Errorf("!glob exclusion failed to exclude engine_test.go:\n%s", res.Output)
+	}
+	if strings.Contains(res.Output, "node_modules") {
+		t.Errorf("default ignore failed to exclude node_modules:\n%s", res.Output)
+	}
+	// Prefix-folded format checks: "# src/" -> "## core/" -> "### engine.go#TAG" and "..." between non-adjacent lines.
+	if !strings.Contains(res.Output, "# src/") || !strings.Contains(res.Output, "### engine.go#") {
+		t.Errorf("expected prefix-folded '# src/' -> '### engine.go#TAG' headers, got:\n%s", res.Output)
+	}
+	if !strings.Contains(res.Output, "\n...\n") {
+		t.Errorf("expected '...' separator between non-adjacent matched lines in engine.go:\n%s", res.Output)
+	}
+}
+
+func checkBothEnginesWide(t *testing.T, eng *Engine, edits *hashline.EditStore, root, wideAbs string) {
+	t.Helper()
+	ctx := context.Background()
+	wideRes, err := eng.Grep(ctx, GrepRequest{
+		Pattern: "NEEDLE_TOKEN",
+		Path:    "src/wide.txt",
+	})
+	if err != nil {
+		t.Fatalf("Grep wide.txt: %v", err)
+	}
+	if !utf8.ValidString(wideRes.Output) {
+		t.Fatalf("match-centered truncation produced invalid UTF-8")
+	}
+	if !strings.Contains(wideRes.Output, "[col ") || !strings.Contains(wideRes.Output, "...") {
+		t.Errorf("expected 512B match-centered truncation with '...' and '[col C]', got:\n%s", wideRes.Output)
+	}
+	// Verify EditStore seeding on wide.txt:
+	// Line 1 (short, non-truncated) MUST be immediately editable!
+	// Line 2 (column-truncated >512B) MUST NOT be marked seen (ErrUnseenLines)!
+	wideData, err := os.ReadFile(wideAbs)
+	if err != nil {
+		t.Fatalf("ReadFile wide.txt: %v", err)
+	}
+	wideTag := hashline.FileHash(string(wideData))
+	patchTruncatedLine := fmt.Sprintf("[src/wide.txt#%s]\nPUT 2:\n+replaced wide line\n", wideTag)
+	if _, err := edits.Apply(ctx, patchTruncatedLine, &hashline.OSFileIO{BaseDir: root}); !errors.Is(err, hashline.ErrUnseenLines) {
+		t.Errorf("editing column-truncated line 2 error = %v, want ErrUnseenLines", err)
+	}
+	patchSurvivingLine := fmt.Sprintf("[src/wide.txt#%s]\nPUT 1:\n+edited line one\n", wideTag)
+	if _, err := edits.Apply(ctx, patchSurvivingLine, &hashline.OSFileIO{BaseDir: root}); err != nil {
+		t.Errorf("editing surviving non-truncated line 1 failed: %v", err)
+	}
+}
+
+func checkBothEnginesHeader(t *testing.T, eng *Engine, edits *hashline.EditStore, root string) {
+	t.Helper()
+	ctx := context.Background()
+	headerOnlyAbs := writeTestFile(t, root, "src/only_header.txt", "NEEDLE_TOKEN_HEADER_ONLY "+strings.Repeat("X", 80)+"\n")
+	hoRes, err := eng.Grep(ctx, GrepRequest{
+		Pattern:  "NEEDLE_TOKEN_HEADER_ONLY",
+		Path:     "src/only_header.txt",
+		MaxBytes: 38, // Fits "# src/\n## only_header.txt#TAG" but NOT the match row!
+	})
+	if err != nil {
+		t.Fatalf("Grep header-only: %v", err)
+	}
+	if !hoRes.Truncated {
+		t.Errorf("expected byte budget truncation on header-only test, out=%q", hoRes.Output)
+	}
+	hoData, _ := os.ReadFile(headerOnlyAbs)
+	hoTag := hashline.FileHash(string(hoData))
+	if snap, ok := edits.ByHash(headerOnlyAbs, hoTag); ok {
+		if snap.SeenLines == nil {
+			t.Errorf("header-only snapshot must be restricted (sentinel [0]), got nil")
+		}
+		if _, line1Seen := snap.SeenLines[1]; line1Seen {
+			t.Errorf("truncated line 1 must not be marked seen in header-only snapshot")
+		}
+	}
+}
+
+func checkBothEnginesDirWalk(t *testing.T, eng *Engine, root string) {
+	t.Helper()
+	ctx := context.Background()
+	writeTestFile(t, root, "nested/.gitignore", "secret.txt\n")
+	writeTestFile(t, root, "nested/secret.txt", "DIR_WALK_TOKEN secret\n")
+	writeTestFile(t, root, "nested/public.txt", "before\nDIR_WALK_TOKEN public\nafter\n")
+	writeTestFile(t, root, "keep.log", "DIR_WALK_TOKEN kept\n")
+	writeTestFile(t, root, "ignored.log", "DIR_WALK_TOKEN ignored\n")
+	dirRes, err := eng.Grep(ctx, GrepRequest{
+		Pattern: "DIR_WALK_TOKEN",
+		Context: 1,
+	})
+	if err != nil {
+		t.Fatalf("Grep dir walk: %v", err)
+	}
+	if strings.Contains(dirRes.Output, "secret.txt") || strings.Contains(dirRes.Output, "ignored.log") {
+		t.Errorf("gitignore failed during directory grep:\n%s", dirRes.Output)
+	}
+	if !strings.Contains(dirRes.Output, "keep.log#") || !strings.Contains(dirRes.Output, "1:before") || !strings.Contains(dirRes.Output, "3:after") {
+		t.Errorf("expected negated keep.log and context lines in dir walk:\n%s", dirRes.Output)
+	}
+	filesOnlyRes, err := eng.Grep(ctx, GrepRequest{
+		Pattern:   "DIR_WALK_TOKEN",
+		FilesOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("Grep FilesOnly: %v", err)
+	}
+	if !strings.Contains(filesOnlyRes.Output, "public.txt") || strings.Contains(filesOnlyRes.Output, "2:DIR_WALK_TOKEN") {
+		t.Errorf("FilesOnly output unexpected:\n%s", filesOnlyRes.Output)
 	}
 }
 
@@ -357,22 +376,9 @@ func TestGlobMtimeSortPrefixFoldAndPartialTimeout(t *testing.T) {
 	}
 }
 
-func TestListDirectorySliceAndGitignoreEscapeHatchAndTreeBudget(t *testing.T) {
-	t.Parallel()
-	root, eng, _, _ := setupTestEngine(t)
+func checkListDirRoot(t *testing.T, eng *Engine) {
+	t.Helper()
 	ctx := context.Background()
-
-	writeTestFile(t, root, ".gitignore", "build/\n")
-	writeTestFile(t, root, "build/output.bin", "12345")
-	writeTestFile(t, root, "node_modules/dep/pkg.json", "{}")
-	writeTestFile(t, root, "alpha.txt", "hello")
-	writeTestFile(t, root, "beta.txt", "world!")
-	writeTestFile(t, root, "gamma.txt", "123")
-	writeTestFile(t, root, "sub/one.go", "package sub\n")
-	writeTestFile(t, root, "sub/two.go", "package sub\n")
-	writeTestFile(t, root, "sub2/three.go", "package sub2\n")
-
-	// Normal root listing omits ignored build/ and node_modules/, sorts dirs before files, and respects Limit.
 	listRes, err := eng.ListDirectory(ctx, ListDirRequest{Path: ".", Limit: 3})
 	if err != nil {
 		t.Fatalf("ListDirectory root: %v", err)
@@ -386,8 +392,11 @@ func TestListDirectorySliceAndGitignoreEscapeHatchAndTreeBudget(t *testing.T) {
 	if !strings.Contains(listRes.Output, "dir\t-\tsub/") {
 		t.Errorf("expected tab-separated dir entry, got:\n%s", listRes.Output)
 	}
+}
 
-	// Escape hatch: explicitly listing gitignored "build" or default-ignored "node_modules" still shows contents!
+func checkListDirEscape(t *testing.T, eng *Engine) {
+	t.Helper()
+	ctx := context.Background()
 	buildRes, err := eng.ListDirectory(ctx, ListDirRequest{Path: "build"})
 	if err != nil {
 		t.Fatalf("ListDirectory build: %v", err)
@@ -402,8 +411,11 @@ func TestListDirectorySliceAndGitignoreEscapeHatchAndTreeBudget(t *testing.T) {
 	if !strings.Contains(nmRes.Output, "dir\t-\tdep/") {
 		t.Errorf("default-ignore escape hatch failed for node_modules/:\n%s", nmRes.Output)
 	}
+}
 
-	// Tree shared global node budget across subtrees.
+func checkListDirTreeBudget(t *testing.T, eng *Engine) {
+	t.Helper()
+	ctx := context.Background()
 	treeRes, err := eng.Tree(ctx, TreeRequest{Path: ".", Depth: 4, MaxNodes: 4})
 	if err != nil {
 		t.Fatalf("Tree: %v", err)
@@ -419,18 +431,36 @@ func TestListDirectorySliceAndGitignoreEscapeHatchAndTreeBudget(t *testing.T) {
 	}
 }
 
-func TestBatchReadConcurrentDedupOrderAndLimits(t *testing.T) {
+func TestListDirectorySliceAndGitignoreEscapeHatchAndTreeBudget(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _ := setupTestEngine(t, WithForceGoGrep(true))
+	root, eng, _, _ := setupTestEngine(t)
+
+	writeTestFile(t, root, ".gitignore", "build/\n")
+	writeTestFile(t, root, "build/output.bin", "12345")
+	writeTestFile(t, root, "node_modules/dep/pkg.json", "{}")
+	writeTestFile(t, root, "alpha.txt", "hello")
+	writeTestFile(t, root, "beta.txt", "world!")
+	writeTestFile(t, root, "gamma.txt", "123")
+	writeTestFile(t, root, "sub/one.go", "package sub\n")
+	writeTestFile(t, root, "sub/two.go", "package sub\n")
+	writeTestFile(t, root, "sub2/three.go", "package sub2\n")
+
+	// Normal root listing omits ignored build/ and node_modules/, sorts dirs before files, and respects Limit.
+	checkListDirRoot(t, eng)
+
+	// Escape hatch: explicitly listing gitignored "build" or default-ignored "node_modules" still shows contents!
+	checkListDirEscape(t, eng)
+
+	// Tree shared global node budget across subtrees.
+	checkListDirTreeBudget(t, eng)
+}
+
+func checkBatchLimits(t *testing.T, eng *Engine) {
+	t.Helper()
 	ctx := context.Background()
-
-	writeTestFile(t, root, "a.go", "package main\nconst A = 1\n")
-	writeTestFile(t, root, "b.go", "package main\nconst B = 2\n")
-
 	if _, err := eng.BatchRead(ctx, BatchReadRequest{}); !errors.Is(err, ErrEmptyBatch) {
 		t.Errorf("empty BatchRead error = %v, want ErrEmptyBatch", err)
 	}
-
 	// Reject > 16 requests.
 	tooMany := make([]BatchItem, 17)
 	for i := range tooMany {
@@ -439,8 +469,11 @@ func TestBatchReadConcurrentDedupOrderAndLimits(t *testing.T) {
 	if _, err := eng.BatchRead(ctx, BatchReadRequest{Requests: tooMany}); !errors.Is(err, ErrBatchTooLarge) {
 		t.Errorf(">16 BatchRead error = %v, want ErrBatchTooLarge", err)
 	}
+}
 
-	// Mixed concurrent batch with duplicate requests: verify deduplication + exact order.
+func checkBatchDedup(t *testing.T, eng *Engine) string {
+	t.Helper()
+	ctx := context.Background()
 	res, err := eng.BatchRead(ctx, BatchReadRequest{
 		Requests: []BatchItem{
 			{Kind: "read", Read: &ReadRequest{Path: "a.go"}},
@@ -462,19 +495,25 @@ func TestBatchReadConcurrentDedupOrderAndLimits(t *testing.T) {
 	if res.Items[3].Output != res.Items[0].Output {
 		t.Errorf("deduplicated item should reuse section #1 output")
 	}
+	return res.Output
+}
 
-	// Verify exact section order in concatenated output.
-	idx1 := strings.Index(res.Output, "=== [1/5] read: a.go ===")
-	idx2 := strings.Index(res.Output, "=== [2/5] grep:")
-	idx3 := strings.Index(res.Output, "=== [3/5] glob: *.go ===")
-	idx4 := strings.Index(res.Output, "=== [4/5] read: a.go (duplicate of #1) ===")
-	idx5 := strings.Index(res.Output, "=== [5/5] read: b.go ===")
+func checkBatchOrder(t *testing.T, output string) {
+	t.Helper()
+	idx1 := strings.Index(output, "=== [1/5] read: a.go ===")
+	idx2 := strings.Index(output, "=== [2/5] grep:")
+	idx3 := strings.Index(output, "=== [3/5] glob: *.go ===")
+	idx4 := strings.Index(output, "=== [4/5] read: a.go (duplicate of #1) ===")
+	idx5 := strings.Index(output, "=== [5/5] read: b.go ===")
 	if !(idx1 >= 0 && idx1 < idx2 && idx2 < idx3 && idx3 < idx4 && idx4 < idx5) {
 		t.Fatalf("BatchRead sections out of order (%d, %d, %d, %d, %d):\n%s",
-			idx1, idx2, idx3, idx4, idx5, res.Output)
+			idx1, idx2, idx3, idx4, idx5, output)
 	}
+}
 
-	// Verify max 16 concurrent items execute cleanly under -race.
+func checkBatchSixteen(t *testing.T, eng *Engine, root string) {
+	t.Helper()
+	ctx := context.Background()
 	sixteen := make([]BatchItem, 16)
 	for i := range sixteen {
 		if i%2 == 0 {
@@ -492,6 +531,64 @@ func TestBatchReadConcurrentDedupOrderAndLimits(t *testing.T) {
 	}
 	if filepath.Base(root) == "" {
 		t.Fatalf("unexpected empty root")
+	}
+}
+
+func TestBatchReadConcurrentDedupOrderAndLimits(t *testing.T) {
+	t.Parallel()
+	root, eng, _, _ := setupTestEngine(t, WithForceGoGrep(true))
+
+	writeTestFile(t, root, "a.go", "package main\nconst A = 1\n")
+	writeTestFile(t, root, "b.go", "package main\nconst B = 2\n")
+
+	checkBatchLimits(t, eng)
+
+	// Mixed concurrent batch with duplicate requests: verify deduplication + exact order.
+	checkBatchOrder(t, checkBatchDedup(t, eng))
+
+	// Verify max 16 concurrent items execute cleanly under -race.
+	checkBatchSixteen(t, eng, root)
+}
+
+func checkHiddenOff(t *testing.T, eng *Engine) {
+	t.Helper()
+	ctx := context.Background()
+	hiddenOff, err := eng.ListDirectory(ctx, ListDirRequest{Path: ".", Limit: 3})
+	if err != nil {
+		t.Fatalf("ListDirectory(ShowHidden=false): %v", err)
+	}
+	if hiddenOff.Total != 3 || hiddenOff.Shown != 3 || hiddenOff.Truncated {
+		t.Errorf("ShowHidden=false Total=%d Shown=%d Truncated=%v, want Total=3 Shown=3 Truncated=false:\n%s",
+			hiddenOff.Total, hiddenOff.Shown, hiddenOff.Truncated, hiddenOff.Output)
+	}
+	for _, forbidden := range []string{".env", ".hidden_dir", ".gitignore", ".git", ".ignored_hidden"} {
+		if strings.Contains(hiddenOff.Output, forbidden) {
+			t.Errorf("ShowHidden=false leaked hidden entry %q:\n%s", forbidden, hiddenOff.Output)
+		}
+	}
+	for _, required := range []string{"dir\t-\tvisible_dir/", "file\t2\talpha.txt", "file\t2\tbeta.txt"} {
+		if !strings.Contains(hiddenOff.Output, required) {
+			t.Errorf("ShowHidden=false missing visible entry %q:\n%s", required, hiddenOff.Output)
+		}
+	}
+}
+
+func checkHiddenOn(t *testing.T, eng *Engine) {
+	t.Helper()
+	ctx := context.Background()
+	hiddenOn, err := eng.ListDirectory(ctx, ListDirRequest{Path: ".", ShowHidden: true})
+	if err != nil {
+		t.Fatalf("ListDirectory(ShowHidden=true): %v", err)
+	}
+	for _, required := range []string{"dir\t-\t.hidden_dir/", "file\t9\t.env", "file\t16\t.gitignore", "dir\t-\tvisible_dir/"} {
+		if !strings.Contains(hiddenOn.Output, required) {
+			t.Errorf("ShowHidden=true missing expected entry %q:\n%s", required, hiddenOn.Output)
+		}
+	}
+	for _, forbidden := range []string{"\t.git/", "\t.ignored_hidden"} {
+		if strings.Contains(hiddenOn.Output, forbidden) {
+			t.Errorf("ShowHidden=true should keep %q ignored:\n%s", forbidden, hiddenOn.Output)
+		}
 	}
 }
 
@@ -515,40 +612,10 @@ func TestListDirectoryShowHiddenInvariant(t *testing.T) {
 	writeTestFile(t, root, "beta.txt", "b\n")
 
 	// Default ShowHidden=false: zero dotfiles or dot-dirs, and hidden entries must not consume Limit slots.
-	hiddenOff, err := eng.ListDirectory(ctx, ListDirRequest{Path: ".", Limit: 3})
-	if err != nil {
-		t.Fatalf("ListDirectory(ShowHidden=false): %v", err)
-	}
-	if hiddenOff.Total != 3 || hiddenOff.Shown != 3 || hiddenOff.Truncated {
-		t.Errorf("ShowHidden=false Total=%d Shown=%d Truncated=%v, want Total=3 Shown=3 Truncated=false:\n%s",
-			hiddenOff.Total, hiddenOff.Shown, hiddenOff.Truncated, hiddenOff.Output)
-	}
-	for _, forbidden := range []string{".env", ".hidden_dir", ".gitignore", ".git", ".ignored_hidden"} {
-		if strings.Contains(hiddenOff.Output, forbidden) {
-			t.Errorf("ShowHidden=false leaked hidden entry %q:\n%s", forbidden, hiddenOff.Output)
-		}
-	}
-	for _, required := range []string{"dir\t-\tvisible_dir/", "file\t2\talpha.txt", "file\t2\tbeta.txt"} {
-		if !strings.Contains(hiddenOff.Output, required) {
-			t.Errorf("ShowHidden=false missing visible entry %q:\n%s", required, hiddenOff.Output)
-		}
-	}
+	checkHiddenOff(t, eng)
 
 	// ShowHidden=true: .env, .hidden_dir/, .gitignore are included, while .git and gitignored .ignored_hidden stay excluded.
-	hiddenOn, err := eng.ListDirectory(ctx, ListDirRequest{Path: ".", ShowHidden: true})
-	if err != nil {
-		t.Fatalf("ListDirectory(ShowHidden=true): %v", err)
-	}
-	for _, required := range []string{"dir\t-\t.hidden_dir/", "file\t9\t.env", "file\t16\t.gitignore", "dir\t-\tvisible_dir/"} {
-		if !strings.Contains(hiddenOn.Output, required) {
-			t.Errorf("ShowHidden=true missing expected entry %q:\n%s", required, hiddenOn.Output)
-		}
-	}
-	for _, forbidden := range []string{"\t.git/", "\t.ignored_hidden"} {
-		if strings.Contains(hiddenOn.Output, forbidden) {
-			t.Errorf("ShowHidden=true should keep %q ignored:\n%s", forbidden, hiddenOn.Output)
-		}
-	}
+	checkHiddenOn(t, eng)
 
 	// Explicit escape hatch: targeting ".git" still lists its contents.
 	gitRes, err := eng.ListDirectory(ctx, ListDirRequest{Path: ".git"})
@@ -774,33 +841,8 @@ func TestGrepRipgrepAndGoRE2ParitySubdirGitignoreAndHidden(t *testing.T) {
 	}
 }
 
-// Property: For any workspace (git or non-git) with hierarchical .gitignore files
-// across root and non-root ancestor directories (containing slash-qualified relative
-// rules, anchored rules, negated slash-qualified overrides, basename rules, dir-only
-// rules, escaped \#/\! literals, 3-level precedence, and glob-metacharacter ancestor
-// directory names), Engine.Grep under both ripgrep and Pure Go RE2 MUST match the
-// exact set of non-ignored files computed independently by `git check-ignore -q`
-// on both single-subdir and multi-path queries, with zero sibling cross-contamination.
-// Seam: Engine.Grep (ripgrep vs ForceGoGrep).
-// Independent oracle: `git check-ignore -q` on a real git repository.
-// Fault: Passing non-root ancestor .gitignore verbatim to `rg --ignore-file` with
-// cmd.Dir=rootAbs, mis-anchoring patterns relative to workspace root instead of
-// filepath.Dir(ignorePath) and causing false positives (leaked ignored files) and
-// false negatives (dropped negated overrides).
-func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
-	t.Parallel()
-	if _, err := exec.LookPath("rg"); err != nil {
-		t.Skip("rg not available on PATH")
-	}
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available on PATH")
-	}
-
-	const token = "ORACLE_ANCESTOR_TOKEN"
-
-	// Candidate files containing token; every file is checked against `git check-ignore -q`
-	// to derive the independent ground-truth expected match set for each target path.
-	candidateFiles := []string{
+func ancestorCandidates() []string {
+	return []string{
 		// Challenger 1 reproducer: dirA/sub and sibling dirB
 		"dirA/sub/rel_ignored.txt",
 		"dirA/sub/keep.log",
@@ -834,70 +876,69 @@ func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
 		"brace{1,2}/sub/secret.txt",
 		"brace{1,2}/sub/ok.go",
 	}
+}
 
-	populateWorkspace := func(t *testing.T, root string) {
-		t.Helper()
-		writeTestFile(t, root, ".gitignore", "*.log\n")
-		writeTestFile(t, root, "dirA/.gitignore", strings.Join([]string{
-			"# comment line must be ignored",
-			"",
-			"sub/rel_ignored.txt",
-			"!sub/keep.log",
-			"/sub/anchored.txt",
-			"sub/gen/",
-			"cache/",
-			"/anchored_top.txt",
-		}, "\n")+"\n")
-		writeTestFile(t, root, "a/.gitignore", strings.Join([]string{
-			"!b/c/reignored.log",
-			"*.tmp",
-		}, "\n")+"\n")
-		writeTestFile(t, root, "a/b/.gitignore", strings.Join([]string{
-			"c/foo.txt",
-			"!c/bar.log",
-			"c/reignored.log",
-			"!c/keep.tmp",
-			`\#hash.txt`,
-			`\!` + "bang.txt",
-		}, "\n")+"\n")
-		writeTestFile(t, root, "a/b/c/.gitignore", "!leaf_keep.log\n")
-		writeTestFile(t, root, "dir[1]/.gitignore", "sub/secret.txt\n")
-		writeTestFile(t, root, "brace{1,2}/.gitignore", "sub/secret.txt\n")
-
-		for _, rel := range candidateFiles {
-			writeTestFile(t, root, rel, token+" "+rel+"\n")
-		}
+func populateAncestorWS(t *testing.T, root string, candidates []string) {
+	t.Helper()
+	const token = "ORACLE_ANCESTOR_TOKEN"
+	writeTestFile(t, root, ".gitignore", "*.log\n")
+	writeTestFile(t, root, "dirA/.gitignore", strings.Join([]string{
+		"# comment line must be ignored",
+		"",
+		"sub/rel_ignored.txt",
+		"!sub/keep.log",
+		"/sub/anchored.txt",
+		"sub/gen/",
+		"cache/",
+		"/anchored_top.txt",
+	}, "\n")+"\n")
+	writeTestFile(t, root, "a/.gitignore", strings.Join([]string{
+		"!b/c/reignored.log",
+		"*.tmp",
+	}, "\n")+"\n")
+	writeTestFile(t, root, "a/b/.gitignore", strings.Join([]string{
+		"c/foo.txt",
+		"!c/bar.log",
+		"c/reignored.log",
+		"!c/keep.tmp",
+		`\#hash.txt`,
+		`\!` + "bang.txt",
+	}, "\n")+"\n")
+	writeTestFile(t, root, "a/b/c/.gitignore", "!leaf_keep.log\n")
+	writeTestFile(t, root, "dir[1]/.gitignore", "sub/secret.txt\n")
+	writeTestFile(t, root, "brace{1,2}/.gitignore", "sub/secret.txt\n")
+	for _, rel := range candidates {
+		writeTestFile(t, root, rel, token+" "+rel+"\n")
 	}
+}
 
-	// Build a ground-truth git repository to compute the oracle via `git check-ignore -q`.
-	oracleRoot := t.TempDir()
-	populateWorkspace(t, oracleRoot)
+func buildAncestorOracle(t *testing.T, root string, candidates []string) map[string]bool {
+	t.Helper()
 	initCmd := exec.Command("git", "init", "-q")
-	initCmd.Dir = oracleRoot
+	initCmd.Dir = root
 	if out, err := initCmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init oracle: %v (%s)", err, string(out))
 	}
-
-	oracleKept := make(map[string]bool, len(candidateFiles))
-	for _, rel := range candidateFiles {
+	kept := make(map[string]bool, len(candidates))
+	for _, rel := range candidates {
 		chk := exec.Command("git", "check-ignore", "-q", rel)
-		chk.Dir = oracleRoot
+		chk.Dir = root
 		err := chk.Run()
 		if err == nil {
-			// Exit code 0: ignored by git.
-			oracleKept[rel] = false
+			kept[rel] = false
 			continue
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			// Exit code 1: NOT ignored by git.
-			oracleKept[rel] = true
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
+			kept[rel] = true
 			continue
 		}
 		t.Fatalf("git check-ignore %q unexpected error: %v", rel, err)
 	}
+	return kept
+}
 
-	// Sanity check that the oracle actually distinguishes ignored vs kept files.
+func checkAncestorOracle(t *testing.T, oracleKept map[string]bool) {
+	t.Helper()
 	if oracleKept["dirA/sub/rel_ignored.txt"] || !oracleKept["dirA/sub/keep.log"] || oracleKept["dirA/sub/anchored.txt"] {
 		t.Fatalf("unexpected git oracle on dirA/sub: %+v", oracleKept)
 	}
@@ -907,55 +948,138 @@ func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
 	if oracleKept["a/b/c/#hash.txt"] || oracleKept["a/b/c/!bang.txt"] || !oracleKept["a/b/c/bar.log"] || oracleKept["a/b/c/foo.txt"] {
 		t.Fatalf("unexpected git oracle on a/b/c: %+v", oracleKept)
 	}
+}
 
-	expectedUnderTargets := func(targetPaths string) []string {
-		targets := strings.Split(targetPaths, ";")
-		var want []string
-		for _, rel := range candidateFiles {
-			if !oracleKept[rel] {
-				continue
-			}
-			for _, tp := range targets {
-				if rel == tp || strings.HasPrefix(rel, tp+"/") {
-					want = append(want, rel)
-					break
-				}
+func expectedAncestorFiles(candidates []string, oracleKept map[string]bool, targetPaths string) []string {
+	targets := strings.Split(targetPaths, ";")
+	var want []string
+	for _, rel := range candidates {
+		if !oracleKept[rel] {
+			continue
+		}
+		for _, tp := range targets {
+			if rel == tp || strings.HasPrefix(rel, tp+"/") {
+				want = append(want, rel)
+				break
 			}
 		}
-		return want
+	}
+	return want
+}
+
+func extractAncestorFiles(output string) []string {
+	var stack []string
+	var files []string
+	for line := range strings.SplitSeq(output, "\n") {
+		if line == "" {
+			continue
+		}
+		hashes := 0
+		for hashes < len(line) && line[hashes] == '#' {
+			hashes++
+		}
+		if hashes > 0 && hashes < len(line) && line[hashes] == ' ' && strings.HasSuffix(line, "/") {
+			chain := strings.TrimSuffix(line[hashes+1:], "/")
+			depth := hashes - 1
+			if depth <= len(stack) {
+				stack = stack[:depth]
+			}
+			stack = append(stack, chain)
+			continue
+		}
+		full := line
+		if len(stack) > 0 {
+			full = strings.Join(stack, "/") + "/" + line
+		}
+		files = append(files, full)
+	}
+	return files
+}
+
+func checkAncestorQuery(t *testing.T, rgEng, goEng *Engine, path string, wantFiles []string) {
+	t.Helper()
+	const token = "ORACLE_ANCESTOR_TOKEN"
+	ctx := context.Background()
+	req := GrepRequest{
+		Pattern:   token,
+		Path:      path,
+		FilesOnly: true,
+	}
+	rgRes, err := rgEng.Grep(ctx, req)
+	if err != nil {
+		t.Fatalf("rg Grep(%q): %v", path, err)
+	}
+	if !rgRes.UsedRipgrep {
+		t.Fatalf("expected UsedRipgrep=true")
+	}
+	goRes, err := goEng.Grep(ctx, req)
+	if err != nil {
+		t.Fatalf("go Grep(%q): %v", path, err)
+	}
+	if goRes.UsedRipgrep {
+		t.Fatalf("expected UsedRipgrep=false")
+	}
+	rgFiles := extractAncestorFiles(rgRes.Output)
+	goFiles := extractAncestorFiles(goRes.Output)
+	wantSet := make(map[string]bool, len(wantFiles))
+	for _, f := range wantFiles {
+		wantSet[f] = true
+	}
+	assertExactSet := func(engine string, got []string) {
+		t.Helper()
+		gotSet := make(map[string]bool, len(got))
+		for _, f := range got {
+			gotSet[f] = true
+			if !wantSet[f] {
+				t.Errorf("%s leaked gitignored file %q (got=%v, want=%v)", engine, f, got, wantFiles)
+			}
+		}
+		for _, f := range wantFiles {
+			if !gotSet[f] {
+				t.Errorf("%s dropped non-ignored file %q (got=%v, want=%v)", engine, f, got, wantFiles)
+			}
+		}
+	}
+	assertExactSet("git_vs_pure_go", goFiles)
+	assertExactSet("git_vs_ripgrep", rgFiles)
+	if rgRes.Output != goRes.Output {
+		t.Errorf("rg vs pure Go RE2 output diverged for path %q!\n--- rg ---\n%s\n--- go ---\n%s", path, rgRes.Output, goRes.Output)
+	}
+}
+
+// Property: For any workspace (git or non-git) with hierarchical .gitignore files
+// across root and non-root ancestor directories (containing slash-qualified relative
+// rules, anchored rules, negated slash-qualified overrides, basename rules, dir-only
+// rules, escaped \#/\! literals, 3-level precedence, and glob-metacharacter ancestor
+// directory names), Engine.Grep under both ripgrep and Pure Go RE2 MUST match the
+// exact set of non-ignored files computed independently by `git check-ignore -q`
+// on both single-subdir and multi-path queries, with zero sibling cross-contamination.
+// Seam: Engine.Grep (ripgrep vs ForceGoGrep).
+// Independent oracle: `git check-ignore -q` on a real git repository.
+// Fault: Passing non-root ancestor .gitignore verbatim to `rg --ignore-file` with
+// cmd.Dir=rootAbs, mis-anchoring patterns relative to workspace root instead of
+// filepath.Dir(ignorePath) and causing false positives (leaked ignored files) and
+// false negatives (dropped negated overrides).
+func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("rg not available on PATH")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available on PATH")
 	}
 
-	extractFilesFromFilesOnly := func(output string) []string {
-		// Reconstruct slash-separated relative paths from prefix-folded FilesOnly output.
-		// Directory headers are "# chain/" (depth 1), "## child/" (depth 2), etc.
-		// Leaf files appear as bare filenames under the active directory header.
-		var stack []string
-		var files []string
-		for line := range strings.SplitSeq(output, "\n") {
-			if line == "" {
-				continue
-			}
-			hashes := 0
-			for hashes < len(line) && line[hashes] == '#' {
-				hashes++
-			}
-			if hashes > 0 && hashes < len(line) && line[hashes] == ' ' && strings.HasSuffix(line, "/") {
-				chain := strings.TrimSuffix(line[hashes+1:], "/")
-				depth := hashes - 1
-				if depth <= len(stack) {
-					stack = stack[:depth]
-				}
-				stack = append(stack, chain)
-				continue
-			}
-			full := line
-			if len(stack) > 0 {
-				full = strings.Join(stack, "/") + "/" + line
-			}
-			files = append(files, full)
-		}
-		return files
-	}
+	// Candidate files containing token; every file is checked against `git check-ignore -q`
+	// to derive the independent ground-truth expected match set for each target path.
+	candidateFiles := ancestorCandidates()
+
+	// Build a ground-truth git repository to compute the oracle via `git check-ignore -q`.
+	oracleRoot := t.TempDir()
+	populateAncestorWS(t, oracleRoot, candidateFiles)
+	oracleKept := buildAncestorOracle(t, oracleRoot, candidateFiles)
+
+	// Sanity check that the oracle actually distinguishes ignored vs kept files.
+	checkAncestorOracle(t, oracleKept)
 
 	queries := []struct {
 		label string
@@ -977,7 +1101,7 @@ func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
 		t.Run(modeName, func(t *testing.T) {
 			t.Parallel()
 			wsRoot := t.TempDir()
-			populateWorkspace(t, wsRoot)
+			populateAncestorWS(t, wsRoot, candidateFiles)
 			if withGit {
 				cmd := exec.Command("git", "init", "-q")
 				cmd.Dir = wsRoot
@@ -994,62 +1118,10 @@ func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
 
 			rgEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(false))
 			goEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(true))
-			ctx := context.Background()
 
 			for _, q := range queries {
 				t.Run(q.label, func(t *testing.T) {
-					wantFiles := expectedUnderTargets(q.path)
-					req := GrepRequest{
-						Pattern:   token,
-						Path:      q.path,
-						FilesOnly: true,
-					}
-
-					rgRes, err := rgEng.Grep(ctx, req)
-					if err != nil {
-						t.Fatalf("rg Grep(%q): %v", q.path, err)
-					}
-					if !rgRes.UsedRipgrep {
-						t.Fatalf("expected UsedRipgrep=true")
-					}
-
-					goRes, err := goEng.Grep(ctx, req)
-					if err != nil {
-						t.Fatalf("go Grep(%q): %v", q.path, err)
-					}
-					if goRes.UsedRipgrep {
-						t.Fatalf("expected UsedRipgrep=false")
-					}
-
-					rgFiles := extractFilesFromFilesOnly(rgRes.Output)
-					goFiles := extractFilesFromFilesOnly(goRes.Output)
-
-					wantSet := make(map[string]bool, len(wantFiles))
-					for _, f := range wantFiles {
-						wantSet[f] = true
-					}
-					assertExactSet := func(engine string, got []string) {
-						t.Helper()
-						gotSet := make(map[string]bool, len(got))
-						for _, f := range got {
-							gotSet[f] = true
-							if !wantSet[f] {
-								t.Errorf("%s leaked gitignored file %q (got=%v, want=%v)", engine, f, got, wantFiles)
-							}
-						}
-						for _, f := range wantFiles {
-							if !gotSet[f] {
-								t.Errorf("%s dropped non-ignored file %q (got=%v, want=%v)", engine, f, got, wantFiles)
-							}
-						}
-					}
-
-					assertExactSet("git_vs_pure_go", goFiles)
-					assertExactSet("git_vs_ripgrep", rgFiles)
-
-					if rgRes.Output != goRes.Output {
-						t.Errorf("rg vs pure Go RE2 output diverged for path %q!\n--- rg ---\n%s\n--- go ---\n%s", q.path, rgRes.Output, goRes.Output)
-					}
+					checkAncestorQuery(t, rgEng, goEng, q.path, expectedAncestorFiles(candidateFiles, oracleKept, q.path))
 				})
 			}
 		})
@@ -2016,6 +2088,145 @@ func TestGrepExcludeAndAnchoredGlobParity(t *testing.T) {
 	}
 }
 
+func linkSymlinkWalk(t *testing.T, wsRoot, outsideDir, secretFile string) string {
+	t.Helper()
+	escapeLink := filepath.Join(wsRoot, "escape_link.txt")
+	if err := os.Symlink(secretFile, escapeLink); err != nil {
+		t.Skipf("symlinks unavailable in this environment: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(wsRoot, "escape_dir")); err != nil {
+		t.Fatalf("symlink escape_dir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(wsRoot, "app.go"), filepath.Join(wsRoot, "internal_link.go")); err != nil {
+		t.Fatalf("symlink internal_link.go: %v", err)
+	}
+	if err := os.Symlink("app.go", filepath.Join(wsRoot, "rel_internal_link.go")); err != nil {
+		t.Fatalf("symlink rel_internal_link.go: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(wsRoot, "pkg"), filepath.Join(wsRoot, "internal_dir_link")); err != nil {
+		t.Fatalf("symlink internal_dir_link: %v", err)
+	}
+	if err := os.Symlink("pkg", filepath.Join(wsRoot, "rel_internal_dir_link")); err != nil {
+		t.Fatalf("symlink rel_internal_dir_link: %v", err)
+	}
+	return escapeLink
+}
+
+func setupSymlinkWalk(t *testing.T) (*workspace.Manager, *Engine, *hashline.EditStore, string, string) {
+	t.Helper()
+	outsideDir := t.TempDir()
+	secretFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("EXFIL_TOKEN_999 OUTSIDE_SECRET_BODY\n"), 0o600); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "nested.txt"), []byte("EXFIL_TOKEN_999 NESTED_SECRET_BODY\n"), 0o600); err != nil {
+		t.Fatalf("write outside nested secret: %v", err)
+	}
+	wsRoot := t.TempDir()
+	if _, err := exec.LookPath("git"); err == nil {
+		initCmd := exec.Command("git", "init", "-q")
+		initCmd.Dir = wsRoot
+		if out, err := initCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v (%s)", err, string(out))
+		}
+	}
+	writeTestFile(t, wsRoot, "app.go", "EXFIL_TOKEN_999 in_workspace_app\n")
+	writeTestFile(t, wsRoot, "pkg/real.go", "EXFIL_TOKEN_999 in_workspace_pkg\n")
+	escapeLink := linkSymlinkWalk(t, wsRoot, outsideDir, secretFile)
+	ws, err := workspace.NewManager([]string{wsRoot}, wsRoot)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+	goEdits := hashline.NewEditStore()
+	goEng := NewEngine(ws, goEdits, nil, nil, WithForceGoGrep(true))
+	return ws, goEng, goEdits, escapeLink, secretFile
+}
+
+func checkSymlinkGo(t *testing.T, goEng *Engine, goEdits *hashline.EditStore, escapeLink, secretFile string) (string, string) {
+	t.Helper()
+	ctx := context.Background()
+	wantFiles := []string{"app.go", "pkg/real.go"}
+	goFilesRes, err := goEng.Grep(ctx, GrepRequest{Pattern: "EXFIL_TOKEN_999", FilesOnly: true})
+	if err != nil {
+		t.Fatalf("go Grep(FilesOnly): %v", err)
+	}
+	assertExactFileSet(t, "pure_go_re2", extractFilesFromGroupedOutput(goFilesRes.Output), wantFiles)
+	goFullRes, err := goEng.Grep(ctx, GrepRequest{Pattern: "EXFIL_TOKEN_999"})
+	if err != nil {
+		t.Fatalf("go Grep(full): %v", err)
+	}
+	for _, forbidden := range []string{"OUTSIDE_SECRET_BODY", "NESTED_SECRET_BODY", "escape_link.txt", "escape_dir", "internal_link.go", "rel_internal_link.go", "internal_dir_link", "rel_internal_dir_link"} {
+		if strings.Contains(goFullRes.Output, forbidden) {
+			t.Errorf("Pure Go Grep leaked %q:\n%s", forbidden, goFullRes.Output)
+		}
+	}
+	if _, ok := goEdits.Latest(escapeLink); ok {
+		t.Errorf("EditStore must not be seeded with escape_link.txt")
+	}
+	if _, ok := goEdits.Latest(secretFile); ok {
+		t.Errorf("EditStore must not be seeded with outside secret file")
+	}
+	return goFilesRes.Output, goFullRes.Output
+}
+
+func checkSymlinkRG(t *testing.T, ws *workspace.Manager, goFilesOutput, goFullOutput string) {
+	t.Helper()
+	if _, err := exec.LookPath("rg"); err != nil {
+		return
+	}
+	ctx := context.Background()
+	wantFiles := []string{"app.go", "pkg/real.go"}
+	rgEdits := hashline.NewEditStore()
+	rgEng := NewEngine(ws, rgEdits, nil, nil, WithForceGoGrep(false))
+	rgFilesRes, err := rgEng.Grep(ctx, GrepRequest{Pattern: "EXFIL_TOKEN_999", FilesOnly: true})
+	if err != nil {
+		t.Fatalf("rg Grep(FilesOnly): %v", err)
+	}
+	if !rgFilesRes.UsedRipgrep {
+		t.Fatalf("expected UsedRipgrep=true for normal query")
+	}
+	assertExactFileSet(t, "rg", extractFilesFromGroupedOutput(rgFilesRes.Output), wantFiles)
+	if rgFilesRes.Output != goFilesOutput {
+		t.Errorf("rg vs pure Go FilesOnly diverged:\n--- rg ---\n%s\n--- go ---\n%s", rgFilesRes.Output, goFilesOutput)
+	}
+	rgFullRes, err := rgEng.Grep(ctx, GrepRequest{Pattern: "EXFIL_TOKEN_999"})
+	if err != nil {
+		t.Fatalf("rg Grep(full): %v", err)
+	}
+	if rgFullRes.Output != goFullOutput {
+		t.Errorf("rg vs pure Go full output diverged:\n--- rg ---\n%s\n--- go ---\n%s", rgFullRes.Output, goFullOutput)
+	}
+}
+
+func checkSymlinkFallback(t *testing.T, ws *workspace.Manager, escapeLink, secretFile string) {
+	t.Helper()
+	if _, err := exec.LookPath("rg"); err != nil {
+		return
+	}
+	ctx := context.Background()
+	// Malformed glob attack: rg exits 2 and falls back to Pure Go RE2.
+	// Fallback MUST NOT exfiltrate outside-workspace symlinks or seed EditStore.
+	fallbackEdits := hashline.NewEditStore()
+	fallbackEng := NewEngine(ws, fallbackEdits, nil, nil, WithForceGoGrep(false))
+	attackRes, err := fallbackEng.Grep(ctx, GrepRequest{
+		Pattern:     "OUTSIDE_SECRET_BODY",
+		IncludeGlob: "![x",
+	})
+	if err != nil {
+		t.Fatalf("rg fallback Grep: %v", err)
+	}
+	if attackRes.MatchCount != 0 || strings.Contains(attackRes.Output, "OUTSIDE_SECRET_BODY") || strings.Contains(attackRes.Output, "escape_link.txt") {
+		t.Errorf("malformed-glob fallback exfiltrated outside secret (matches=%d):\n%s", attackRes.MatchCount, attackRes.Output)
+	}
+	if _, ok := fallbackEdits.Latest(escapeLink); ok {
+		t.Errorf("malformed-glob fallback seeded EditStore with escape_link.txt")
+	}
+	if _, ok := fallbackEdits.Latest(secretFile); ok {
+		t.Errorf("malformed-glob fallback seeded EditStore with outside secret file")
+	}
+}
+
 // Property: Grep (both ripgrep and Pure Go RE2, including fallback on malformed globs)
 // MUST NOT follow symlinks during directory walks, MUST enforce *os.Root kernel
 // confinement in file scanning and EditStore seeding, MUST match rg 100% by skipping
@@ -2037,127 +2248,10 @@ func TestGrepSymlinkConfinementAndParity(t *testing.T) {
 
 	t.Run("walk_confinement_and_rg_parity", func(t *testing.T) {
 		t.Parallel()
-
-		outsideDir := t.TempDir()
-		secretFile := filepath.Join(outsideDir, "secret.txt")
-		if err := os.WriteFile(secretFile, []byte("EXFIL_TOKEN_999 OUTSIDE_SECRET_BODY\n"), 0o600); err != nil {
-			t.Fatalf("write outside secret: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(outsideDir, "nested.txt"), []byte("EXFIL_TOKEN_999 NESTED_SECRET_BODY\n"), 0o600); err != nil {
-			t.Fatalf("write outside nested secret: %v", err)
-		}
-
-		wsRoot := t.TempDir()
-		if _, err := exec.LookPath("git"); err == nil {
-			initCmd := exec.Command("git", "init", "-q")
-			initCmd.Dir = wsRoot
-			if out, err := initCmd.CombinedOutput(); err != nil {
-				t.Fatalf("git init: %v (%s)", err, string(out))
-			}
-		}
-
-		writeTestFile(t, wsRoot, "app.go", "EXFIL_TOKEN_999 in_workspace_app\n")
-		writeTestFile(t, wsRoot, "pkg/real.go", "EXFIL_TOKEN_999 in_workspace_pkg\n")
-
-		escapeLink := filepath.Join(wsRoot, "escape_link.txt")
-		if err := os.Symlink(secretFile, escapeLink); err != nil {
-			t.Skipf("symlinks unavailable in this environment: %v", err)
-		}
-		if err := os.Symlink(outsideDir, filepath.Join(wsRoot, "escape_dir")); err != nil {
-			t.Fatalf("symlink escape_dir: %v", err)
-		}
-		if err := os.Symlink(filepath.Join(wsRoot, "app.go"), filepath.Join(wsRoot, "internal_link.go")); err != nil {
-			t.Fatalf("symlink internal_link.go: %v", err)
-		}
-		if err := os.Symlink("app.go", filepath.Join(wsRoot, "rel_internal_link.go")); err != nil {
-			t.Fatalf("symlink rel_internal_link.go: %v", err)
-		}
-		if err := os.Symlink(filepath.Join(wsRoot, "pkg"), filepath.Join(wsRoot, "internal_dir_link")); err != nil {
-			t.Fatalf("symlink internal_dir_link: %v", err)
-		}
-		if err := os.Symlink("pkg", filepath.Join(wsRoot, "rel_internal_dir_link")); err != nil {
-			t.Fatalf("symlink rel_internal_dir_link: %v", err)
-		}
-
-		ws, err := workspace.NewManager([]string{wsRoot}, wsRoot)
-		if err != nil {
-			t.Fatalf("NewManager: %v", err)
-		}
-		t.Cleanup(func() { _ = ws.Close() })
-
-		goEdits := hashline.NewEditStore()
-		goEng := NewEngine(ws, goEdits, nil, nil, WithForceGoGrep(true))
-		ctx := context.Background()
-
-		wantFiles := []string{"app.go", "pkg/real.go"}
-
-		goFilesRes, err := goEng.Grep(ctx, GrepRequest{Pattern: "EXFIL_TOKEN_999", FilesOnly: true})
-		if err != nil {
-			t.Fatalf("go Grep(FilesOnly): %v", err)
-		}
-		assertExactFileSet(t, "pure_go_re2", extractFilesFromGroupedOutput(goFilesRes.Output), wantFiles)
-
-		goFullRes, err := goEng.Grep(ctx, GrepRequest{Pattern: "EXFIL_TOKEN_999"})
-		if err != nil {
-			t.Fatalf("go Grep(full): %v", err)
-		}
-		for _, forbidden := range []string{"OUTSIDE_SECRET_BODY", "NESTED_SECRET_BODY", "escape_link.txt", "escape_dir", "internal_link.go", "rel_internal_link.go", "internal_dir_link", "rel_internal_dir_link"} {
-			if strings.Contains(goFullRes.Output, forbidden) {
-				t.Errorf("Pure Go Grep leaked %q:\n%s", forbidden, goFullRes.Output)
-			}
-		}
-		if _, ok := goEdits.Latest(escapeLink); ok {
-			t.Errorf("EditStore must not be seeded with escape_link.txt")
-		}
-		if _, ok := goEdits.Latest(secretFile); ok {
-			t.Errorf("EditStore must not be seeded with outside secret file")
-		}
-
-		if _, err := exec.LookPath("rg"); err == nil {
-			rgEdits := hashline.NewEditStore()
-			rgEng := NewEngine(ws, rgEdits, nil, nil, WithForceGoGrep(false))
-
-			rgFilesRes, err := rgEng.Grep(ctx, GrepRequest{Pattern: "EXFIL_TOKEN_999", FilesOnly: true})
-			if err != nil {
-				t.Fatalf("rg Grep(FilesOnly): %v", err)
-			}
-			if !rgFilesRes.UsedRipgrep {
-				t.Fatalf("expected UsedRipgrep=true for normal query")
-			}
-			assertExactFileSet(t, "rg", extractFilesFromGroupedOutput(rgFilesRes.Output), wantFiles)
-			if rgFilesRes.Output != goFilesRes.Output {
-				t.Errorf("rg vs pure Go FilesOnly diverged:\n--- rg ---\n%s\n--- go ---\n%s", rgFilesRes.Output, goFilesRes.Output)
-			}
-
-			rgFullRes, err := rgEng.Grep(ctx, GrepRequest{Pattern: "EXFIL_TOKEN_999"})
-			if err != nil {
-				t.Fatalf("rg Grep(full): %v", err)
-			}
-			if rgFullRes.Output != goFullRes.Output {
-				t.Errorf("rg vs pure Go full output diverged:\n--- rg ---\n%s\n--- go ---\n%s", rgFullRes.Output, goFullRes.Output)
-			}
-
-			// Malformed glob attack: rg exits 2 and falls back to Pure Go RE2.
-			// Fallback MUST NOT exfiltrate outside-workspace symlinks or seed EditStore.
-			fallbackEdits := hashline.NewEditStore()
-			fallbackEng := NewEngine(ws, fallbackEdits, nil, nil, WithForceGoGrep(false))
-			attackRes, err := fallbackEng.Grep(ctx, GrepRequest{
-				Pattern:     "OUTSIDE_SECRET_BODY",
-				IncludeGlob: "![x",
-			})
-			if err != nil {
-				t.Fatalf("rg fallback Grep: %v", err)
-			}
-			if attackRes.MatchCount != 0 || strings.Contains(attackRes.Output, "OUTSIDE_SECRET_BODY") || strings.Contains(attackRes.Output, "escape_link.txt") {
-				t.Errorf("malformed-glob fallback exfiltrated outside secret (matches=%d):\n%s", attackRes.MatchCount, attackRes.Output)
-			}
-			if _, ok := fallbackEdits.Latest(escapeLink); ok {
-				t.Errorf("malformed-glob fallback seeded EditStore with escape_link.txt")
-			}
-			if _, ok := fallbackEdits.Latest(secretFile); ok {
-				t.Errorf("malformed-glob fallback seeded EditStore with outside secret file")
-			}
-		}
+		ws, goEng, goEdits, escapeLink, secretFile := setupSymlinkWalk(t)
+		goFilesOutput, goFullOutput := checkSymlinkGo(t, goEng, goEdits, escapeLink, secretFile)
+		checkSymlinkRG(t, ws, goFilesOutput, goFullOutput)
+		checkSymlinkFallback(t, ws, escapeLink, secretFile)
 	})
 
 	t.Run("seed_confinement_rejects_escaping_symlink", func(t *testing.T) {
@@ -2323,8 +2417,6 @@ func TestGrepBraceAlternationGlobsParity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ws.Close() })
 
-	rgEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(false))
-	goEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(true))
 	ctx := context.Background()
 
 	cases := []struct {
@@ -2376,6 +2468,9 @@ func TestGrepBraceAlternationGlobsParity(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.label, func(t *testing.T) {
+			t.Parallel()
+			rgEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(false))
+			goEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(true))
 			req := GrepRequest{
 				Pattern:     token,
 				IncludeGlob: tc.includeGlob,
@@ -2695,8 +2790,6 @@ func TestGrepEscapedGlobMetacharactersParity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ws.Close() })
 
-	rgEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(false))
-	goEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(true))
 	ctx := context.Background()
 
 	without := func(drop string) []string {
@@ -2730,6 +2823,9 @@ func TestGrepEscapedGlobMetacharactersParity(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.label, func(t *testing.T) {
+			t.Parallel()
+			rgEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(false))
+			goEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(true))
 			req := GrepRequest{
 				Pattern:     token,
 				IncludeGlob: tc.includeGlob,
@@ -2796,8 +2892,6 @@ func TestGrepNestedBraceExcludeGlobsParity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ws.Close() })
 
-	rgEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(false))
-	goEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(true))
 	ctx := context.Background()
 
 	cases := []struct {
@@ -2829,6 +2923,9 @@ func TestGrepNestedBraceExcludeGlobsParity(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.label, func(t *testing.T) {
+			t.Parallel()
+			rgEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(false))
+			goEng := NewEngine(ws, hashline.NewEditStore(), nil, nil, WithForceGoGrep(true))
 			req := GrepRequest{
 				Pattern:     token,
 				IncludeGlob: tc.includeGlob,

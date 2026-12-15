@@ -79,10 +79,44 @@ func (m *gitignoreMatcher) loadDir(dirRel string) {
 	ignorePath := filepath.Join(m.rootAbs, filepath.FromSlash(relIgnore))
 
 	fi, err := os.Lstat(ignorePath)
-	if err != nil || fi.IsDir() || isSpecialFile(fi.Mode()) {
+	if !isUsableIgnore(fi, err) {
 		return
 	}
+	m.loadIgnoreFile(relIgnore, dirRel)
+}
 
+func isUsableIgnore(fi fs.FileInfo, err error) bool {
+	if err != nil {
+		return false
+	}
+	if fi.IsDir() {
+		return false
+	}
+	return !isSpecialFile(fi.Mode())
+}
+
+func openIgnore(root *os.Root, relOS string) (*os.File, bool) {
+	linfo, err := root.Lstat(relOS)
+	if !isUsableIgnore(linfo, err) {
+		return nil, false
+	}
+	sinfo, err := root.Stat(relOS)
+	if !isUsableIgnore(sinfo, err) || !sinfo.Mode().IsRegular() {
+		return nil, false
+	}
+	f, err := root.Open(relOS)
+	if err != nil {
+		return nil, false
+	}
+	finfo, err := f.Stat()
+	if !isUsableIgnore(finfo, err) || !finfo.Mode().IsRegular() {
+		f.Close()
+		return nil, false
+	}
+	return f, true
+}
+
+func (m *gitignoreMatcher) loadIgnoreFile(relIgnore, dirRel string) {
 	root, err := os.OpenRoot(m.rootAbs)
 	if err != nil {
 		return
@@ -90,32 +124,24 @@ func (m *gitignoreMatcher) loadDir(dirRel string) {
 	defer root.Close()
 
 	relOS := filepath.FromSlash(relIgnore)
-	linfo, err := root.Lstat(relOS)
-	if err != nil || linfo.IsDir() || isSpecialFile(linfo.Mode()) {
-		return
-	}
-	sinfo, err := root.Stat(relOS)
-	if err != nil || sinfo.IsDir() || isSpecialFile(sinfo.Mode()) || !sinfo.Mode().IsRegular() {
-		return
-	}
-
-	f, err := root.Open(relOS)
-	if err != nil {
+	f, ok := openIgnore(root, relOS)
+	if !ok {
 		return
 	}
 	defer f.Close()
+	m.appendIgnoreRules(f, dirRel)
+}
 
-	finfo, err := f.Stat()
-	if err != nil || isSpecialFile(finfo.Mode()) || !finfo.Mode().IsRegular() {
-		return
-	}
-
+func (m *gitignoreMatcher) appendIgnoreRules(f *os.File, dirRel string) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	for sc.Scan() {
 		if rule, ok := parseGitignoreLine(dirRel, sc.Text()); ok {
 			m.rules = append(m.rules, rule)
 		}
+	}
+	if sc.Err() != nil {
+		return
 	}
 }
 

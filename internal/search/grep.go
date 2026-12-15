@@ -85,9 +85,35 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 	if len(req.Pattern) > MaxGrepPatternBytes {
 		return GrepResult{}, fmt.Errorf("grep pattern exceeds maximum length of %d bytes", MaxGrepPatternBytes)
 	}
-
 	req.Context = min(max(req.Context, 0), MaxGrepContext)
+	maxResults, maxBytes, skip := e.grepLimits(req)
+	wsTargets, artIDs, err := splitGrepTargets(splitMultiPaths(req.Path))
+	if err != nil {
+		return GrepResult{}, err
+	}
+	allHits, usedRG, err := e.collectGrepHits(ctx, wsTargets, artIDs, req)
+	if err != nil {
+		return GrepResult{}, err
+	}
+	if len(allHits) == 0 {
+		return GrepResult{Output: "", UsedRipgrep: usedRG}, nil
+	}
+	merged := mergeGrepFileHits(allHits)
+	if req.FilesOnly {
+		return e.formatGrepFilesOnly(merged, skip, maxResults, maxBytes, usedRG), nil
+	}
+	selected, totalMatches, fairnessTruncated := applyRoundRobinFairness(merged, skip, maxResults, req.Context)
+	if len(selected) == 0 {
+		return GrepResult{Output: "", UsedRipgrep: usedRG}, nil
+	}
+	return e.formatAndSeedGrepFor(ctx, selected, maxBytes, GrepResult{
+		MatchCount:  totalMatches,
+		Truncated:   fairnessTruncated,
+		UsedRipgrep: usedRG,
+	}), nil
+}
 
+func (e *Engine) grepLimits(req GrepRequest) (int, int, int) {
 	maxResults := req.MaxResults
 	if maxResults <= 0 {
 		maxResults = DefaultGrepMaxResults
@@ -95,90 +121,79 @@ func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) 
 	if maxResults > MaxGrepResults {
 		maxResults = MaxGrepResults
 	}
-
 	maxBytes := req.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = e.defaultGrepBytes
 	}
+	return maxResults, maxBytes, max(req.Skip, 0)
+}
 
-	skip := max(req.Skip, 0)
-
-	targets := splitMultiPaths(req.Path)
-
+func splitGrepTargets(targets []string) ([]string, []int, error) {
 	var wsTargets []string
 	var artIDs []int
 	for _, t := range targets {
-		if strings.HasPrefix(t, "artifact://") {
-			sel, err := ParseSelector(t)
-			if err != nil || !sel.IsArtifact {
-				return GrepResult{}, fmt.Errorf("invalid artifact target %q", t)
-			}
-			artIDs = append(artIDs, sel.ArtifactID)
-		} else {
+		if !strings.HasPrefix(t, "artifact://") {
 			wsTargets = append(wsTargets, t)
+			continue
 		}
+		sel, err := ParseSelector(t)
+		if err != nil || !sel.IsArtifact {
+			return nil, nil, fmt.Errorf("invalid artifact target %q", t)
+		}
+		artIDs = append(artIDs, sel.ArtifactID)
 	}
+	return wsTargets, artIDs, nil
+}
 
+func (e *Engine) collectGrepHits(ctx context.Context, wsTargets []string, artIDs []int, req GrepRequest) ([]*grepFileHits, bool, error) {
 	var allHits []*grepFileHits
 	usedRG := false
-
 	if len(wsTargets) > 0 {
 		if e.workspace == nil {
-			return GrepResult{}, ErrNoWorkspace
+			return nil, false, ErrNoWorkspace
 		}
 		var err error
 		allHits, usedRG, err = e.grepWorkspaceTargets(ctx, wsTargets, req)
 		if err != nil {
-			return GrepResult{}, err
+			return nil, false, err
 		}
 	}
-
 	if len(artIDs) > 0 {
 		if e.artifacts == nil {
-			return GrepResult{}, artifact.ErrStoreUnavailable
+			return nil, false, artifact.ErrStoreUnavailable
 		}
-		re, err := compileGrepRegex(req.Pattern, req.IgnoreCase)
+		hits, err := e.grepArtifacts(ctx, artIDs, req)
 		if err != nil {
-			return GrepResult{}, err
+			return nil, false, err
 		}
-		for _, id := range artIDs {
-			if err := ctx.Err(); err != nil {
-				return GrepResult{}, err
-			}
-			data, err := e.artifacts.Read(id)
-			if err != nil {
-				return GrepResult{}, err
-			}
-			if isBinaryBytes(data) {
-				continue
-			}
-			hits := grepBytesRE2(grepFileHits{displayPath: fmt.Sprintf("artifact://%d", id), isArtifact: true}, data, re, &grepQuery{ctxLines: req.Context, filesOnly: req.FilesOnly})
-			if hits != nil {
-				allHits = append(allHits, hits)
-			}
+		allHits = append(allHits, hits...)
+	}
+	return allHits, usedRG, nil
+}
+
+func (e *Engine) grepArtifacts(ctx context.Context, artIDs []int, req GrepRequest) ([]*grepFileHits, error) {
+	re, err := compileGrepRegex(req.Pattern, req.IgnoreCase)
+	if err != nil {
+		return nil, err
+	}
+	var hits []*grepFileHits
+	for _, id := range artIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := e.artifacts.Read(id)
+		if err != nil {
+			return nil, err
+		}
+		if isBinaryBytes(data) {
+			continue
+		}
+		fh := grepBytesRE2(grepFileHits{displayPath: fmt.Sprintf("artifact://%d", id), isArtifact: true}, data, re, &grepQuery{ctxLines: req.Context, filesOnly: req.FilesOnly})
+		if fh != nil {
+			hits = append(hits, fh)
 		}
 	}
-
-	if len(allHits) == 0 {
-		return GrepResult{Output: "", UsedRipgrep: usedRG}, nil
-	}
-
-	merged := mergeGrepFileHits(allHits)
-
-	if req.FilesOnly {
-		return e.formatGrepFilesOnly(merged, skip, maxResults, maxBytes, usedRG), nil
-	}
-
-	selected, totalMatches, fairnessTruncated := applyRoundRobinFairness(merged, skip, maxResults, req.Context)
-	if len(selected) == 0 {
-		return GrepResult{Output: "", UsedRipgrep: usedRG}, nil
-	}
-
-	return e.formatAndSeedGrepFor(ctx, selected, maxBytes, GrepResult{
-		MatchCount:  totalMatches,
-		Truncated:   fairnessTruncated,
-		UsedRipgrep: usedRG,
-	}), nil
+	return hits, nil
 }
 
 type grepQuery struct {
@@ -345,46 +360,11 @@ func mergeGrepFileHits(hits []*grepFileHits) []*grepFileHits {
 			byKey[fh.displayPath] = fh
 			continue
 		}
-		if existing.rootAbs == "" && fh.rootAbs != "" {
-			existing.rootAbs = fh.rootAbs
-		}
-		// Merge line records by line number, preferring isMatch=true.
-		lineMap := make(map[int]grepLine, len(existing.lines)+len(fh.lines))
-		for _, gl := range existing.lines {
-			lineMap[gl.lineNum] = gl
-		}
-		for _, gl := range fh.lines {
-			if prev, exists := lineMap[gl.lineNum]; !exists || (!prev.isMatch && gl.isMatch) {
-				lineMap[gl.lineNum] = gl
-			}
-		}
-		mergedLines := make([]grepLine, 0, len(lineMap))
-		for _, gl := range lineMap {
-			mergedLines = append(mergedLines, gl)
-		}
-		sort.Slice(mergedLines, func(i, j int) bool {
-			return mergedLines[i].lineNum < mergedLines[j].lineNum
-		})
-		existing.lines = mergedLines
+		mergeDuplicateHits(existing, fh)
 	}
-
 	out := make([]*grepFileHits, 0, len(byKey))
 	for _, fh := range byKey {
-		// Ensure lines within each file are sorted and deduplicated.
-		sort.Slice(fh.lines, func(i, j int) bool {
-			if fh.lines[i].lineNum != fh.lines[j].lineNum {
-				return fh.lines[i].lineNum < fh.lines[j].lineNum
-			}
-			return fh.lines[i].isMatch && !fh.lines[j].isMatch
-		})
-		dedup := fh.lines[:0]
-		for _, gl := range fh.lines {
-			if len(dedup) > 0 && dedup[len(dedup)-1].lineNum == gl.lineNum {
-				continue
-			}
-			dedup = append(dedup, gl)
-		}
-		fh.lines = dedup
+		sortAndDedupLines(fh)
 		out = append(out, fh)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -393,18 +373,66 @@ func mergeGrepFileHits(hits []*grepFileHits) []*grepFileHits {
 	return out
 }
 
-// applyRoundRobinFairness selects up to maxResults matching lines (after skip)
-// by cycling one match per file per round so a single noisy file cannot starve
-// matches in other files. Associated context lines for selected matches are kept.
-func applyRoundRobinFairness(files []*grepFileHits, skip, maxResults, ctxLines int) ([]*grepFileHits, int, bool) {
-	type fileState struct {
-		fh       *grepFileHits
-		matches  []grepLine
-		cursor   int
-		selected map[int]bool // selected match line numbers
+func mergeDuplicateHits(existing, fh *grepFileHits) {
+	if existing.rootAbs == "" && fh.rootAbs != "" {
+		existing.rootAbs = fh.rootAbs
 	}
+	// Merge line records by line number, preferring isMatch=true.
+	lineMap := make(map[int]grepLine, len(existing.lines)+len(fh.lines))
+	for _, gl := range existing.lines {
+		lineMap[gl.lineNum] = gl
+	}
+	for _, gl := range fh.lines {
+		if prev, exists := lineMap[gl.lineNum]; !exists || (!prev.isMatch && gl.isMatch) {
+			lineMap[gl.lineNum] = gl
+		}
+	}
+	mergedLines := make([]grepLine, 0, len(lineMap))
+	for _, gl := range lineMap {
+		mergedLines = append(mergedLines, gl)
+	}
+	sort.Slice(mergedLines, func(i, j int) bool {
+		return mergedLines[i].lineNum < mergedLines[j].lineNum
+	})
+	existing.lines = mergedLines
+}
 
-	states := make([]*fileState, 0, len(files))
+func sortAndDedupLines(fh *grepFileHits) {
+	// Ensure lines within each file are sorted and deduplicated.
+	sort.Slice(fh.lines, func(i, j int) bool {
+		if fh.lines[i].lineNum != fh.lines[j].lineNum {
+			return fh.lines[i].lineNum < fh.lines[j].lineNum
+		}
+		return fh.lines[i].isMatch && !fh.lines[j].isMatch
+	})
+	dedup := fh.lines[:0]
+	for _, gl := range fh.lines {
+		if len(dedup) > 0 && dedup[len(dedup)-1].lineNum == gl.lineNum {
+			continue
+		}
+		dedup = append(dedup, gl)
+	}
+	fh.lines = dedup
+}
+
+type fairnessState struct {
+	fh       *grepFileHits
+	matches  []grepLine
+	cursor   int
+	selected map[int]bool
+}
+
+func (st *fairnessState) nextMatch() (grepLine, bool) {
+	if st.cursor >= len(st.matches) {
+		return grepLine{}, false
+	}
+	gl := st.matches[st.cursor]
+	st.cursor++
+	return gl, true
+}
+
+func newFairnessStates(files []*grepFileHits) ([]*fairnessState, int) {
+	states := make([]*fairnessState, 0, len(files))
 	totalAvailable := 0
 	for _, fh := range files {
 		var m []grepLine
@@ -417,70 +445,77 @@ func applyRoundRobinFairness(files []*grepFileHits, skip, maxResults, ctxLines i
 			continue
 		}
 		totalAvailable += len(m)
-		states = append(states, &fileState{
+		states = append(states, &fairnessState{
 			fh:       fh,
 			matches:  m,
 			selected: make(map[int]bool),
 		})
 	}
+	return states, totalAvailable
+}
 
-	if len(states) == 0 {
-		return nil, 0, false
-	}
-
+func selectFairness(states []*fairnessState, skip, maxResults int) int {
 	targetTotal := skip + maxResults
 	taken := 0
 	emitted := 0
-	for taken < targetTotal {
+	for taken < targetTotal && emitted < maxResults {
 		progressed := false
 		for _, st := range states {
-			if st.cursor >= len(st.matches) {
+			gl, ok := st.nextMatch()
+			if !ok {
 				continue
 			}
 			progressed = true
-			gl := st.matches[st.cursor]
-			st.cursor++
 			taken++
 			if taken > skip {
 				st.selected[gl.lineNum] = true
 				emitted++
-				if emitted >= maxResults {
-					break
-				}
+			}
+			if emitted >= maxResults {
+				break
 			}
 		}
-		if !progressed || emitted >= maxResults {
+		if !progressed {
 			break
 		}
 	}
+	return emitted
+}
 
-	truncated := totalAvailable > skip+emitted
+func nearSelectedMatch(lineNum int, selected map[int]bool, ctxLines int) bool {
+	if ctxLines <= 0 {
+		return false
+	}
+	for selLN := range selected {
+		diff := lineNum - selLN
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= ctxLines {
+			return true
+		}
+	}
+	return false
+}
 
+func keptFairnessLines(st *fairnessState, ctxLines int) []grepLine {
+	// Keep all selected match lines plus any context line within ctxLines of a selected match.
+	var kept []grepLine
+	for _, gl := range st.fh.lines {
+		if st.selected[gl.lineNum] || (!gl.isMatch && nearSelectedMatch(gl.lineNum, st.selected, ctxLines)) {
+			kept = append(kept, gl)
+		}
+	}
+	return kept
+}
+
+func fairnessOutput(states []*fairnessState, ctxLines int) []*grepFileHits {
 	var out []*grepFileHits
 	for _, st := range states {
 		if len(st.selected) == 0 {
 			continue
 		}
-		// Keep all selected match lines plus any context line within ctxLines of a selected match.
-		var kept []grepLine
-		for _, gl := range st.fh.lines {
-			if st.selected[gl.lineNum] {
-				kept = append(kept, gl)
-				continue
-			}
-			if !gl.isMatch && ctxLines > 0 {
-				for selLN := range st.selected {
-					diff := gl.lineNum - selLN
-					if diff < 0 {
-						diff = -diff
-					}
-					if diff <= ctxLines {
-						kept = append(kept, gl)
-						break
-					}
-				}
-			}
-		}
+		kept := keptFairnessLines(st, ctxLines)
 		if len(kept) > 0 {
 			out = append(out, &grepFileHits{
 				displayPath: st.fh.displayPath,
@@ -491,8 +526,20 @@ func applyRoundRobinFairness(files []*grepFileHits, skip, maxResults, ctxLines i
 			})
 		}
 	}
+	return out
+}
 
-	return out, emitted, truncated
+// applyRoundRobinFairness selects up to maxResults matching lines (after skip)
+// by cycling one match per file per round so a single noisy file cannot starve
+// matches in other files. Associated context lines for selected matches are kept.
+func applyRoundRobinFairness(files []*grepFileHits, skip, maxResults, ctxLines int) ([]*grepFileHits, int, bool) {
+	states, totalAvailable := newFairnessStates(files)
+	if len(states) == 0 {
+		return nil, 0, false
+	}
+	emitted := selectFairness(states, skip, maxResults)
+	truncated := totalAvailable > skip+emitted
+	return fairnessOutput(states, ctxLines), emitted, truncated
 }
 
 func splitMultiPaths(raw string) []string {
@@ -667,37 +714,48 @@ func expandNestedBraceGlob(pattern string, maxExpansions int) []string {
 	return expanded
 }
 
+type globBraceScanner struct {
+	inClass    bool
+	classStart bool
+	escaped    bool
+}
+
+func (s *globBraceScanner) active(c byte) bool {
+	if s.escaped {
+		s.escaped = false
+		return false
+	}
+	if c == '\\' {
+		s.escaped = true
+		return false
+	}
+	if s.inClass {
+		if s.classStart && (c == '!' || c == '^') {
+			return false
+		}
+		if !s.classStart && c == ']' {
+			s.inClass = false
+		}
+		s.classStart = false
+		return false
+	}
+	if c == '[' {
+		s.inClass = true
+		s.classStart = true
+		return false
+	}
+	return true
+}
+
 func hasBalancedNestedBraces(pattern string) bool {
+	var s globBraceScanner
 	depth := 0
 	maxDepth := 0
-	inClass := false
-	classStart := false
-	escaped := false
-
 	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		if escaped {
-			escaped = false
+		if !s.active(pattern[i]) {
 			continue
 		}
-		if c == '\\' {
-			escaped = true
-			continue
-		}
-		if inClass {
-			if classStart && (c == '!' || c == '^') {
-				continue
-			}
-			if !classStart && c == ']' {
-				inClass = false
-			}
-			classStart = false
-			continue
-		}
-		switch c {
-		case '[':
-			inClass = true
-			classStart = true
+		switch pattern[i] {
 		case '{':
 			depth++
 			if depth > maxDepth {
@@ -752,64 +810,47 @@ func expandBracePatterns(pattern string, maxExpansions int) ([]string, bool) {
 }
 
 func splitFirstBraceGroup(pattern string) (openIdx, closeIdx int, alts []string, ok bool) {
-	openIdx = -1
-	depth := 0
-	inClass := false
-	classStart := false
-	escaped := false
-	altStart := 0
-
+	var s globBraceScanner
 	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		if escaped {
-			escaped = false
+		if !s.active(pattern[i]) {
 			continue
 		}
-		if c == '\\' {
-			escaped = true
-			continue
-		}
-		if inClass {
-			if classStart && (c == '!' || c == '^') {
-				continue
-			}
-			if !classStart && c == ']' {
-				inClass = false
-			}
-			classStart = false
-			continue
-		}
-		switch c {
-		case '[':
-			inClass = true
-			classStart = true
-		case '{':
-			if depth == 0 && openIdx < 0 {
-				openIdx = i
-				altStart = i + 1
-			}
-			depth++
-		case ',':
-			if depth == 1 && openIdx >= 0 {
-				alts = append(alts, pattern[altStart:i])
-				altStart = i + 1
-			}
+		switch pattern[i] {
 		case '}':
-			if depth == 0 {
+			return -1, -1, nil, false
+		case '{':
+			end, choices := braceAlternatives(pattern, i)
+			if end < 0 {
 				return -1, -1, nil, false
 			}
-			depth--
-			if depth == 0 && openIdx >= 0 {
-				alts = append(alts, pattern[altStart:i])
-				closeIdx = i
-				return openIdx, closeIdx, alts, true
-			}
+			return i, end, choices, true
 		}
 	}
-	if depth != 0 {
-		return -1, -1, nil, false
-	}
 	return -1, -1, nil, true
+}
+
+func braceAlternatives(pattern string, open int) (int, []string) {
+	var s globBraceScanner
+	var alts []string
+	start, depth := open+1, 1
+	for i := start; i < len(pattern); i++ {
+		c := pattern[i]
+		if !s.active(c) {
+			continue
+		}
+		switch {
+		case c == '{':
+			depth++
+		case c == '}' && depth == 1:
+			return i, append(alts, pattern[start:i])
+		case c == '}':
+			depth--
+		case c == ',' && depth == 1:
+			alts = append(alts, pattern[start:i])
+			start = i + 1
+		}
+	}
+	return -1, nil
 }
 
 // parseExcludeGlobRule parses a negative grep glob (with its leading '!' already

@@ -105,12 +105,15 @@ func walkPathTreeDepth[T any](
 		}
 	}
 	for _, sub := range node.Subdirs {
-		chainName := sub.Name
+		var builder strings.Builder
+		builder.WriteString(sub.Name)
 		cur := sub
 		for len(cur.Files) == 0 && len(cur.Subdirs) == 1 {
 			cur = cur.Subdirs[0]
-			chainName += "/" + cur.Name
+			builder.WriteString("/")
+			builder.WriteString(cur.Name)
 		}
+		chainName := builder.String()
 		headerDepth := depth + 1
 		if onDir != nil {
 			onDir(headerDepth, chainName)
