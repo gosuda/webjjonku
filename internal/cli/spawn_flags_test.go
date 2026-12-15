@@ -26,6 +26,7 @@ func TestSpawnHubBooleanOverridesMatchForeground(t *testing.T) {
 		{"false", []string{"--trust-proxy=false", "--read-only=false", "--no-shell=false", "--no-push=false", "--no-secret-shield=false", "--keep-hub=false"}, restricted, permitted},
 		{"true", []string{"--trust-proxy=true", "--read-only=true", "--no-shell=true", "--no-push=true", "--no-secret-shield=true", "--keep-hub=true"}, permitted, spawnHubSettings{trustProxy: true, keepHub: true}},
 		{"mixed", []string{"--trust-proxy=false", "--read-only", "--no-shell=false", "--keep-hub"}, spawnHubSettings{trustProxy: true, allowWrite: true, allowPush: true}, spawnHubSettings{allowShell: true, allowPush: true, keepHub: true}},
+		{"independent overrides", []string{"--no-push=false", "--no-secret-shield=true"}, spawnHubSettings{shieldSecrets: true}, spawnHubSettings{allowPush: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
