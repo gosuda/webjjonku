@@ -452,15 +452,15 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 
 				diffs := []hashline.FileDiff{
 					hashline.BuildFileDiff(
-						resolved.AbsPath,
-						filepath.ToSlash(resolved.RelPath),
-						beforeTag,
-						newTag,
-						beforeLines,
-						hashline.SplitLines(writeContent),
-						readErr != nil,
-						false,
-						"",
+						hashline.FileChange{
+							CanonicalPath: resolved.AbsPath,
+							DisplayPath:   filepath.ToSlash(resolved.RelPath),
+							OldTag:        beforeTag,
+							NewTag:        newTag,
+							BeforeLines:   beforeLines,
+							AfterLines:    hashline.SplitLines(writeContent),
+							Created:       readErr != nil,
+						},
 						hashline.DefaultDiffMaxLines,
 					),
 				}
@@ -605,18 +605,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 
 				diffs := make([]hashline.FileDiff, 0, len(res.Changes))
 				for _, ch := range res.Changes {
-					diffs = append(diffs, hashline.BuildFileDiff(
-						ch.CanonicalPath,
-						ch.DisplayPath,
-						ch.OldTag,
-						ch.NewTag,
-						ch.BeforeLines,
-						ch.AfterLines,
-						ch.Created,
-						ch.Removed,
-						ch.MoveCanonical,
-						hashline.DefaultDiffMaxLines,
-					))
+					diffs = append(diffs, hashline.BuildFileDiff(ch, hashline.DefaultDiffMaxLines))
 				}
 
 				outText := res.Output

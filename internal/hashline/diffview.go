@@ -65,57 +65,60 @@ func SplitLines(raw string) []string {
 }
 
 // BuildFileDiff constructs a bounded FileDiff using MyersDiff and EnclosingConstructs.
-func BuildFileDiff(
-	absPath, relPath, oldTag, newTag string,
-	beforeLines, afterLines []string,
-	created, removed bool,
-	moveAbsPath string,
-	maxLines int,
-) FileDiff {
+func BuildFileDiff(change FileChange, maxLines int) FileDiff {
 	if maxLines <= 0 {
 		maxLines = DefaultDiffMaxLines
 	}
 
 	fd := FileDiff{
-		AbsPath:     absPath,
-		MoveAbsPath: moveAbsPath,
-		RelPath:     relPath,
-		Created:     created,
-		Removed:     removed,
-		OldTag:      oldTag,
-		NewTag:      newTag,
+		AbsPath:     change.CanonicalPath,
+		MoveAbsPath: change.MoveCanonical,
+		RelPath:     change.DisplayPath,
+		Created:     change.Created,
+		Removed:     change.Removed,
+		OldTag:      change.OldTag,
+		NewTag:      change.NewTag,
 	}
 
-	if removed {
-		fd.Deleted = len(beforeLines)
+	if fd.Removed {
+		fd.Deleted = len(change.BeforeLines)
 		return fd
 	}
 
-	if created {
-		fd.Added = len(afterLines)
-		show := min(fd.Added, maxLines, DefaultCreatedPreviewLines)
-		if show == 0 {
-			return fd
-		}
-		hunk := DiffHunk{
-			StartLine: 1,
-			Lines:     make([]DiffLine, show),
-		}
-		for i := range show {
-			hunk.Lines[i] = DiffLine{
-				Kind:    DiffInsert,
-				NewLine: i + 1,
-				Text:    afterLines[i],
-			}
-		}
-		fd.Hunks = []DiffHunk{hunk}
-		fd.Truncated = fd.Added - show
+	if fd.Created {
+		fd.addCreated(change.AfterLines, maxLines)
 		return fd
 	}
 
-	targetPath := absPath
-	if moveAbsPath != "" {
-		targetPath = moveAbsPath
+	fd.addHunks(change.BeforeLines, change.AfterLines, maxLines)
+	return fd
+}
+
+func (fd *FileDiff) addCreated(afterLines []string, maxLines int) {
+	fd.Added = len(afterLines)
+	show := min(fd.Added, maxLines, DefaultCreatedPreviewLines)
+	if show == 0 {
+		return
+	}
+	hunk := DiffHunk{
+		StartLine: 1,
+		Lines:     make([]DiffLine, show),
+	}
+	for i := range show {
+		hunk.Lines[i] = DiffLine{
+			Kind:    DiffInsert,
+			NewLine: i + 1,
+			Text:    afterLines[i],
+		}
+	}
+	fd.Hunks = []DiffHunk{hunk}
+	fd.Truncated = fd.Added - show
+}
+
+func (fd *FileDiff) addHunks(beforeLines, afterLines []string, maxLines int) {
+	targetPath := fd.AbsPath
+	if fd.MoveAbsPath != "" {
+		targetPath = fd.MoveAbsPath
 	}
 
 	ops := MyersDiff(beforeLines, afterLines)
@@ -161,7 +164,6 @@ func BuildFileDiff(
 		fd.Hunks = append(fd.Hunks, hunk)
 		remaining -= show
 	}
-	return fd
 }
 
 func hunkSyntaxContext(filename string, beforeLines, afterLines []string, span []DiffOp) string {

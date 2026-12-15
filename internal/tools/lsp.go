@@ -148,16 +148,13 @@ func (out *ToolOutcome) recordLSPFile(edits *hashline.EditStore, chatID string, 
 		newTag = edits.RecordSnapshotFor(chatID, file.AbsPath, file.Content, seen)
 	}
 	out.ModifiedFiles = append(out.ModifiedFiles, file)
-	out.Diffs = append(out.Diffs, hashline.BuildFileDiff(
-		file.AbsPath,
-		filepath.ToSlash(file.RelPath),
-		before.Tag,
-		newTag,
-		before.Lines,
-		hashline.SplitLines(file.Content),
-		!out.IsError && before.Tag == "" && len(before.Lines) == 0,
-		false,
-		"",
-		hashline.DefaultDiffMaxLines,
-	))
+	out.Diffs = append(out.Diffs, hashline.BuildFileDiff(hashline.FileChange{
+		CanonicalPath: file.AbsPath,
+		DisplayPath:   filepath.ToSlash(file.RelPath),
+		OldTag:        before.Tag,
+		NewTag:        newTag,
+		BeforeLines:   before.Lines,
+		AfterLines:    hashline.SplitLines(file.Content),
+		Created:       !out.IsError && before.Tag == "" && len(before.Lines) == 0,
+	}, hashline.DefaultDiffMaxLines))
 }
