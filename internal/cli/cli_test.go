@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/hub"
@@ -30,7 +34,7 @@ func TestRootHelpAndRemovedCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help failed: %v", err)
 	}
-	for _, want := range []string{"up", "serve", "status", "down", "rotate-link", "revoke", "config", "doctor", "relay"} {
+	for _, want := range []string{"up", "serve", "status", "down", "rotate-link", "revoke", "config", "doctor", "relay", "webjjonku up", "webjjonku status", "webjjonku doctor", "Ctrl+C", "private"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help missing v2 command %q:\n%s", want, out)
 		}
@@ -38,6 +42,108 @@ func TestRootHelpAndRemovedCommands(t *testing.T) {
 	for _, removed := range []string{"gui", "stdio", "connect", "service", "credentials"} {
 		if _, _, err := execCLI(t, removed); err == nil {
 			t.Errorf("removed v1 command %q unexpectedly succeeded", removed)
+		}
+	}
+}
+
+func TestCLIUsageHints(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		path string
+	}{
+		{[]string{"--unknown"}, "webjjonku"},
+		{[]string{"up", "one", "two"}, "webjjonku up"},
+		{[]string{"status", "--json", "extra"}, "webjjonku status"},
+		{[]string{"rotate", "extra"}, "webjjonku rotate-link"},
+		{[]string{"config", "shell"}, "webjjonku config shell"},
+		{[]string{"config", "get", "--unknown"}, "webjjonku config show"},
+		{[]string{"config", "relay", "one", "two", "three"}, "webjjonku config relay"},
+		{[]string{"licenses", "one", "two"}, "webjjonku license"},
+	} {
+		out, stderr, err := execCLI(t, append([]string{"--profile", "bad/name"}, tc.args...)...)
+		hint := "Run '" + tc.path + " --help' for usage."
+		if err == nil || strings.Count(err.Error(), hint) != 1 || out != "" || stderr != "" {
+			t.Errorf("%v: want one returned usage hint %q, got err=%v stdout=%q stderr=%q", tc.args, hint, err, out, stderr)
+		}
+	}
+
+	missing := filepath.Join(t.TempDir(), "unknown flag")
+	out, stderr, err := execCLI(t, "up", missing)
+	if err == nil || !strings.Contains(err.Error(), strconv.Quote(missing)) || strings.Contains(err.Error(), "--help") || out != "" || stderr != "" {
+		t.Fatalf("runtime error should only report the missing directory: err=%v stdout=%q stderr=%q", err, out, stderr)
+	}
+}
+
+func TestCLIStartupPortValidation(t *testing.T) {
+	for _, name := range []string{"up", "serve", "_hub"} {
+		out, _, err := execCLI(t, name, "--help")
+		if err != nil || !strings.Contains(out, "saved profile") || !strings.Contains(out, strconv.Itoa(config.DefaultPort)) || strings.Contains(out, "default -1") {
+			t.Errorf("%s --help: expected saved and initial port, got %v\n%s", name, err, out)
+		}
+		for _, port := range []string{"-1", "65536", "invalid"} {
+			out, stderr, err := execCLI(t, name, "--profile", "bad/name", "--port", port)
+			if err == nil || !strings.Contains(err.Error(), "--port") || !strings.Contains(err.Error(), "webjjonku "+name+" --help") || out != "" || stderr != "" {
+				t.Errorf("%s --port %s: expected port error before profile resolution, got err=%v stdout=%q stderr=%q", name, port, err, out, stderr)
+			}
+		}
+	}
+}
+
+func TestCLIStartupPortOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{nil, 4567},
+		{[]string{"--port", "0"}, 0},
+		{[]string{"--port", strconv.Itoa(config.DefaultPort)}, config.DefaultPort},
+		{[]string{"--port", "65535"}, 65535},
+	} {
+		cfg := config.Default()
+		cfg.Port = 4567
+		var f hubStartFlags
+		cmd := &cobra.Command{Use: "up", RunE: func(c *cobra.Command, _ []string) error {
+			return applyHubStartOverrides(cfg, c, &f)
+		}}
+		bindHubStartFlags(cmd, &f)
+		cmd.SetArgs(append([]string{"--key=", "--relay-token="}, tc.args...))
+		if err := cmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatalf("%v: %v", tc.args, err)
+		}
+		args, _ := buildSpawnHubArgs(cmd, &f)
+		if cfg.Port != tc.want || !slices.Equal(args, tc.args) {
+			t.Errorf("%v: got foreground port %d, detached args %v; want port %d and args %v", tc.args, cfg.Port, args, tc.want, tc.args)
+		}
+	}
+}
+
+func TestWorkspaceBannerWarnings(t *testing.T) {
+	cfg := config.Default()
+	st := hub.Status{Config: cfg, MagicURL: "https://example.invalid/work/m/example/mcp"}
+	var out bytes.Buffer
+	printServeBanner(&out, "work", "flag", st)
+	if !strings.Contains(out.String(), "private") || strings.Count(out.String(), st.MagicURL) != 1 {
+		t.Fatalf("expected a privacy notice and one endpoint: %s", out.String())
+	}
+	for _, tc := range []struct {
+		email   string
+		allowed []string
+		blocked bool
+	}{
+		{"", nil, false},
+		{"", []string{"*@example.org"}, true},
+		{"me@other.org", []string{"*@example.org"}, true},
+		{"me@example.org", []string{"*@example.org"}, false},
+	} {
+		cfg.Git.AllowedGitEmails = tc.allowed
+		out.Reset()
+		printUpBanner(&out, "work", "flag", &hub.AttachSession{Status: st}, "", tc.email, nil)
+		text := out.String()
+		if strings.Contains(text, "blocked") != tc.blocked || (tc.blocked && !strings.Contains(text, "git config user.email")) {
+			t.Errorf("email %q with %v: unexpected commit guidance:\n%s", tc.email, tc.allowed, text)
+		}
+		if !strings.Contains(text, "private") || !strings.Contains(text, "captured for this workspace") {
+			t.Errorf("missing privacy or workspace environment notice:\n%s", text)
 		}
 	}
 }

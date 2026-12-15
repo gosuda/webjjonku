@@ -43,9 +43,11 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 	var verbose bool
 
 	cmd := &cobra.Command{
-		Use:   "up [dir]",
-		Short: "Attach the current directory (with its shell environment) to the profile Hub",
-		Args:  cobra.MaximumNArgs(1),
+		Use:     "up [dir]",
+		Short:   "Attach a directory to the profile hub, starting it if needed",
+		Long:    "Attach a directory (default: current directory) to the profile hub, starting it if needed.\nTools in this workspace use the captured shell environment. Press Ctrl+C to detach.",
+		Example: "  webjjonku up\n  webjjonku up ./backend --name api",
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			launchCWD, _ := os.Getwd()
 			targetDir := ""
@@ -193,8 +195,9 @@ func newServeCmd(flags *cliFlags) *cobra.Command {
 	var verbose bool
 
 	cmd := &cobra.Command{
-		Use:   "serve",
-		Short: "Run a persistent headless profile Hub in the foreground",
+		Use:     "serve",
+		Short:   "Run the profile hub in the foreground until Ctrl+C",
+		Example: "  webjjonku serve --root .",
 		RunE: func(c *cobra.Command, args []string) error {
 			cwd, _ := os.Getwd()
 			profile, profileSource, configDir, err := resolveProfileAndDir(cwd, flags)
@@ -312,7 +315,7 @@ func newCLILogger(w io.Writer, level zerolog.Level) zerolog.Logger {
 }
 
 func buildSpawnHubArgs(cmd *cobra.Command, f *hubStartFlags) (args []string, extraEnv []string) {
-	if cmd.Flags().Changed("port") && f.port >= 0 {
+	if cmd.Flags().Changed("port") {
 		args = append(args, "--port", strconv.Itoa(f.port))
 	}
 	if cmd.Flags().Changed("base-path") {
@@ -384,14 +387,19 @@ func printUpBanner(w io.Writer, profile, source string, sess *hub.AttachSession,
 	if gitEmail != "" || gitName != "" {
 		fmt.Fprintf(w, "  - Git Author:  %s <%s>\n", gitName, gitEmail)
 	}
-	if st.Config != nil && len(st.Config.Git.AllowedGitEmails) > 0 && gitEmail != "" {
-		if !config.MatchAllowedGitEmail(gitEmail, st.Config.Git.AllowedGitEmails) {
-			fmt.Fprintf(w, "  ! WARNING:     git email %q is NOT in profile allowedGitEmails %v (commits will be blocked)\n", gitEmail, st.Config.Git.AllowedGitEmails)
+	if st.Config != nil && !config.MatchAllowedGitEmail(gitEmail, st.Config.Git.AllowedGitEmails) {
+		reason := "not on this profile's allowlist"
+		if strings.TrimSpace(gitEmail) == "" {
+			reason = "missing"
 		}
+		fmt.Fprintf(w, "  ! WARNING:     Git email is %s. Commits will be blocked.\n", reason)
+		fmt.Fprintln(w, "                 Set an allowed address with 'git config user.email <email>' or see 'webjjonku config allowed-emails --help'.")
 	}
+	fmt.Fprint(w, "  - Shell Env:   captured for this workspace")
 	if len(envKeys) > 0 {
-		fmt.Fprintf(w, "  - Shell Env:   captured (%s)\n", strings.Join(envKeys, ", "))
+		fmt.Fprintf(w, " (%s)", strings.Join(envKeys, ", "))
 	}
+	fmt.Fprintln(w)
 	if len(st.Mounts) > 1 {
 		aliases := make([]string, 0, len(st.Mounts))
 		for _, m := range st.Mounts {
@@ -426,6 +434,7 @@ func printEndpointLines(w io.Writer, st hub.Status) {
 	} else if st.RelayURL != "" {
 		fmt.Fprintf(w, "  - Relay:       %s\n", st.RelayURL)
 	}
+	fmt.Fprintln(w, endpointNotice)
 	if st.MagicURL != "" {
 		fmt.Fprintf(w, "  - Magic Link:  %s\n", st.MagicURL)
 	}

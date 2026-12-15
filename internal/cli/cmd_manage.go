@@ -16,8 +16,10 @@ import (
 
 func newStatusCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
-		Use:   "status",
-		Short: "Show live profile Hub status, mounted directories, and MCP endpoints",
+		Use:     "status",
+		Short:   "Show hub status, attached workspaces and MCP endpoints",
+		Long:    "Show this profile's workspaces and MCP endpoints. If the hub is offline, show its saved connection details.",
+		Example: "  webjjonku status --profile work",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, source, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
@@ -124,6 +126,7 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 			if tunnelProvider != "" {
 				fmt.Fprintf(out, "Tunnel:     %s (offline)\n", tunnelProvider)
 			}
+			fmt.Fprintln(out, endpointNotice)
 			if u := authEng.MagicURL(); u != "" {
 				fmt.Fprintf(out, "Magic Link: %s\n", u)
 			}
@@ -138,7 +141,7 @@ func newStatusCmd(flags *cliFlags) *cobra.Command {
 func newDownCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "down",
-		Short: "Stop the running profile Hub gracefully",
+		Short: "Stop the profile hub and detach its workspaces",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, _, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
@@ -170,7 +173,8 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:     "rotate-link",
 		Aliases: []string{"rotate"},
-		Short:   "Rotate persistent Magic Link, Bearer, and OAuth approval keys",
+		Short:   "Replace the Magic Link, Bearer and OAuth approval keys",
+		Long:    "Replace this profile's Magic Link, Bearer and OAuth approval keys.\nTo invalidate issued OAuth tokens, use 'webjjonku revoke'.",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, _, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
@@ -243,7 +247,8 @@ func newRotateLinkCmd(flags *cliFlags) *cobra.Command {
 func newRevokeCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "revoke",
-		Short: "Revoke all issued OAuth 2.1 access and refresh tokens",
+		Short: "Revoke all OAuth access and refresh tokens",
+		Long:  "Revoke this profile's OAuth access and refresh tokens.\nTo replace the Magic Link, Bearer and OAuth approval keys, use 'webjjonku rotate-link'.",
 		RunE: func(c *cobra.Command, args []string) error {
 			profile, _, configDir, err := resolveProfileAndDir("", flags)
 			if err != nil {
