@@ -12,20 +12,25 @@ import (
 	"testing"
 )
 
+type memFile struct {
+	data []byte
+	perm os.FileMode
+}
+
 // memFileIO is an in-memory FileIO with optional write-error injection for tests.
 type memFileIO struct {
 	mu          sync.Mutex
-	files       map[string][]byte
+	files       map[string]memFile
 	failWriteOn map[string]error
 }
 
 func newMemFileIO(initial map[string]string) *memFileIO {
 	m := &memFileIO{
-		files:       make(map[string][]byte, len(initial)),
+		files:       make(map[string]memFile, len(initial)),
 		failWriteOn: make(map[string]error),
 	}
 	for k, v := range initial {
-		m.files[filepath.Clean("/"+k)] = []byte(v)
+		m.files[filepath.Clean("/"+k)] = memFile{data: []byte(v), perm: 0o644}
 	}
 	return m
 }
@@ -40,34 +45,42 @@ func (m *memFileIO) ResolveCanonical(path string) (string, error) {
 	return filepath.Clean("/" + path), nil
 }
 
-func (m *memFileIO) ReadFile(canonical string) ([]byte, error) {
+func (m *memFileIO) ReadFile(canonical string) ([]byte, os.FileMode, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	data, ok := m.files[canonical]
+	file, ok := m.files[canonical]
 	if !ok {
-		return nil, os.ErrNotExist
+		return nil, 0, os.ErrNotExist
 	}
-	return slices.Clone(data), nil
+	return slices.Clone(file.data), file.perm, nil
 }
 
-func (m *memFileIO) WriteFileAtomic(canonical string, data []byte) error {
+func (m *memFileIO) WriteFileAtomic(canonical string, data []byte, perm *os.FileMode) (os.FileMode, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err, ok := m.failWriteOn[canonical]; ok {
-		return err
+		return 0, err
 	}
-	m.files[canonical] = slices.Clone(data)
-	return nil
+	file, ok := m.files[canonical]
+	if perm != nil {
+		file.perm = perm.Perm()
+	} else if !ok {
+		file.perm = 0o644
+	}
+	file.data = slices.Clone(data)
+	m.files[canonical] = file
+	return file.perm, nil
 }
 
-func (m *memFileIO) RemoveFile(canonical string) error {
+func (m *memFileIO) RemoveFile(canonical string) (os.FileMode, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.files[canonical]; !ok {
-		return os.ErrNotExist
+	file, ok := m.files[canonical]
+	if !ok {
+		return 0, os.ErrNotExist
 	}
 	delete(m.files, canonical)
-	return nil
+	return file.perm, nil
 }
 
 func (m *memFileIO) RenameFile(oldCanonical, newCanonical string) error {
@@ -86,13 +99,19 @@ func (m *memFileIO) get(rel string) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	b, ok := m.files[filepath.Clean("/"+rel)]
-	return string(b), ok
+	return string(b.data), ok
 }
 
 func (m *memFileIO) set(rel, content string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.files[filepath.Clean("/"+rel)] = []byte(content)
+	path := filepath.Clean("/" + rel)
+	file, ok := m.files[path]
+	if !ok {
+		file.perm = 0o644
+	}
+	file.data = []byte(content)
+	m.files[path] = file
 }
 
 func TestFileHashGoldenVectorsAndNormalization(t *testing.T) {

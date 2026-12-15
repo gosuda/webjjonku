@@ -15,6 +15,7 @@ type stagedSection struct {
 	moveDest          string
 	moveDisplay       string
 	movedOver         *virtualFile
+	perm              os.FileMode
 	created           bool
 	removed           bool
 	changed           bool
@@ -31,6 +32,7 @@ type stagedSection struct {
 
 type virtualFile struct {
 	raw     string
+	perm    os.FileMode
 	removed bool
 }
 
@@ -117,11 +119,15 @@ func commitStaged(ctx context.Context, fs FileIO, staged []stagedSection) (err e
 			continue
 		}
 		if st.removed {
-			if err := fs.RemoveFile(st.canonical); err != nil {
+			st.perm, err = fs.RemoveFile(st.canonical)
+			if err != nil {
 				return fmt.Errorf("removing %q: %w", st.displayPath, err)
 			}
-		} else if err := fs.WriteFileAtomic(st.canonical, []byte(st.afterRaw)); err != nil {
-			return fmt.Errorf("writing %q: %w", st.displayPath, err)
+		} else {
+			st.perm, err = fs.WriteFileAtomic(st.canonical, []byte(st.afterRaw), nil)
+			if err != nil {
+				return fmt.Errorf("writing %q: %w", st.displayPath, err)
+			}
 		}
 		applied = staged[:i+1]
 
@@ -154,14 +160,14 @@ func (st *stagedSection) commitMove(ctx context.Context, fs FileIO) error {
 }
 
 func readPatchFile(fs FileIO, path string) (virtualFile, error) {
-	raw, err := fs.ReadFile(path)
+	raw, perm, err := fs.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return virtualFile{removed: true}, nil
 	}
 	if err != nil {
 		return virtualFile{}, err
 	}
-	return virtualFile{raw: string(raw)}, nil
+	return virtualFile{raw: string(raw), perm: perm}, nil
 }
 
 func restorePatchFile(fs FileIO, path string, before, after virtualFile) error {
@@ -176,9 +182,11 @@ func restorePatchFile(fs FileIO, path string, before, after virtualFile) error {
 		return errors.New("path changed after patch operation; refusing to overwrite")
 	}
 	if before.removed {
-		return fs.RemoveFile(path)
+		_, err = fs.RemoveFile(path)
+	} else {
+		_, err = fs.WriteFileAtomic(path, []byte(before.raw), &before.perm)
 	}
-	return fs.WriteFileAtomic(path, []byte(before.raw))
+	return err
 }
 
 func rollbackStaged(fs FileIO, applied []stagedSection, cause error) error {
@@ -201,8 +209,8 @@ func rollbackStaged(fs FileIO, applied []stagedSection, cause error) error {
 		if !st.changed {
 			continue
 		}
-		before := virtualFile{raw: st.beforeRaw, removed: st.created}
-		after := virtualFile{raw: st.afterRaw}
+		before := virtualFile{raw: st.beforeRaw, perm: st.perm, removed: st.created}
+		after := virtualFile{raw: st.afterRaw, perm: st.perm}
 		switch {
 		case st.movedOver != nil:
 			if !restore(st.canonical, before, virtualFile{removed: true}) {
@@ -230,7 +238,7 @@ func (st *stagedSection) checkNewFile(fs FileIO, vfs map[string]virtualFile) err
 		}
 		return fmt.Errorf("%w: %q (use [%s#%s] to edit)", ErrFileExists, st.displayPath, st.displayPath, FileHash(vf.raw))
 	}
-	raw, err := fs.ReadFile(st.canonical)
+	raw, _, err := fs.ReadFile(st.canonical)
 	switch {
 	case err == nil:
 		return fmt.Errorf("%w: %q (read it first and edit with [%s#%s])", ErrFileExists, st.displayPath, st.displayPath, FileHash(string(raw)))
@@ -253,7 +261,7 @@ func (st *stagedSection) readSource(fs FileIO, vfs map[string]virtualFile) (canS
 		st.beforeRaw = vf.raw
 		raw = []byte(vf.raw)
 	} else {
-		raw, err = fs.ReadFile(st.canonical)
+		raw, _, err = fs.ReadFile(st.canonical)
 		if err != nil {
 			return false, fmt.Errorf("reading %q: %w", st.displayPath, err)
 		}

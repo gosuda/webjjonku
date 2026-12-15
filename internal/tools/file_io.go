@@ -51,51 +51,52 @@ func readFileBounded(f *os.File, relPath string, maxBytes int64) ([]byte, error)
 }
 
 func readFileConfinedFor(m *workspace.Manager, chatID, target string, maxBytes int64) (workspace.ResolvedPath, []byte, error) {
+	resolved, data, _, err := readFileConfinedWithMode(m, chatID, target, maxBytes)
+	return resolved, data, err
+}
+
+func readFileConfinedWithMode(m *workspace.Manager, chatID, target string, maxBytes int64) (workspace.ResolvedPath, []byte, os.FileMode, error) {
 	if m == nil {
-		return workspace.ResolvedPath{}, nil, errors.New("workspace manager not initialized")
+		return workspace.ResolvedPath{}, nil, 0, errors.New("workspace manager not initialized")
 	}
 	resolved, err := m.ResolvePathFor(chatID, target)
 	if err != nil {
-		return workspace.ResolvedPath{}, nil, err
+		return workspace.ResolvedPath{}, nil, 0, err
 	}
 	if resolved.RelPath == "" || resolved.RelPath == "." {
-		return resolved, nil, fmt.Errorf("%q is a directory, not a regular file", target)
+		return resolved, nil, 0, fmt.Errorf("%q is a directory, not a regular file", target)
 	}
 
 	root, err := m.OpenRoot(resolved.Root)
 	if err != nil {
-		return resolved, nil, err
+		return resolved, nil, 0, err
 	}
 
 	// Lstat before Open prevents blocking on FIFOs and rejects non-regular targets up front.
 	linfo, err := root.Lstat(resolved.RelPath)
 	if err != nil {
-		return resolved, nil, err
+		return resolved, nil, 0, err
 	}
 	if err := checkRegularBounded(linfo, resolved.RelPath, maxBytes, " (special file or symlink rejected)"); err != nil {
-		return resolved, nil, err
+		return resolved, nil, 0, err
 	}
 
 	f, err := root.Open(resolved.RelPath)
 	if err != nil {
-		return resolved, nil, err
+		return resolved, nil, 0, err
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return resolved, nil, err
+		return resolved, nil, 0, err
 	}
 	if err := checkRegularBounded(info, resolved.RelPath, maxBytes, ""); err != nil {
-		return resolved, nil, err
+		return resolved, nil, 0, err
 	}
 
 	data, err := readFileBounded(f, resolved.RelPath, maxBytes)
-	if err != nil {
-		return resolved, nil, err
-	}
-
-	return resolved, data, nil
+	return resolved, data, info.Mode().Perm(), err
 }
 
 func openUniqueTempFile(root *os.Root, dir string, perm os.FileMode) (*os.File, string, error) {
@@ -117,59 +118,70 @@ func openUniqueTempFile(root *os.Root, dir string, perm os.FileMode) (*os.File, 
 	return nil, "", errors.New("failed to allocate unique temporary file")
 }
 
-func targetPerm(root *os.Root, relPath string, defaultPerm os.FileMode, preserveExistingPerm bool) (os.FileMode, error) {
-	perm := defaultPerm
-	if perm == 0 {
-		perm = 0o644
+func targetPerm(root *os.Root, relPath string, perm *os.FileMode) (*os.FileMode, error) {
+	info, err := root.Lstat(relPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return perm, nil
 	}
-	linfo, err := root.Lstat(relPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return perm, nil
-		}
-		return 0, err
+		return nil, err
 	}
-	if linfo.IsDir() {
-		return 0, fmt.Errorf("cannot overwrite directory %q", relPath)
+	if info.IsDir() {
+		return nil, fmt.Errorf("cannot overwrite directory %q", relPath)
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		return 0, fmt.Errorf("refusing to overwrite symlink %q", relPath)
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to overwrite symlink %q", relPath)
 	}
-	if !linfo.Mode().IsRegular() {
-		return 0, fmt.Errorf("cannot overwrite special file %q", relPath)
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("cannot overwrite special file %q", relPath)
 	}
-	if preserveExistingPerm && linfo.Mode().Perm() != 0 {
-		perm = linfo.Mode().Perm()
+	if perm == nil {
+		perm = new(info.Mode().Perm())
 	}
 	return perm, nil
 }
 
-// writeFileAtomicInRoot atomically writes data to relPath inside root using a same-directory temp file,
-// Sync, Close, and Rename. Existing regular files preserve permissions unless defaultPerm is forced.
-func writeFileAtomicInRoot(root *os.Root, relPath string, data []byte, defaultPerm os.FileMode, preserveExistingPerm bool) error {
+func writeTempFile(f *os.File, data []byte, perm *os.FileMode) (os.FileMode, error) {
+	if _, err := f.Write(data); err != nil {
+		return 0, err
+	}
+	if perm != nil {
+		if err := f.Chmod(perm.Perm()); err != nil {
+			return 0, err
+		}
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return info.Mode().Perm(), f.Sync()
+}
+
+func writeFileAtomicInRoot(root *os.Root, relPath string, data []byte, perm *os.FileMode) (os.FileMode, error) {
 	if relPath == "" || relPath == "." {
-		return errors.New("target path cannot be directory root")
+		return 0, errors.New("target path cannot be directory root")
 	}
 
 	dir := filepath.Dir(relPath)
 	if dir != "." && dir != "" {
 		if err := root.MkdirAll(dir, 0o755); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
-	perm, err := targetPerm(root, relPath, defaultPerm, preserveExistingPerm)
+	perm, err := targetPerm(root, relPath, perm)
 	if err != nil {
-		return err
+		return 0, err
 	}
-
-	tmpFile, tmpRel, err := openUniqueTempFile(root, dir, perm)
+	createPerm := os.FileMode(0o600)
+	if perm == nil {
+		createPerm = 0o644
+	}
+	tmpFile, tmpRel, err := openUniqueTempFile(root, dir, createPerm)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err = tmpFile.Write(data); err == nil {
-		err = tmpFile.Sync()
-	}
+	mode, err := writeTempFile(tmpFile, data, perm)
 	if closeErr := tmpFile.Close(); err == nil {
 		err = closeErr
 	}
@@ -179,7 +191,7 @@ func writeFileAtomicInRoot(root *os.Root, relPath string, data []byte, defaultPe
 	if err != nil {
 		_ = root.Remove(tmpRel)
 	}
-	return err
+	return mode, err
 }
 
 // saveSnapFramesAtomic writes PNG frames atomically (0600) into snapDir using a local *os.Root.
@@ -200,7 +212,7 @@ func saveSnapFramesAtomic(snapDir, prefix string, frames []snapcompact.Frame) ([
 	for i, frame := range frames {
 		idx := i + 1
 		name := fmt.Sprintf("%s-frame-%03d.png", prefix, idx)
-		if err := writeFileAtomicInRoot(root, name, frame.PNG, 0o600, false); err != nil {
+		if _, err := writeFileAtomicInRoot(root, name, frame.PNG, new(os.FileMode(0o600))); err != nil {
 			return saved, fmt.Errorf("write snap frame %s: %w", name, err)
 		}
 		saved = append(saved, name)

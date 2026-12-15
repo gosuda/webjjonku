@@ -80,63 +80,63 @@ func (f *confinedFileIO) ResolveCanonical(path string) (string, error) {
 	return resolved.AbsPath, nil
 }
 
-func (f *confinedFileIO) ReadFile(canonical string) ([]byte, error) {
+func (f *confinedFileIO) ReadFile(canonical string) ([]byte, os.FileMode, error) {
 	if f == nil {
-		return nil, errors.New("workspace manager not initialized")
+		return nil, 0, errors.New("workspace manager not initialized")
 	}
-	_, data, err := readFileConfinedFor(f.manager, f.chatID, canonical, 0)
-	return data, err
+	_, data, perm, err := readFileConfinedWithMode(f.manager, f.chatID, canonical, 0)
+	return data, perm, err
 }
 
-func (f *confinedFileIO) WriteFileAtomic(canonical string, data []byte) error {
+func (f *confinedFileIO) WriteFileAtomic(canonical string, data []byte, perm *os.FileMode) (os.FileMode, error) {
 	if f == nil || f.manager == nil {
-		return errors.New("workspace manager not initialized")
+		return 0, errors.New("workspace manager not initialized")
 	}
 	resolved, err := f.manager.ResolvePathFor(f.chatID, canonical)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := f.manager.CheckWriteAllowed(resolved.RelPath, f.allowShell); err != nil {
-		return err
+		return 0, err
 	}
 	f.recordPreMutation(resolved)
 	root, err := f.manager.OpenRoot(resolved.Root)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return writeFileAtomicInRoot(root, resolved.RelPath, data, 0o644, true)
+	return writeFileAtomicInRoot(root, resolved.RelPath, data, perm)
 }
 
-func (f *confinedFileIO) RemoveFile(canonical string) error {
+func (f *confinedFileIO) RemoveFile(canonical string) (os.FileMode, error) {
 	if f == nil || f.manager == nil {
-		return errors.New("workspace manager not initialized")
+		return 0, errors.New("workspace manager not initialized")
 	}
 	resolved, err := f.manager.ResolvePathFor(f.chatID, canonical)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if resolved.RelPath == "" || resolved.RelPath == "." {
-		return errors.New("cannot remove workspace root directory")
+		return 0, errors.New("cannot remove workspace root directory")
 	}
 	if err := f.manager.CheckWriteAllowed(resolved.RelPath, f.allowShell); err != nil {
-		return err
+		return 0, err
 	}
 	f.recordPreMutation(resolved)
 	root, err := f.manager.OpenRoot(resolved.Root)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	linfo, err := root.Lstat(resolved.RelPath)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if linfo.IsDir() {
-		return fmt.Errorf("cannot remove directory %q via file remove", resolved.RelPath)
+		return 0, fmt.Errorf("cannot remove directory %q via file remove", resolved.RelPath)
 	}
 	if !linfo.Mode().IsRegular() && linfo.Mode()&os.ModeSymlink == 0 {
-		return fmt.Errorf("cannot remove special file %q", resolved.RelPath)
+		return 0, fmt.Errorf("cannot remove special file %q", resolved.RelPath)
 	}
-	return root.Remove(resolved.RelPath)
+	return linfo.Mode().Perm(), root.Remove(resolved.RelPath)
 }
 
 func (f *confinedFileIO) RenameFile(oldCanonical, newCanonical string) error {
@@ -242,7 +242,7 @@ func prepareWriteContent(vault *secretshield.Vault, content string) (string, err
 }
 
 func writeBeforeState(fileIO *confinedFileIO, resolved workspace.ResolvedPath, expectedTag string) (writeBefore, *ToolOutcome) {
-	existing, readErr := fileIO.ReadFile(resolved.AbsPath)
+	existing, _, readErr := fileIO.ReadFile(resolved.AbsPath)
 	if readErr == nil {
 		beforeStr := string(existing)
 		before := writeBefore{tag: hashline.FileHash(beforeStr)}
@@ -374,7 +374,7 @@ func handleWriteFile(ctx context.Context, deps *Deps, rawArgs json.RawMessage) T
 		return *fail
 	}
 	recordWriteCheckpoint(ctx, deps, resolved)
-	if err := fileIO.WriteFileAtomic(resolved.AbsPath, []byte(writeContent)); err != nil {
+	if _, err := fileIO.WriteFileAtomic(resolved.AbsPath, []byte(writeContent), nil); err != nil {
 		return ToolOutcome{IsError: true, InternalFailure: isInternalFSError(ctx, err), Text: err.Error()}
 	}
 	return writeFileOutcome(ctx, deps, chatID, resolved, writeContent, before)
@@ -403,7 +403,7 @@ func (r *editRecorder) recordModified(p string) {
 		return
 	}
 	r.seen[resolved.AbsPath] = true
-	content, readErr := r.fileIO.ReadFile(resolved.AbsPath)
+	content, _, readErr := r.fileIO.ReadFile(resolved.AbsPath)
 	if readErr == nil {
 		r.files = append(r.files, ModifiedFile{
 			AbsPath: resolved.AbsPath,
