@@ -137,3 +137,48 @@ func checkGrepHeaderBudget(t *testing.T, item BatchItemResult, snap hashline.Sna
 		t.Errorf("budget %d: seen=%v, matches=%d, output=%q", budget, snap.SeenLines, meta.MatchCount, item.Output)
 	}
 }
+
+func TestBatchFilesOnlyDoesNotCountClippedNames(t *testing.T) {
+	t.Parallel()
+	runGrepBackends(t, func(t *testing.T, backend grepBackend) {
+		root, eng, edits, _ := setupTestEngine(t, WithForceGoGrep(!backend.wantRG))
+		a := writeTestFile(t, root, "a.go", "hit\nhit\n")
+		b := writeTestFile(t, root, "b"+strings.Repeat("界", 42)+".go", "hit\n")
+		item := func(pattern string) BatchItem {
+			return BatchItem{Kind: "grep", Grep: &GrepRequest{Pattern: pattern, Path: ".", FilesOnly: true}}
+		}
+		res, err := eng.BatchRead(t.Context(), BatchReadRequest{MaxBytes: 200, Requests: []BatchItem{item("hit"), item("hi")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Items) != 2 {
+			t.Fatalf("expected two items, got %d: %s", len(res.Items), res.Output)
+		}
+		for i := range res.Items {
+			item := &res.Items[i]
+			if !item.Truncated {
+				t.Errorf("item %d: expected truncation: %q", i, item.Output)
+			}
+			if item.GrepMeta == nil {
+				t.Errorf("item %d: missing grep metadata: %+v", i, item)
+				continue
+			}
+			if !item.GrepMeta.Truncated {
+				t.Errorf("item %d: grep metadata did not report truncation: %+v", i, item.GrepMeta)
+			}
+			if item.GrepMeta.UsedRipgrep != backend.wantRG {
+				t.Errorf("item %d: unexpected grep backend: %+v", i, item.GrepMeta)
+			}
+			if item.Output == "" || !strings.Contains(item.Output, "a.go") || strings.Contains(item.Output, "界") {
+				t.Errorf("item %d: expected a.go without clipped name: %q", i, item.Output)
+			}
+			checkFilesOnlyCounts(t, *item.GrepMeta, a)
+		}
+		if _, ok := edits.Latest(a); ok {
+			t.Error("batch seeded a.go from files-only grep")
+		}
+		if _, ok := edits.Latest(b); ok {
+			t.Error("batch seeded clipped file from files-only grep")
+		}
+	})
+}
