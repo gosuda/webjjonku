@@ -67,17 +67,44 @@ func (p *Pool) applyFileEdits(root string, c *client, byPath map[string][]TextEd
 	}
 	for i, edit := range staged {
 		if err := writeFileAtomicInRoot(osRoot, edit.rel, edit.before, edit.after, edit.perm); err != nil {
-			return restoreFileEdits(osRoot, staged[:i], fmt.Errorf("write %s: %w", edit.display, err))
+			return finishFileEdits(osRoot, c, staged[:i+1], fmt.Errorf("write %s: %w", edit.display, err))
 		}
 	}
-	applied := make([]string, len(staged))
-	for i, edit := range staged {
-		if c != nil {
-			_, _, _ = c.syncDocument(edit.target, c.spec.LanguageID(edit.target), edit.after, true)
+	return finishFileEdits(osRoot, c, staged, nil)
+}
+
+func finishFileEdits(root *os.Root, c *client, attempted []stagedEdit, writeErr error) ([]string, error) {
+	var applied []string
+	if writeErr == nil {
+		applied = make([]string, len(attempted))
+		for i, edit := range attempted {
+			applied[i] = edit.display
 		}
-		applied[i] = edit.display
+	} else {
+		failed := attempted[len(attempted)-1]
+		applied, writeErr = restoreFileEdits(root, attempted[:len(attempted)-1], writeErr)
+		if c != nil && (len(applied) != 0 || !failed.matchesOriginal(root)) {
+			return applied, errors.Join(writeErr, c.Close())
+		}
 	}
-	return applied, nil
+	if c == nil {
+		return applied, writeErr
+	}
+	for _, edit := range attempted {
+		text := edit.after
+		if writeErr != nil {
+			text = edit.before
+		}
+		if _, _, err := c.syncDocument(edit.target, c.spec.LanguageID(edit.target), text, writeErr == nil); err != nil {
+			return applied, errors.Join(writeErr, fmt.Errorf("synchronize %s: %w", edit.display, err), c.Close())
+		}
+	}
+	return applied, writeErr
+}
+
+func (edit stagedEdit) matchesOriginal(root *os.Root) bool {
+	raw, _, err := readEditTarget(root, edit.rel)
+	return err == nil && string(raw) == edit.before
 }
 
 func (p *Pool) stageFileEdits(root *os.Root, byPath map[string][]TextEdit) ([]stagedEdit, error) {
