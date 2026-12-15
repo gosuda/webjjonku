@@ -96,7 +96,6 @@ func (s *SessionStore) GuardFor(chatID string) *loopguard.Guard {
 	return s.touchLocked(chatID).guard
 }
 
-// TouchAndHydrate records chat activity and loads the persisted root on a workspace cache miss.
 func (s *SessionStore) TouchAndHydrate(chatID string, ws *workspace.Manager) {
 	if s == nil || !chatctx.IsExplicitID(chatID) {
 		return
@@ -112,8 +111,11 @@ func (s *SessionStore) TouchAndHydrate(chatID string, ws *workspace.Manager) {
 	pm := s.pathMutex(lockPath)
 	pm.Lock()
 	defer pm.Unlock()
-	if !ws.TouchChatRoot(chatID) {
-		ws.RestoreActiveRootFor(chatID, loadPersistedRoot(filePath))
+	if ws.TouchChatRoot(chatID) {
+		return
+	}
+	if root, ok := loadPersistedRoot(filePath); ok {
+		ws.RestoreActiveRootFor(chatID, root)
 	}
 }
 
@@ -216,16 +218,16 @@ func (s *SessionStore) sessionPaths(chatID string) (dir, filePath, lockPath stri
 	return dir, filepath.Join(dir, stem+".json"), filepath.Join(dir, stem+".lock")
 }
 
-func loadPersistedRoot(filePath string) string {
+func loadPersistedRoot(filePath string) (string, bool) {
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
-		return ""
+		return "", errors.Is(err, os.ErrNotExist)
 	}
 	var rec persistedChatSession
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return ""
+		return "", false
 	}
-	return rec.ActiveRoot
+	return rec.ActiveRoot, true
 }
 
 func (s *SessionStore) savePersisted(chatID string, rec persistedChatSession) error {

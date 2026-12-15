@@ -4,9 +4,52 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
+
+func TestTouchChatRootRefreshesCachedDefault(t *testing.T) {
+	t.Parallel()
+	mgr, err := NewManager([]string{t.TempDir()}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close() }()
+	const chat = "c_000000000000"
+	mgr.RestoreActiveRootFor(chat, "")
+	for i := range MaxChatSessions - 1 {
+		mgr.RestoreActiveRootFor("c_"+strconv.Itoa(100000000000+i), "")
+	}
+	if !mgr.TouchChatRoot(chat) {
+		t.Fatal("a chat with no persisted selection should cache the default")
+	}
+	mgr.RestoreActiveRootFor("c_000000000001", "")
+	if !mgr.TouchChatRoot(chat) || mgr.TouchChatRoot("c_100000000000") {
+		t.Fatal("cache overflow should evict the oldest untouched chat")
+	}
+}
+
+func TestRestoreActiveRootForKeepsNewerLiveSelection(t *testing.T) {
+	t.Parallel()
+	mgr, err := NewManager([]string{t.TempDir(), t.TempDir()}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close() }()
+	const chat = "c_000000000001"
+	roots := mgr.Roots()
+	if _, err := mgr.SetActiveRootFor(t.Context(), chat, roots[1], false); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range []bool{true, false} {
+		mgr.RestoreActiveRootFor(chat, roots[0])
+		if got := mgr.ActiveRootFor(chat); got != roots[1] || mgr.WorkspaceChangedFor(chat) != changed {
+			t.Fatalf("late restore: root = %q, changed=%v; want %q, changed=%v", got, mgr.WorkspaceChangedFor(chat), roots[1], changed)
+		}
+		mgr.AckWorkspaceChangedFor(chat)
+	}
+}
 
 func TestGeneratedMountIDDoesNotReplaceLiveMount(t *testing.T) {
 	t.Parallel()
