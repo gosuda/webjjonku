@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -107,15 +108,11 @@ func (k serverKey) preferredForWorkspace(other serverKey, root string) bool {
 	return k.root < other.root
 }
 
-type startCall struct {
-	done chan struct{}
-}
-
 // Pool manages lazy language server instances, post-edit diagnostics, and LSP queries.
 type Pool struct {
 	mu       sync.RWMutex // guards clients, starting, closed
 	clients  map[serverKey]*client
-	starting map[serverKey]*startCall
+	starting map[serverKey]chan struct{}
 	closed   bool
 
 	specs          []ServerSpec
@@ -132,7 +129,7 @@ type Pool struct {
 func NewPool(opts ...Option) *Pool {
 	p := &Pool{
 		clients:     make(map[serverKey]*client),
-		starting:    make(map[serverKey]*startCall),
+		starting:    make(map[serverKey]chan struct{}),
 		specs:       DefaultServerSpecs(),
 		ledger:      NewDiagnosticsLedger(),
 		diagTimeout: defaultDiagnosticTimeout,
@@ -285,25 +282,8 @@ func (p *Pool) PostEditDiagnostics(ctx context.Context, root, absPath, content s
 	if abs, err := filepath.Abs(absPath); err == nil {
 		cleanPath = filepath.Clean(abs)
 	}
-	relPath := relativeDisplayPath(root, cleanPath)
-
-	var goDiags []Diagnostic
-	if strings.EqualFold(filepath.Ext(cleanPath), ".go") {
-		goDiags = ParseGoDiagnostics(cleanPath, relPath, content)
-	}
-
-	var lspDiags []Diagnostic
-	c, langID := p.getOrStartForFile(ctx, root, cleanPath)
-	if c != nil {
-		uri, beforeSeq, err := c.syncDocument(cleanPath, langID, content, true)
-		if err == nil {
-			lspDiags = c.waitDiagnostics(ctx, cleanPath, uri, beforeSeq, p.diagTimeout, p.diagSettle)
-		}
-	}
-
-	merged := MergeDiagnostics(goDiags, lspDiags, relPath)
-	fresh := p.ledger.Filter(cleanPath, relPath, merged)
-	return fresh, nil
+	snapshot := p.collectDiagnostics(ctx, root, cleanPath, content)
+	return p.ledger.Filter(cleanPath, snapshot.relPath, snapshot.merged), nil
 }
 
 // Execute runs one of the 9 supported LSP actions:
@@ -371,46 +351,72 @@ func (p *Pool) Execute(ctx context.Context, root string, req Request) (Response,
 	}
 }
 
-func (p *Pool) execDiagnostics(ctx context.Context, root, absPath, content string, req Request) (Response, error) {
-	if absPath == "" {
-		return Response{}, errors.New("path is required for diagnostics")
-	}
-	relPath := relativeDisplayPath(root, absPath)
+type diagnosticSnapshot struct {
+	relPath, serverName string
+	merged              []Diagnostic
+	degraded            bool
+}
 
-	var goDiags []Diagnostic
+func (p *Pool) collectDiagnostics(ctx context.Context, root, absPath, content string) diagnosticSnapshot {
+	relPath := relativeDisplayPath(root, absPath)
+	var goDiags, lspDiags []Diagnostic
 	if strings.EqualFold(filepath.Ext(absPath), ".go") {
 		goDiags = ParseGoDiagnostics(absPath, relPath, content)
 	}
-
-	c, langID := p.getOrStartForFile(ctx, root, absPath)
-	var lspDiags []Diagnostic
 	serverName := ""
-	degraded := false
-	if c != nil {
+	degraded := true
+	if c, langID := p.getOrStartForFile(ctx, root, absPath); c != nil {
 		serverName = c.spec.Name
 		uri, beforeSeq, err := c.syncDocument(absPath, langID, content, true)
 		if err == nil {
 			lspDiags = c.waitDiagnostics(ctx, absPath, uri, beforeSeq, p.diagTimeout, p.diagSettle)
-		} else {
-			degraded = true
+			degraded = false
 		}
-	} else {
-		degraded = true
 	}
+	return diagnosticSnapshot{
+		relPath:    relPath,
+		serverName: serverName,
+		merged:     MergeDiagnostics(goDiags, lspDiags, relPath),
+		degraded:   degraded && len(goDiags) == 0,
+	}
+}
 
-	merged := MergeDiagnostics(goDiags, lspDiags, relPath)
+func (p *Pool) execDiagnostics(ctx context.Context, root, absPath, content string, req Request) (Response, error) {
+	if absPath == "" {
+		return Response{}, errors.New("path is required for diagnostics")
+	}
+	snapshot := p.collectDiagnostics(ctx, root, absPath, content)
+	merged := snapshot.merged
 	if req.Limit > 0 && len(merged) > req.Limit {
 		merged = merged[:req.Limit]
 	}
-
-	text := formatDiagnosticsText(merged, relPath, serverName, degraded)
 	return Response{
 		Action:      "diagnostics",
-		Server:      serverName,
-		Text:        text,
+		Server:      snapshot.serverName,
+		Text:        formatDiagnosticsText(merged, snapshot.relPath, snapshot.serverName, snapshot.degraded),
 		Diagnostics: merged,
-		Degraded:    degraded && len(goDiags) == 0,
+		Degraded:    snapshot.degraded,
 	}, nil
+}
+
+func (p *Pool) syncForRequest(ctx context.Context, root, absPath, content string) (*client, string) {
+	c, langID := p.getOrStartForFile(ctx, root, absPath)
+	if c == nil {
+		return nil, ""
+	}
+	uri, _, err := c.syncDocument(absPath, langID, content, false)
+	if err != nil {
+		return nil, ""
+	}
+	return c, uri
+}
+
+func (p *Pool) query(ctx context.Context, c *client, method string, params any) (json.RawMessage, error) {
+	callCtx, cancel := context.WithTimeout(ctx, p.reqTimeout)
+	defer cancel()
+	var raw json.RawMessage
+	err := c.conn.Call(callCtx, method, params, &raw)
+	return raw, err
 }
 
 func (p *Pool) execLocations(ctx context.Context, root, absPath, content string, req Request, method, action string) (Response, error) {
@@ -418,12 +424,8 @@ func (p *Pool) execLocations(ctx context.Context, root, absPath, content string,
 	if err != nil {
 		return Response{}, err
 	}
-	c, langID := p.getOrStartForFile(ctx, root, absPath)
+	c, uri := p.syncForRequest(ctx, root, absPath, content)
 	if c == nil {
-		return degradedResponse(action, absPath, root), nil
-	}
-	uri, _, err := c.syncDocument(absPath, langID, content, false)
-	if err != nil {
 		return degradedResponse(action, absPath, root), nil
 	}
 
@@ -435,11 +437,9 @@ func (p *Pool) execLocations(ctx context.Context, root, absPath, content string,
 		params["context"] = map[string]any{"includeDeclaration": true}
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, p.reqTimeout)
-	defer cancel()
-	var raw json.RawMessage
-	if callErr := c.conn.Call(callCtx, method, params, &raw); callErr != nil {
-		return Response{}, fmt.Errorf("lsp %s: %w", action, callErr)
+	raw, err := p.query(ctx, c, method, params)
+	if err != nil {
+		return Response{}, fmt.Errorf("lsp %s: %w", action, err)
 	}
 
 	locs := decodeLocations(raw, root)
@@ -459,23 +459,17 @@ func (p *Pool) execHover(ctx context.Context, root, absPath, content string, req
 	if err != nil {
 		return Response{}, err
 	}
-	c, langID := p.getOrStartForFile(ctx, root, absPath)
+	c, uri := p.syncForRequest(ctx, root, absPath, content)
 	if c == nil {
 		return degradedResponse("hover", absPath, root), nil
 	}
-	uri, _, err := c.syncDocument(absPath, langID, content, false)
-	if err != nil {
-		return degradedResponse("hover", absPath, root), nil
-	}
 
-	callCtx, cancel := context.WithTimeout(ctx, p.reqTimeout)
-	defer cancel()
-	var raw json.RawMessage
-	if callErr := c.conn.Call(callCtx, "textDocument/hover", map[string]any{
+	raw, err := p.query(ctx, c, "textDocument/hover", map[string]any{
 		"textDocument": map[string]any{"uri": uri},
 		"position":     pos,
-	}, &raw); callErr != nil {
-		return Response{}, fmt.Errorf("lsp hover: %w", callErr)
+	})
+	if err != nil {
+		return Response{}, fmt.Errorf("lsp hover: %w", err)
 	}
 
 	hoverText := decodeHover(raw)
@@ -492,61 +486,40 @@ func (p *Pool) execHover(ctx context.Context, root, absPath, content string, req
 }
 
 func (p *Pool) execSymbols(ctx context.Context, root, absPath, content string, req Request) (Response, error) {
+	var c *client
+	var syms []SymbolInfo
 	if absPath != "" {
-		c, langID := p.getOrStartForFile(ctx, root, absPath)
+		var uri string
+		c, uri = p.syncForRequest(ctx, root, absPath, content)
 		if c == nil {
 			return degradedResponse("symbols", absPath, root), nil
 		}
-		uri, _, err := c.syncDocument(absPath, langID, content, false)
-		if err != nil {
-			return degradedResponse("symbols", absPath, root), nil
-		}
-
-		callCtx, cancel := context.WithTimeout(ctx, p.reqTimeout)
-		defer cancel()
-		var raw json.RawMessage
-		if callErr := c.conn.Call(callCtx, "textDocument/documentSymbol", map[string]any{
+		raw, err := p.query(ctx, c, "textDocument/documentSymbol", map[string]any{
 			"textDocument": map[string]any{"uri": uri},
-		}, &raw); callErr != nil {
-			return Response{}, fmt.Errorf("lsp document symbols: %w", callErr)
+		})
+		if err != nil {
+			return Response{}, fmt.Errorf("lsp document symbols: %w", err)
 		}
-
-		syms := decodeDocumentSymbols(raw, absPath, root)
-		if req.Limit > 0 && len(syms) > req.Limit {
-			syms = syms[:req.Limit]
+		syms = decodeDocumentSymbols(raw, absPath, root)
+	} else {
+		query := strings.TrimSpace(req.Query)
+		if query == "" {
+			return Response{}, errors.New("path or query is required for symbols")
 		}
-		return Response{
-			Action:  "symbols",
-			Server:  c.spec.Name,
-			Text:    formatSymbolsText(syms),
-			Symbols: syms,
-		}, nil
+		c = p.getOrStartForWorkspace(ctx, root)
+		if c == nil {
+			return Response{
+				Action:   "symbols",
+				Degraded: true,
+				Text:     "No language server available for workspace symbol search.",
+			}, nil
+		}
+		raw, err := p.query(ctx, c, "workspace/symbol", map[string]any{"query": query})
+		if err != nil {
+			return Response{}, fmt.Errorf("lsp workspace symbols: %w", err)
+		}
+		syms = decodeWorkspaceSymbols(raw, root)
 	}
-
-	query := strings.TrimSpace(req.Query)
-	if query == "" {
-		return Response{}, errors.New("path or query is required for symbols")
-	}
-
-	c := p.getOrStartForWorkspace(ctx, root)
-	if c == nil {
-		return Response{
-			Action:   "symbols",
-			Degraded: true,
-			Text:     "No language server available for workspace symbol search.",
-		}, nil
-	}
-
-	callCtx, cancel := context.WithTimeout(ctx, p.reqTimeout)
-	defer cancel()
-	var raw json.RawMessage
-	if callErr := c.conn.Call(callCtx, "workspace/symbol", map[string]any{
-		"query": query,
-	}, &raw); callErr != nil {
-		return Response{}, fmt.Errorf("lsp workspace symbols: %w", callErr)
-	}
-
-	syms := decodeWorkspaceSymbols(raw, root)
 	if req.Limit > 0 && len(syms) > req.Limit {
 		syms = syms[:req.Limit]
 	}
@@ -567,12 +540,8 @@ func (p *Pool) execRename(ctx context.Context, root, absPath, content string, re
 	if err != nil {
 		return Response{}, err
 	}
-	c, langID := p.getOrStartForFile(ctx, root, absPath)
+	c, uri := p.syncForRequest(ctx, root, absPath, content)
 	if c == nil {
-		return degradedResponse("rename", absPath, root), nil
-	}
-	uri, _, err := c.syncDocument(absPath, langID, content, false)
-	if err != nil {
 		return degradedResponse("rename", absPath, root), nil
 	}
 
@@ -620,12 +589,8 @@ func (p *Pool) execCodeActions(ctx context.Context, root, absPath, content strin
 	if err != nil {
 		return Response{}, err
 	}
-	c, langID := p.getOrStartForFile(ctx, root, absPath)
+	c, uri := p.syncForRequest(ctx, root, absPath, content)
 	if c == nil {
-		return degradedResponse("code_actions", absPath, root), nil
-	}
-	uri, _, err := c.syncDocument(absPath, langID, content, false)
-	if err != nil {
 		return degradedResponse("code_actions", absPath, root), nil
 	}
 
@@ -766,17 +731,17 @@ func (p *Pool) getOrStart(ctx context.Context, spec ServerSpec, projectRoot stri
 			}
 			delete(p.clients, key)
 		}
-		if inflight, ok := p.starting[key]; ok {
+		if done, ok := p.starting[key]; ok {
 			p.mu.Unlock()
 			select {
-			case <-inflight.done:
+			case <-done:
 				continue
 			case <-ctx.Done():
 				return nil
 			}
 		}
-		call := &startCall{done: make(chan struct{})}
-		p.starting[key] = call
+		done := make(chan struct{})
+		p.starting[key] = done
 		p.mu.Unlock()
 
 		bin, args, found := resolveSpecBinary(spec, p.lookPath)
@@ -794,7 +759,7 @@ func (p *Pool) getOrStart(ctx context.Context, spec ServerSpec, projectRoot stri
 
 		p.mu.Lock()
 		delete(p.starting, key)
-		close(call.done)
+		close(done)
 		if started != nil {
 			if p.closed {
 				p.mu.Unlock()
@@ -1112,9 +1077,9 @@ func flattenWorkspaceEdit(edit *WorkspaceEdit) (map[string][]TextEdit, error) {
 }
 
 type stagedEdit struct {
-	rel, display  string
-	before, after string
-	perm          os.FileMode
+	target, rel, display string
+	before, after        string
+	perm                 os.FileMode
 }
 
 func (p *Pool) applyFileEdits(root string, c *client, byPath map[string][]TextEdit) ([]string, error) {
@@ -1131,7 +1096,7 @@ func (p *Pool) applyFileEdits(root string, c *client, byPath map[string][]TextEd
 	}
 	defer func() { _ = osRoot.Close() }()
 
-	staged, paths, err := p.stageFileEdits(osRoot, byPath)
+	staged, err := p.stageFileEdits(osRoot, byPath)
 	if err != nil {
 		return nil, err
 	}
@@ -1140,48 +1105,40 @@ func (p *Pool) applyFileEdits(root string, c *client, byPath map[string][]TextEd
 			return restoreFileEdits(osRoot, staged[:i], fmt.Errorf("write %s: %w", edit.display, err))
 		}
 	}
-	for i, target := range paths {
+	applied := make([]string, len(staged))
+	for i, edit := range staged {
 		if c != nil {
-			_, _, _ = c.syncDocument(target, c.spec.LanguageID(target), staged[i].after, true)
+			_, _, _ = c.syncDocument(edit.target, c.spec.LanguageID(edit.target), edit.after, true)
 		}
-		paths[i] = staged[i].display
+		applied[i] = edit.display
 	}
-	return paths, nil
+	return applied, nil
 }
 
-func (p *Pool) stageFileEdits(root *os.Root, byPath map[string][]TextEdit) ([]stagedEdit, []string, error) {
-	paths := make([]string, 0, len(byPath))
+func (p *Pool) stageFileEdits(root *os.Root, byPath map[string][]TextEdit) ([]stagedEdit, error) {
+	staged := make([]stagedEdit, 0, len(byPath))
 	for target := range byPath {
-		paths = append(paths, target)
+		staged = append(staged, stagedEdit{target: target})
 	}
-	sort.Strings(paths)
-
-	staged := make([]stagedEdit, len(paths))
-	for i, target := range paths {
-		edit, err := p.prepareFileEdit(root, target, byPath[target])
+	slices.SortFunc(staged, func(a, b stagedEdit) int { return strings.Compare(a.target, b.target) })
+	for i := range staged {
+		edit := &staged[i]
+		rel, display, err := p.resolveEditTarget(root.Name(), edit.target)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		staged[i] = edit
+		raw, perm, err := readEditTarget(root, rel)
+		if err != nil {
+			return nil, err
+		}
+		edit.rel, edit.display = rel, display
+		edit.before, edit.perm = string(raw), perm
+		edit.after, err = applyTextEdits(edit.before, byPath[edit.target])
+		if err != nil {
+			return nil, fmt.Errorf("apply edits to %s: %w", edit.target, err)
+		}
 	}
-	return staged, paths, nil
-}
-
-func (p *Pool) prepareFileEdit(root *os.Root, target string, edits []TextEdit) (stagedEdit, error) {
-	rel, display, err := p.resolveEditTarget(root.Name(), target)
-	if err != nil {
-		return stagedEdit{}, err
-	}
-	raw, perm, err := readEditTarget(root, rel)
-	if err != nil {
-		return stagedEdit{}, err
-	}
-	before := string(raw)
-	after, err := applyTextEdits(before, edits)
-	if err != nil {
-		return stagedEdit{}, fmt.Errorf("apply edits to %s: %w", target, err)
-	}
-	return stagedEdit{rel: rel, display: display, before: before, after: after, perm: perm}, nil
+	return staged, nil
 }
 
 func (p *Pool) resolveEditTarget(root, target string) (string, string, error) {
