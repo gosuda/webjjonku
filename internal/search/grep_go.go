@@ -228,35 +228,28 @@ type grepMatchPos struct {
 
 func grepBytesRE2(file grepFileHits, data []byte, re *regexp.Regexp, query *grepQuery) *grepFileHits {
 	lines := splitNormalizedLines(string(data))
-	if len(lines) == 0 {
-		return nil
+	var matches []grepMatchPos
+	for i, line := range lines {
+		loc := re.FindStringIndex(line)
+		if loc == nil {
+			continue
+		}
+		if query.filesOnly {
+			file.lines = []grepLine{{
+				lineNum:      i + 1,
+				text:         line,
+				isMatch:      true,
+				matchByteCol: loc[0],
+			}}
+			return &file
+		}
+		matches = append(matches, grepMatchPos{idx: i, col: loc[0]})
 	}
-	matches := findGrepMatches(lines, re)
 	if len(matches) == 0 {
 		return nil
 	}
-	if query.filesOnly {
-		m := matches[0]
-		file.lines = []grepLine{{
-			lineNum:      m.idx + 1,
-			text:         lines[m.idx],
-			isMatch:      true,
-			matchByteCol: m.col,
-		}}
-		return &file
-	}
 	file.lines = buildGrepContextLines(lines, matches, query.ctxLines)
 	return &file
-}
-
-func findGrepMatches(lines []string, re *regexp.Regexp) []grepMatchPos {
-	var matches []grepMatchPos
-	for i, line := range lines {
-		if loc := re.FindStringIndex(line); loc != nil {
-			matches = append(matches, grepMatchPos{idx: i, col: loc[0]})
-		}
-	}
-	return matches
 }
 
 func buildGrepContextLines(lines []string, matches []grepMatchPos, ctxLines int) []grepLine {
