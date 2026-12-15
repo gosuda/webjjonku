@@ -701,13 +701,16 @@ func TestLSPToolEndToEnd(t *testing.T) {
 	if diagOut.IsError {
 		t.Fatalf("lsp diagnostics failed: %s", diagOut.Text)
 	}
-	if !strings.Contains(diagOut.Text, "bad.go") {
-		t.Errorf("expected lsp diagnostics output to mention bad.go, got: %s", diagOut.Text)
+	if !strings.Contains(diagOut.Text, "bad.go:2:") || !strings.Contains(diagOut.Text, "[error]") {
+		t.Errorf("missing line 2 syntax error from the Go parser: %s", diagOut.Text)
 	}
 
 	// Path outside workspace rejected
+	if err := os.WriteFile(filepath.Join(h.base, "outside.go"), []byte("package outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	escOut := h.call("lsp", map[string]any{"action": "diagnostics", "path": "../outside.go"})
-	if !escOut.IsError {
+	if !escOut.IsError || !strings.Contains(escOut.Text, workspace.ErrOutsideWorkspace.Error()) {
 		t.Errorf("expected lsp to reject path outside workspace")
 	}
 
