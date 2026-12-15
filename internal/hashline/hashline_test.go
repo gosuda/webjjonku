@@ -850,6 +850,75 @@ func TestApplyRollbackPreservesLaterEditsAndReportsFailures(t *testing.T) {
 	}
 }
 
+func TestApplyRollbackKeepsMovedCopyOnSourceFailure(t *testing.T) {
+	t.Parallel()
+
+	const original = "original\n"
+	for _, tc := range []struct {
+		name    string
+		initial map[string]string
+		prefix  string
+	}{
+		{name: "overwritten", initial: map[string]string{"to": "replaced\n"}},
+		{name: "absent"},
+		{name: "earlier creation with identical bytes", prefix: "[to#NEW]\nPUT >$:\n+original\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fs := newMemFileIO(tc.initial)
+			fs.set("from", original)
+			writeErr := errors.New("sibling write failed")
+			restoreErr := errors.New("source restore failed")
+			fs.failWriteOn["/sibling"] = writeErr
+			io := renameHookIO{fs, func(from, to string) error {
+				fs.failWriteOn[from] = restoreErr
+				return fs.RenameFile(from, to)
+			}}
+			patch := tc.prefix + "[from#" + FileHash(original) + "]\nMV to\n[sibling#NEW]\nPUT >$:\n+new\n"
+			_, err := NewEditStore().Apply(t.Context(), patch, io)
+			if !errors.Is(err, writeErr) || !errors.Is(err, restoreErr) || !strings.Contains(err.Error(), "/to") {
+				t.Fatalf("expected write and rollback failures with recovery path /to, got %v", err)
+			}
+			if _, ok := fs.get("from"); ok {
+				t.Error("source unexpectedly restored despite failed write")
+			}
+			if got, ok := fs.get("to"); !ok || got != original {
+				t.Errorf("lost moved copy: %q, exists=%t", got, ok)
+			}
+		})
+	}
+}
+
+func TestApplyRollbackPreservesExternalMoveEdits(t *testing.T) {
+	t.Parallel()
+
+	const original = "original\n"
+	for _, changed := range []string{"from", "to"} {
+		fs := newMemFileIO(map[string]string{"from": original, "to": "replaced\n"})
+		writeErr := errors.New("sibling write failed")
+		fs.failWriteOn["/sibling"] = writeErr
+		io := renameHookIO{fs, func(from, to string) error {
+			if err := fs.RenameFile(from, to); err != nil {
+				return err
+			}
+			fs.set(changed, "external\n")
+			return nil
+		}}
+		patch := "[from#" + FileHash(original) + "]\nMV to\n[sibling#NEW]\nPUT >$:\n+new\n"
+		_, err := NewEditStore().Apply(t.Context(), patch, io)
+		if !errors.Is(err, writeErr) || !strings.Contains(err.Error(), "/"+changed) {
+			t.Fatalf("expected sibling failure and conflict on %s, got %v", changed, err)
+		}
+		want := map[string]string{"from": original, "to": original}
+		want[changed] = "external\n"
+		for path, content := range want {
+			if got, _ := fs.get(path); got != content {
+				t.Errorf("after external edit to %s, %s contains %q, want %q", changed, path, got, content)
+			}
+		}
+	}
+}
+
 func TestApplyRejectsInteriorInsertionsButKeepsRangeBoundaries(t *testing.T) {
 	t.Parallel()
 
@@ -876,6 +945,33 @@ func TestApplyRejectsInteriorInsertionsButKeepsRangeBoundaries(t *testing.T) {
 	}
 	if got, _ := fs.get("file.txt"); got != "a\nbefore\nreplacement\nafter\ne\n" {
 		t.Errorf("boundary inserts misplaced: %q", got)
+	}
+}
+
+func TestApplyChecksResolvedBlocksWithoutReorderingPastes(t *testing.T) {
+	t.Parallel()
+
+	const original = "# First\nbody\n# Second\ntail\n"
+	header := "[notes.md#" + FileHash(original) + "]\n"
+	fs := newMemFileIO(map[string]string{"notes.md": original})
+	for _, ops := range []string{
+		"PUT 2:\n+inner\nPUT 1*:\n+outer\n",
+		"PUT 1*:\n+outer\nPUT <1:\n+before\nPUT <2:\n+inside\n",
+	} {
+		if _, err := NewEditStore().Apply(t.Context(), header+ops, fs); err == nil {
+			t.Errorf("accepted conflicting block operations: %q", ops)
+		}
+		if got, _ := fs.get("notes.md"); got != original {
+			t.Fatalf("conflicting operations changed the file: %q", got)
+		}
+	}
+
+	patch := header + "CUT 3* @tail\nPUT 1*:\n+replacement\nPUT <1 @tail\nPUT <1:\n+before\nPUT <3:\n+after\n"
+	if _, err := NewEditStore().Apply(t.Context(), patch, fs); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := fs.get("notes.md"); got != "# Second\ntail\nbefore\nreplacement\nafter\n" {
+		t.Errorf("misplaced block boundary or reordered paste: %q", got)
 	}
 }
 

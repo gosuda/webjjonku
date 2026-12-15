@@ -556,27 +556,36 @@ func readPatchFile(fs FileIO, path string) (virtualFile, error) {
 	return virtualFile{raw: string(raw)}, nil
 }
 
+func restorePatchFile(fs FileIO, path string, before, after virtualFile) error {
+	if before == after {
+		return nil
+	}
+	current, err := readPatchFile(fs, path)
+	if err != nil {
+		return err
+	}
+	if current != after {
+		return errors.New("path changed after patch operation; refusing to overwrite")
+	}
+	if before.removed {
+		return fs.RemoveFile(path)
+	}
+	return fs.WriteFileAtomic(path, []byte(before.raw))
+}
+
 func rollbackStaged(fs FileIO, applied []stagedSection, cause error) error {
 	blocked := make(map[string]bool)
-	restore := func(path string, before, after virtualFile) {
-		if blocked[path] || before == after {
-			return
+	failures := []error{cause}
+	restore := func(path string, before, after virtualFile) bool {
+		if blocked[path] {
+			return false
 		}
-		current, err := readPatchFile(fs, path)
-		if err == nil {
-			switch {
-			case current != after:
-				err = errors.New("path changed after patch operation; refusing to overwrite")
-			case before.removed:
-				err = fs.RemoveFile(path)
-			default:
-				err = fs.WriteFileAtomic(path, []byte(before.raw))
-			}
-		}
-		if err != nil {
+		if err := restorePatchFile(fs, path, before, after); err != nil {
 			blocked[path] = true
-			cause = errors.Join(cause, fmt.Errorf("rollback %q: %w", path, err))
+			failures = append(failures, fmt.Errorf("rollback %q: %w", path, err))
+			return false
 		}
+		return true
 	}
 
 	for i := len(applied) - 1; i >= 0; i-- {
@@ -584,16 +593,26 @@ func rollbackStaged(fs FileIO, applied []stagedSection, cause error) error {
 		if !st.changed {
 			continue
 		}
+		before := virtualFile{raw: st.beforeRaw, removed: st.created}
 		after := virtualFile{raw: st.afterRaw}
-		if st.movedOver != nil {
+		switch {
+		case st.movedOver != nil:
+			if !restore(st.canonical, before, virtualFile{removed: true}) {
+				blocked[st.moveDest] = true
+				failures = append(failures, fmt.Errorf("rollback %q: leaving MV destination %q untouched for recovery", st.canonical, st.moveDest))
+				continue
+			}
 			restore(st.moveDest, *st.movedOver, after)
+		case st.removed:
+			restore(st.canonical, before, virtualFile{removed: true})
+		default:
+			restore(st.canonical, before, after)
 		}
-		if st.removed || st.movedOver != nil {
-			after = virtualFile{removed: true}
-		}
-		restore(st.canonical, virtualFile{raw: st.beforeRaw, removed: st.created}, after)
 	}
-	return cause
+	if len(failures) == 1 {
+		return cause
+	}
+	return errors.Join(failures...)
 }
 
 func updateVFS(vfs map[string]virtualFile, canonical, moveDest, afterRaw string, removed bool) {
@@ -620,68 +639,79 @@ func effectiveTrailingNL(tf textFormat, afterLines []string) bool {
 }
 
 func resolveSectionOps(canonical string, lines []string, ops []Operation) ([]resolvedOp, error) {
-	resolved := make([]resolvedOp, 0, len(ops))
-	for _, op := range ops {
-		r := resolvedOp{op: op, start: op.Start, end: op.End}
+	resolved := make([]resolvedOp, len(ops))
+	var spans []*resolvedOp
+	for i := range ops {
+		op := &ops[i]
+		r := &resolved[i]
+		*r = resolvedOp{op: *op, start: op.Start, end: op.End}
+		var err error
 		switch op.Kind {
 		case OpPutBlock, OpCutBlock, OpPasteBlock, OpPutAfterBlock, OpPasteAfterBlock:
-			endLine, err := ResolveBlock(canonical, lines, op.Start)
-			if err != nil {
-				return nil, err
-			}
-			r.start = op.Start
-			r.end = endLine
+			r.end, err = ResolveBlock(canonical, lines, op.Start)
 			r.hasRange = op.Kind != OpPutAfterBlock && op.Kind != OpPasteAfterBlock
-		case OpPutRange, OpCutRange, OpPasteRange:
-			if op.Start < 1 || op.End > len(lines) {
-				return nil, fmt.Errorf("line %d: range %d.=%d out of bounds (file has %d lines)", op.LineNo, op.Start, op.End, len(lines))
-			}
-			r.hasRange = true
-		case OpPutBefore, OpPasteBefore:
-			if op.Start > 1 && op.Start > len(lines)+1 {
-				return nil, fmt.Errorf("line %d: insert before line %d out of bounds (file has %d lines)", op.LineNo, op.Start, len(lines))
-			}
-		case OpPutAfter, OpPasteAfter:
-			if op.Start < 1 || op.Start > len(lines) {
-				return nil, fmt.Errorf("line %d: insert after line %d out of bounds (file has %d lines)", op.LineNo, op.Start, len(lines))
-			}
+		default:
+			err = r.resolveLineTarget(len(lines))
 		}
-		resolved = append(resolved, r)
+		if err != nil {
+			return nil, err
+		}
+		if r.hasRange || op.Kind == OpPutBefore || op.Kind == OpPasteBefore {
+			spans = append(spans, r)
+		}
 	}
+	if err := checkResolvedSpans(spans); err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
 
-	// Verify no overlapping ranges after block resolution (exact duplicate PUT ranges already coalesced in parser).
-	type span struct {
-		start, end int
-		lineNo     int
+func (r *resolvedOp) resolveLineTarget(lineCount int) error {
+	op := &r.op
+	switch op.Kind {
+	case OpPutRange, OpCutRange, OpPasteRange:
+		if op.Start < 1 || op.End > lineCount {
+			return fmt.Errorf("line %d: range %d.=%d out of bounds (file has %d lines)", op.LineNo, op.Start, op.End, lineCount)
+		}
+		r.hasRange = true
+	case OpPutBefore, OpPasteBefore:
+		if op.Start > lineCount+1 {
+			return fmt.Errorf("line %d: insert before line %d out of bounds (file has %d lines)", op.LineNo, op.Start, lineCount)
+		}
+	case OpPutAfter, OpPasteAfter:
+		if op.Start < 1 || op.Start > lineCount {
+			return fmt.Errorf("line %d: insert after line %d out of bounds (file has %d lines)", op.LineNo, op.Start, lineCount)
+		}
 	}
-	var spans []span
-	for _, r := range resolved {
+	return nil
+}
+
+func checkResolvedSpans(spans []*resolvedOp) error {
+	slices.SortFunc(spans, func(a, b *resolvedOp) int {
+		return a.start - b.start
+	})
+	var prev *resolvedOp
+	for _, r := range spans {
 		if !r.hasRange {
-			continue
-		}
-		for _, prev := range spans {
-			if r.start <= prev.end && prev.start <= r.end {
-				return nil, fmt.Errorf("line %d: resolved range %d.=%d overlaps with %d.=%d", r.op.LineNo, r.start, r.end, prev.start, prev.end)
-			}
-		}
-		spans = append(spans, span{start: r.start, end: r.end, lineNo: r.op.LineNo})
-	}
-	for _, r := range resolved {
-		if r.op.Kind != OpPutBefore && r.op.Kind != OpPasteBefore {
-			continue
-		}
-		for _, span := range spans {
-			if span.start < r.start && r.start <= span.end {
-				return nil, &ParseError{
+			if prev != nil && prev.start < r.start && r.start <= prev.end {
+				return &ParseError{
 					Line: r.op.LineNo,
 					Code: "OVERLAPPING_RANGE",
 					Message: fmt.Sprintf("PUT <%d overlaps range %d.=%d on line %d; use PUT <%d or PUT >%d instead",
-						r.start, span.start, span.end, span.lineNo, span.start, span.end),
+						r.start, prev.start, prev.end, prev.op.LineNo, prev.start, prev.end),
 				}
 			}
+			continue
 		}
+		if prev != nil && r.start <= prev.end {
+			if r.op.LineNo < prev.op.LineNo {
+				r, prev = prev, r
+			}
+			return fmt.Errorf("line %d: resolved range %d.=%d overlaps with %d.=%d", r.op.LineNo, r.start, r.end, prev.start, prev.end)
+		}
+		prev = r
 	}
-	return resolved, nil
+	return nil
 }
 
 // executeResolvedOps runs clipboard operations in authored textual order and
