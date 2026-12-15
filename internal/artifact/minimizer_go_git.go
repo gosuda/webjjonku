@@ -5,12 +5,11 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
-
-// --- 1. go test ---
 
 type goTestJSONEvent struct {
 	Action  string `json:"Action"`
@@ -19,151 +18,153 @@ type goTestJSONEvent struct {
 	Output  string `json:"Output"`
 }
 
-func minimizeGoTest(exitCode int, stripped string) (string, bool) {
-	rawLines := splitLinesPreserve(stripped)
-	if len(rawLines) == 0 {
-		return "", false
+func parseGoTestEvent(line string) *goTestJSONEvent {
+	if !strings.HasPrefix(line, "{") || !strings.HasSuffix(line, "}") {
+		return nil
 	}
-
-	// Opportunistically decode `go test -json` events.
-	var decodedLines []string
-	var jsonEvents []goTestJSONEvent
-	jsonDetected := false
-	for _, line := range rawLines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
-			var ev goTestJSONEvent
-			if err := json.Unmarshal([]byte(trimmed), &ev); err == nil && ev.Action != "" {
-				jsonDetected = true
-				jsonEvents = append(jsonEvents, ev)
-				if ev.Output != "" {
-					for _, ol := range splitLinesPreserve(ev.Output) {
-						decodedLines = append(decodedLines, ol)
-					}
-				}
-				continue
-			}
-		}
-		decodedLines = append(decodedLines, line)
+	var ev goTestJSONEvent
+	if err := json.Unmarshal([]byte(line), &ev); err != nil || ev.Action == "" {
+		return nil
 	}
-
-	// Benchmark bypass: preserve benchmark output via head_tail(140, 80).
-	for _, line := range decodedLines {
-		if strings.HasPrefix(strings.TrimSpace(line), "Benchmark") {
-			capped := headTailLines(decodedLines, 140, 80)
-			return strings.Join(capped, "\n") + "\n", true
-		}
-	}
-
-	if exitCode == 0 {
-		okPkgs := 0
-		noTestPkgs := 0
-		skippedTests := 0
-
-		if jsonDetected {
-			seenPkg := make(map[string]string)
-			for _, ev := range jsonEvents {
-				if ev.Test == "" && ev.Package != "" {
-					switch ev.Action {
-					case "pass":
-						seenPkg[ev.Package] = "ok"
-					case "skip":
-						if seenPkg[ev.Package] == "" {
-							seenPkg[ev.Package] = "notest"
-						}
-					}
-				} else if ev.Test != "" && ev.Action == "skip" {
-					skippedTests++
-				}
-			}
-			for _, st := range seenPkg {
-				if st == "ok" {
-					okPkgs++
-				} else if st == "notest" {
-					noTestPkgs++
-				}
-			}
-		} else {
-			for _, line := range decodedLines {
-				trimmed := strings.TrimSpace(line)
-				switch {
-				case strings.HasPrefix(line, "ok\t") || strings.HasPrefix(line, "ok  "):
-					okPkgs++
-				case strings.HasPrefix(line, "?\t") || strings.HasPrefix(line, "?   "):
-					noTestPkgs++
-				case strings.Contains(strings.ToLower(trimmed), "--- skip"):
-					skippedTests++
-				}
-			}
-		}
-
-		if okPkgs == 0 && noTestPkgs == 0 && skippedTests == 0 {
-			return "", false
-		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "go test: %d packages ok", okPkgs)
-		if noTestPkgs > 0 {
-			fmt.Fprintf(&b, ", %d no tests", noTestPkgs)
-		}
-		if skippedTests > 0 {
-			fmt.Fprintf(&b, ", %d tests skipped", skippedTests)
-		}
-		b.WriteByte('\n')
-		return b.String(), true
-	}
-
-	// exitCode != 0: extract failures, panics, locations (+1 following line), errors, package summaries.
-	var kept []string
-	keepNext := false
-	for _, line := range decodedLines {
-		trimmed := strings.TrimSpace(line)
-		lower := strings.ToLower(trimmed)
-
-		isLoc := strings.Contains(trimmed, ".go:")
-		isKeep := strings.HasPrefix(trimmed, "FAIL") ||
-			strings.HasPrefix(trimmed, "--- FAIL") ||
-			strings.HasPrefix(trimmed, "panic:") ||
-			strings.HasPrefix(trimmed, "goroutine ") ||
-			strings.HasPrefix(trimmed, "# ") ||
-			strings.HasPrefix(line, "ok\t") ||
-			strings.HasPrefix(line, "?\t") ||
-			isLoc ||
-			strings.Contains(lower, "error:") ||
-			strings.Contains(lower, "fatal") ||
-			strings.Contains(lower, "failed") ||
-			strings.Contains(lower, "expected") ||
-			strings.Contains(lower, "actual") ||
-			(strings.Contains(lower, "got") && strings.Contains(lower, "want")) ||
-			strings.Contains(lower, "assert") ||
-			strings.Contains(lower, "timeout") ||
-			strings.Contains(lower, "signal") ||
-			strings.Contains(lower, "data race") ||
-			strings.Contains(lower, "race detected")
-
-		if isKeep {
-			kept = append(kept, line)
-			keepNext = isLoc
-			continue
-		}
-		if keepNext {
-			if trimmed != "" {
-				kept = append(kept, line)
-			}
-			keepNext = false
-		}
-	}
-
-	if len(kept) == 0 {
-		capped := headTailLines(decodedLines, 140, 80)
-		return strings.Join(capped, "\n") + "\n", true
-	}
-
-	deduped := dedupConsecutiveLines(kept)
-	capped := headTailLines(deduped, 140, 80)
-	return strings.Join(capped, "\n") + "\n", true
+	return &ev
 }
 
-// --- 2. golangci-lint ---
+func minimizeGoTest(exitCode int, lines []string) string {
+	var decodedLines []string
+	passed := make(map[string]bool)
+	var okPkgs, skippedTests int
+	var jsonDetected, benchmark bool
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		ev := parseGoTestEvent(trimmed)
+		if ev == nil {
+			benchmark = benchmark || strings.HasPrefix(trimmed, "Benchmark")
+			if jsonDetected {
+				decodedLines = append(decodedLines, line)
+			}
+			continue
+		}
+		if !jsonDetected {
+			decodedLines = lines[:i:i]
+			jsonDetected = true
+		}
+		for output := range strings.Lines(ev.Output) {
+			benchmark = benchmark || strings.HasPrefix(strings.TrimSpace(output), "Benchmark")
+			decodedLines = append(decodedLines, strings.TrimSuffix(output, "\n"))
+		}
+		if exitCode != 0 || benchmark {
+			continue
+		}
+		if ev.Test != "" {
+			if ev.Action == "skip" {
+				skippedTests++
+			}
+		} else if ev.Package != "" && !passed[ev.Package] {
+			switch ev.Action {
+			case "pass":
+				passed[ev.Package] = true
+				okPkgs++
+			case "skip":
+				passed[ev.Package] = false
+			}
+		}
+	}
+	if !jsonDetected {
+		decodedLines = lines
+	}
+	if benchmark {
+		return headTailLines(decodedLines, 140, 80)
+	}
+	if exitCode != 0 {
+		return goTestFailureOutput(decodedLines)
+	}
+
+	noTestPkgs := len(passed) - okPkgs
+	if !jsonDetected {
+		for _, line := range lines {
+			switch {
+			case strings.HasPrefix(line, "ok\t") || strings.HasPrefix(line, "ok  "):
+				okPkgs++
+			case strings.HasPrefix(line, "?\t") || strings.HasPrefix(line, "?   "):
+				noTestPkgs++
+			case strings.Contains(strings.ToLower(strings.TrimSpace(line)), "--- skip"):
+				skippedTests++
+			}
+		}
+	}
+	if okPkgs == 0 && noTestPkgs == 0 && skippedTests == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "go test: %d packages ok", okPkgs)
+	if noTestPkgs > 0 {
+		fmt.Fprintf(&b, ", %d no tests", noTestPkgs)
+	}
+	if skippedTests > 0 {
+		fmt.Fprintf(&b, ", %d tests skipped", skippedTests)
+	}
+	b.WriteByte('\n')
+	return b.String()
+}
+
+type goFailureLineKind int
+
+const (
+	goLineOther goFailureLineKind = iota
+	goLineLocation
+	goLineKept
+)
+
+var goFailurePrefixes = []string{"FAIL", "--- FAIL", "panic:", "goroutine ", "# "}
+
+var goFailureKeywords = []string{"error:", "fatal", "failed", "expected", "actual", "assert", "timeout", "signal", "data race", "race detected"}
+
+func hasAnyPrefix(s string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnySubstring(s string, substrs ...string) bool {
+	for _, substr := range substrs {
+		if strings.Contains(s, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyGoFailureLine(line string) goFailureLineKind {
+	trimmed := strings.TrimSpace(line)
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(trimmed, ".go:") {
+		return goLineLocation
+	}
+	if hasAnyPrefix(trimmed, goFailurePrefixes...) || hasAnyPrefix(line, "ok\t", "?\t") || hasAnySubstring(lower, goFailureKeywords...) || (strings.Contains(lower, "got") && strings.Contains(lower, "want")) {
+		return goLineKept
+	}
+	return goLineOther
+}
+
+func goTestFailureOutput(lines []string) string {
+	kept := lines[:0]
+	keepNext := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		kind := classifyGoFailureLine(line)
+		if kind != goLineOther || (keepNext && trimmed != "") {
+			kept = append(kept, line)
+		}
+		keepNext = kind == goLineLocation
+	}
+	if len(kept) > 0 {
+		lines = dedupConsecutiveLines(kept)
+	}
+	return headTailLines(lines, 140, 80)
+}
 
 type golangciJSONReport struct {
 	Issues []struct {
@@ -179,33 +180,30 @@ type golangciJSONReport struct {
 
 var reGolangciLine = regexp.MustCompile(`^([^\s:][^:]*):(\d+)(?::(\d+))?:\s*(.+)$`)
 
-func minimizeGolangciLint(stripped string) (string, bool) {
-	trimmedAll := strings.TrimSpace(stripped)
-	if strings.HasPrefix(trimmedAll, "{") {
-		var rep golangciJSONReport
-		if err := json.Unmarshal([]byte(trimmedAll), &rep); err == nil && rep.Issues != nil {
-			const maxJSONIssues = 40
-			var out []string
-			out = append(out, fmt.Sprintf("golangci-lint: %d issues", len(rep.Issues)))
-			limit := min(len(rep.Issues), maxJSONIssues)
-			for i := range limit {
-				iss := rep.Issues[i]
-				out = append(out, fmt.Sprintf("%s:%d:%d: %s (%s)",
-					iss.Pos.Filename, iss.Pos.Line, iss.Pos.Column, iss.Text, iss.FromLinter))
-			}
-			if len(rep.Issues) > maxJSONIssues {
-				out = append(out, fmt.Sprintf("[...%d issues elided...]", len(rep.Issues)-maxJSONIssues))
-			}
-			return strings.Join(out, "\n") + "\n", true
-		}
+func minimizeGolangciJSON(trimmed string) string {
+	var rep golangciJSONReport
+	if err := json.Unmarshal([]byte(trimmed), &rep); err != nil || rep.Issues == nil {
+		return ""
 	}
+	const maxJSONIssues = 40
+	var out strings.Builder
+	fmt.Fprintf(&out, "golangci-lint: %d issues\n", len(rep.Issues))
+	for _, iss := range rep.Issues[:min(len(rep.Issues), maxJSONIssues)] {
+		fmt.Fprintf(&out, "%s:%d:%d: %s (%s)\n",
+			iss.Pos.Filename, iss.Pos.Line, iss.Pos.Column, iss.Text, iss.FromLinter)
+	}
+	if len(rep.Issues) > maxJSONIssues {
+		fmt.Fprintf(&out, "[...%d issues elided...]\n", len(rep.Issues)-maxJSONIssues)
+	}
+	return out.String()
+}
 
-	rawLines := splitLinesPreserve(stripped)
+func minimizeGolangciLint(lines []string) string {
 	byFile := make(map[string][]string)
 	var fileOrder []string
 	var other []string
 
-	for _, line := range rawLines {
+	for _, line := range lines {
 		t := strings.TrimSpace(line)
 		if t == "" {
 			continue
@@ -225,7 +223,7 @@ func minimizeGolangciLint(stripped string) (string, bool) {
 	}
 
 	if len(fileOrder) == 0 && len(other) == 0 {
-		return "", false
+		return ""
 	}
 
 	const maxPerFile = 24
@@ -240,77 +238,76 @@ func minimizeGolangciLint(stripped string) (string, bool) {
 		}
 	}
 	out = append(out, other...)
-	out = headTailLines(out, 160, 80)
-	return strings.Join(out, "\n") + "\n", true
+	return headTailLines(out, 160, 80)
 }
 
-// --- 3. git status ---
+type gitStatusSummary struct {
+	state, branch, divergence, stash       string
+	staged, unstaged, untracked, conflicts int
+	total                                  int
+	paths                                  []string
+}
 
-func minimizeGitStatus(args []string, stripped string, rawBytes int) (string, bool) {
-	if hasFlag(args, "--porcelain", "-z", "--null") || hasFlagPrefix(args, "--porcelain=") {
-		return "", false
+func (s *gitStatusSummary) addPath(pos int, prefix, line string) {
+	const maxPaths = 30
+	s.total++
+	if pos >= maxPaths {
+		return
 	}
-	if (hasFlag(args, "-s", "--short")) && rawBytes <= InlineMaxBytes {
-		return "", false
+	if len(s.paths) == maxPaths {
+		s.paths = s.paths[:maxPaths-1]
 	}
+	s.paths = slices.Insert(s.paths, pos, prefix+line)
+}
 
-	lines := splitLinesPreserve(stripped)
-	if len(lines) == 0 {
-		return "", false
-	}
-
-	// Short format > 16 KiB condensation.
-	if hasFlag(args, "-s", "--short") {
-		var branch string
-		var staged, unstaged, untracked, conflicts int
-		var paths []string
-		for _, line := range lines {
-			if after, ok := strings.CutPrefix(line, "## "); ok {
-				branch = after
-				continue
-			}
-			if len(line) < 3 {
-				continue
-			}
-			x, y := line[0], line[1]
-			switch {
-			case x == '?' && y == '?':
-				untracked++
-			case x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D'):
-				conflicts++
-			default:
-				if x != ' ' && x != '?' {
-					staged++
-				}
-				if y != ' ' && y != '?' {
-					unstaged++
-				}
-			}
-			paths = append(paths, line)
-		}
-		return formatGitStatusSummary("", branch, "", "", staged, unstaged, untracked, conflicts, paths), true
-	}
-
-	// Standard long `git status`.
-	const (
-		secHeader    = 0
-		secStaged    = 1
-		secUnstaged  = 2
-		secUnmerged  = 3
-		secUntracked = 4
-	)
-	section := secHeader
-	var stateLine, branchLine, divLine, stashLine string
-	var stagedPaths, unstagedPaths, untrackedPaths, conflictPaths []string
-
+func minimizeShortGitStatus(lines []string) string {
+	var status gitStatusSummary
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		if after, ok := strings.CutPrefix(line, "## "); ok {
+			status.branch = after
 			continue
 		}
-		lower := strings.ToLower(trimmed)
-
+		if len(line) < 3 {
+			continue
+		}
+		x, y := line[0], line[1]
 		switch {
+		case x == '?' && y == '?':
+			status.untracked++
+		case isShortGitConflict(x, y):
+			status.conflicts++
+		default:
+			if x != ' ' && x != '?' {
+				status.staged++
+			}
+			if y != ' ' && y != '?' {
+				status.unstaged++
+			}
+		}
+		status.addPath(status.total, "", line)
+	}
+	return status.format()
+}
+
+func isShortGitConflict(x, y byte) bool {
+	return x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D')
+}
+
+func minimizeGitStatus(lines []string) string {
+	var status gitStatusSummary
+	const (
+		secHeader = iota
+		secStaged
+		secUnstaged
+		secUnmerged
+		secUntracked
+	)
+	section := secHeader
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case trimmed == "", strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")"):
+			continue
 		case strings.HasPrefix(trimmed, "Changes to be committed:"):
 			section = secStaged
 			continue
@@ -325,62 +322,47 @@ func minimizeGitStatus(args []string, stripped string, rawBytes int) (string, bo
 			continue
 		}
 
-		// Skip parenthesized hint lines.
-		if strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")") {
-			continue
-		}
-
 		if section == secHeader {
+			lower := strings.ToLower(trimmed)
 			switch {
 			case strings.HasPrefix(trimmed, "On branch ") || strings.HasPrefix(trimmed, "HEAD detached"):
-				branchLine = trimmed
+				status.branch = trimmed
 			case strings.HasPrefix(trimmed, "Your branch is ") || strings.HasPrefix(trimmed, "Your branch and "):
-				divLine = trimmed
+				status.divergence = trimmed
 			case strings.Contains(lower, "stash"):
-				stashLine = trimmed
-			case isGitOperationState(lower):
-				if stateLine == "" {
-					stateLine = trimmed
-				}
+				status.stash = trimmed
+			case status.state == "" && isGitOperationState(lower):
+				status.state = trimmed
 			}
 			continue
 		}
 
-		// State detection ONLY outside untracked section.
-		if section != secUntracked && stateLine == "" && isGitOperationState(lower) {
-			stateLine = trimmed
+		if section != secUntracked && status.state == "" && isGitOperationState(strings.ToLower(trimmed)) {
+			status.state = trimmed
 			continue
 		}
-
-		if strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "        ") {
-			switch section {
-			case secStaged:
-				stagedPaths = append(stagedPaths, "S "+trimmed)
-			case secUnstaged:
-				unstagedPaths = append(unstagedPaths, "M "+trimmed)
-			case secUnmerged:
-				conflictPaths = append(conflictPaths, "U "+trimmed)
-			case secUntracked:
-				untrackedPaths = append(untrackedPaths, "? "+trimmed)
-			}
+		if !strings.HasPrefix(line, "\t") && !strings.HasPrefix(line, "        ") {
+			continue
+		}
+		switch section {
+		case secUnmerged:
+			status.addPath(status.conflicts, "U ", trimmed)
+			status.conflicts++
+		case secStaged:
+			status.addPath(status.conflicts+status.staged, "S ", trimmed)
+			status.staged++
+		case secUnstaged:
+			status.addPath(status.conflicts+status.staged+status.unstaged, "M ", trimmed)
+			status.unstaged++
+		case secUntracked:
+			status.addPath(status.total, "? ", trimmed)
+			status.untracked++
 		}
 	}
-
-	if branchLine == "" && stateLine == "" && len(stagedPaths) == 0 && len(unstagedPaths) == 0 && len(untrackedPaths) == 0 && len(conflictPaths) == 0 {
-		return "", false
+	if status.branch == "" && status.state == "" && status.total == 0 {
+		return ""
 	}
-
-	var allPaths []string
-	allPaths = append(allPaths, conflictPaths...)
-	allPaths = append(allPaths, stagedPaths...)
-	allPaths = append(allPaths, unstagedPaths...)
-	allPaths = append(allPaths, untrackedPaths...)
-
-	return formatGitStatusSummary(
-		stateLine, branchLine, divLine, stashLine,
-		len(stagedPaths), len(unstagedPaths), len(untrackedPaths), len(conflictPaths),
-		allPaths,
-	), true
+	return status.format()
 }
 
 func isGitOperationState(lower string) bool {
@@ -390,40 +372,30 @@ func isGitOperationState(lower string) bool {
 		strings.Contains(lower, "currently reverting") ||
 		strings.Contains(lower, "bisecting") ||
 		strings.Contains(lower, "am session") ||
-		strings.Contains(lower, "unmerged paths") ||
-		strings.Contains(lower, "you have unmerged paths")
+		strings.Contains(lower, "unmerged paths")
 }
 
-func formatGitStatusSummary(stateLine, branchLine, divLine, stashLine string, staged, unstaged, untracked, conflicts int, paths []string) string {
+func (s *gitStatusSummary) format() string {
 	var out []string
-	if stateLine != "" {
-		out = append(out, "state: "+stateLine)
+	if s.state != "" {
+		out = append(out, "state: "+s.state)
 	}
-	if branchLine != "" {
-		out = append(out, branchLine)
+	for _, line := range []string{s.branch, s.divergence, s.stash} {
+		if line != "" {
+			out = append(out, line)
+		}
 	}
-	if divLine != "" {
-		out = append(out, divLine)
-	}
-	if stashLine != "" {
-		out = append(out, stashLine)
-	}
-	counts := fmt.Sprintf("staged: %d, unstaged: %d, untracked: %d", staged, unstaged, untracked)
-	if conflicts > 0 {
-		counts += fmt.Sprintf(", conflicts: %d", conflicts)
+	counts := fmt.Sprintf("staged: %d, unstaged: %d, untracked: %d", s.staged, s.unstaged, s.untracked)
+	if s.conflicts > 0 {
+		counts += fmt.Sprintf(", conflicts: %d", s.conflicts)
 	}
 	out = append(out, counts)
-
-	const maxPaths = 30
-	limit := min(len(paths), maxPaths)
-	out = append(out, paths[:limit]...)
-	if len(paths) > maxPaths {
-		out = append(out, fmt.Sprintf("[...%d paths elided...]", len(paths)-maxPaths))
+	out = append(out, s.paths...)
+	if omitted := s.total - len(s.paths); omitted > 0 {
+		out = append(out, fmt.Sprintf("[...%d paths elided...]", omitted))
 	}
 	return strings.Join(out, "\n") + "\n"
 }
-
-// --- 4. git diff ---
 
 var reHunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
@@ -434,178 +406,158 @@ type diffHunk struct {
 }
 
 type diffFile struct {
-	path   string
-	adds   int
-	dels   int
-	hunks  []diffHunk
-	isLock bool
+	path           string
+	adds, dels     int
+	hunks          []diffHunk
+	totalHunks     int
+	oldRem, newRem int
 }
 
-func minimizeGitDiff(args []string, stripped string, rawBytes int) (string, bool) {
-	if hasFlag(args, "--word-diff", "--color-words", "--summary") ||
-		hasFlagPrefix(args, "--word-diff=", "--color-words=") {
-		return "", false
+func (f *diffFile) consumeHunkLine(line string, hunk *diffHunk) bool {
+	if f.oldRem <= 0 && f.newRem <= 0 {
+		return false
 	}
-	// Whole patches <= 16 KiB pass through untouched.
-	if rawBytes <= InlineMaxBytes {
-		return "", false
+	switch {
+	case strings.HasPrefix(line, `\`):
+		return true
+	case strings.HasPrefix(line, "-"):
+		f.oldRem--
+		f.dels++
+	case strings.HasPrefix(line, "+"):
+		f.newRem--
+		f.adds++
+	case line == "", strings.HasPrefix(line, " "):
+		if f.oldRem > 0 {
+			f.oldRem--
+		}
+		if f.newRem > 0 {
+			f.newRem--
+		}
+		return true
+	default:
+		f.oldRem, f.newRem = 0, 0
+		return false
 	}
+	if hunk != nil {
+		hunk.total++
+		if len(hunk.changes) < 6 {
+			hunk.changes = append(hunk.changes, truncateLineChars(line, 180))
+		}
+	}
+	return true
+}
 
-	lines := splitLinesPreserve(stripped)
-	if len(lines) == 0 {
-		return "", false
-	}
+const maxChangeFiles = 12
 
+type diffSummary struct {
+	files, adds, dels int
+	changeFiles       int
+	stats, changes    []string
+}
+
+func (s *diffSummary) add(f *diffFile) {
+	s.files++
+	s.adds += f.adds
+	s.dels += f.dels
+	if s.files <= 20 {
+		s.stats = append(s.stats, fmt.Sprintf("%s | %d +%d -%d", f.path, f.adds+f.dels, f.adds, f.dels))
+	}
+	if isLockOrGeneratedPath(f.path) {
+		return
+	}
+	s.changeFiles++
+	if s.changeFiles > maxChangeFiles {
+		return
+	}
+	s.changes = append(s.changes, fmt.Sprintf("diff %s (+%d -%d)", f.path, f.adds, f.dels))
+	for _, h := range f.hunks {
+		s.changes = append(s.changes, h.header)
+		s.changes = append(s.changes, h.changes...)
+		if omitted := h.total - len(h.changes); omitted > 0 {
+			s.changes = append(s.changes, fmt.Sprintf("[...%d changed lines elided...]", omitted))
+		}
+	}
+	if omitted := f.totalHunks - len(f.hunks); omitted > 0 {
+		s.changes = append(s.changes, fmt.Sprintf("[...%d hunks elided...]", omitted))
+	}
+}
+
+func minimizeGitDiffNames(lines []string) string {
+	var out []string
+	total := 0
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		total++
+		if total <= 20 {
+			out = append(out, line)
+		}
+	}
+	if total == len(out) {
+		return ""
+	}
+	out = append(out, fmt.Sprintf("[...%d entries elided...]", total-len(out)))
+	return strings.Join(out, "\n") + "\n"
+}
+
+func minimizeGitDiff(args, lines []string) string {
 	if hasFlag(args, "--name-only", "--name-status", "--numstat") {
-		var nonEmpty []string
-		for _, line := range lines {
-			if strings.TrimSpace(line) != "" {
-				nonEmpty = append(nonEmpty, line)
-			}
-		}
-		if len(nonEmpty) <= 20 {
-			return "", false
-		}
-		out := append([]string{}, nonEmpty[:20]...)
-		out = append(out, fmt.Sprintf("[...%d entries elided...]", len(nonEmpty)-20))
-		return strings.Join(out, "\n") + "\n", true
+		return minimizeGitDiffNames(lines)
 	}
 
 	// Parse unified diff tracking @@ -a,b +c,d @@ hunk line counters so
 	// removed "--" or added "++" payload lines are never mistaken for headers.
-	var files []*diffFile
-	var curFile *diffFile
-	var curHunk *diffHunk
-	oldRem := 0
-	newRem := 0
-
+	var summary diffSummary
+	var file *diffFile
+	var hunk *diffHunk
 	for _, line := range lines {
-		inHunk := oldRem > 0 || newRem > 0
-		if inHunk {
-			if strings.HasPrefix(line, `\`) {
-				continue
-			}
-			if strings.HasPrefix(line, "-") {
-				oldRem--
-				if curFile != nil {
-					curFile.dels++
-					if curHunk != nil {
-						curHunk.total++
-						if len(curHunk.changes) < 6 {
-							curHunk.changes = append(curHunk.changes, truncateLineChars(line, 180))
-						}
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(line, "+") {
-				newRem--
-				if curFile != nil {
-					curFile.adds++
-					if curHunk != nil {
-						curHunk.total++
-						if len(curHunk.changes) < 6 {
-							curHunk.changes = append(curHunk.changes, truncateLineChars(line, 180))
-						}
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(line, " ") || line == "" {
-				if oldRem > 0 {
-					oldRem--
-				}
-				if newRem > 0 {
-					newRem--
-				}
-				continue
-			}
-			// Unexpected header line terminates hunk cleanly.
-			oldRem = 0
-			newRem = 0
-			curHunk = nil
+		if file != nil && file.consumeHunkLine(line, hunk) {
+			continue
 		}
 
 		if strings.HasPrefix(line, "diff --git ") {
-			p := extractDiffGitPath(line)
-			curFile = &diffFile{path: p, isLock: isLockOrGeneratedPath(p)}
-			files = append(files, curFile)
-			curHunk = nil
+			if file != nil {
+				summary.add(file)
+			}
+			file = &diffFile{path: extractDiffGitPath(line)}
+			hunk = nil
 			continue
 		}
-		if curFile != nil && strings.HasPrefix(line, "+++ b/") {
-			curFile.path = strings.TrimPrefix(line, "+++ b/")
-			curFile.isLock = isLockOrGeneratedPath(curFile.path)
+		if after, ok := strings.CutPrefix(line, "+++ b/"); file != nil && ok {
+			file.path = after
 			continue
 		}
 		if m := reHunkHeader.FindStringSubmatch(line); m != nil {
-			if curFile == nil {
-				curFile = &diffFile{path: "patch"}
-				files = append(files, curFile)
+			if file == nil {
+				file = &diffFile{path: "patch"}
 			}
-			oldRem = parseHunkCount(m[2])
-			newRem = parseHunkCount(m[4])
-			curFile.hunks = append(curFile.hunks, diffHunk{header: line})
-			curHunk = &curFile.hunks[len(curFile.hunks)-1]
-			continue
+			file.oldRem = parseHunkCount(m[2])
+			file.newRem = parseHunkCount(m[4])
+			file.totalHunks++
+			hunk = nil
+			if summary.changeFiles < maxChangeFiles && file.totalHunks <= 8 {
+				file.hunks = append(file.hunks, diffHunk{header: line})
+				hunk = &file.hunks[len(file.hunks)-1]
+			}
 		}
 	}
-
-	if len(files) == 0 {
-		capped := headTailLines(lines, 100, 60)
-		return strings.Join(capped, "\n") + "\n", true
+	if file == nil {
+		return headTailLines(lines, 100, 60)
 	}
+	summary.add(file)
 
-	var out []string
-	totalAdds, totalDels := 0, 0
-	for _, f := range files {
-		totalAdds += f.adds
-		totalDels += f.dels
+	out := summary.stats
+	if omitted := summary.files - len(out); omitted > 0 {
+		out = append(out, fmt.Sprintf("[...%d files elided...]", omitted))
 	}
-
-	// Top 20 file stat summary.
-	statCap := min(len(files), 20)
-	for i := range statCap {
-		f := files[i]
-		out = append(out, fmt.Sprintf("%s | %d +%d -%d", f.path, f.adds+f.dels, f.adds, f.dels))
-	}
-	if len(files) > 20 {
-		out = append(out, fmt.Sprintf("[...%d files elided...]", len(files)-20))
-	}
-	out = append(out, fmt.Sprintf("%d files changed, +%d -%d", len(files), totalAdds, totalDels))
-
-	// Top 12 files x 8 hunks x 6 changed lines.
+	out = append(out, fmt.Sprintf("%d files changed, +%d -%d", summary.files, summary.adds, summary.dels))
 	out = append(out, "--- Changes ---")
-	shownFiles := 0
-	elidedFiles := 0
-	for _, f := range files {
-		if f.isLock {
-			continue
-		}
-		if shownFiles >= 12 {
-			elidedFiles++
-			continue
-		}
-		shownFiles++
-		out = append(out, fmt.Sprintf("diff %s (+%d -%d)", f.path, f.adds, f.dels))
-		hunkCap := min(len(f.hunks), 8)
-		for hi := range hunkCap {
-			h := f.hunks[hi]
-			out = append(out, h.header)
-			out = append(out, h.changes...)
-			if h.total > len(h.changes) {
-				out = append(out, fmt.Sprintf("[...%d changed lines elided...]", h.total-len(h.changes)))
-			}
-		}
-		if len(f.hunks) > 8 {
-			out = append(out, fmt.Sprintf("[...%d hunks elided...]", len(f.hunks)-8))
-		}
+	out = append(out, summary.changes...)
+	if summary.changeFiles > maxChangeFiles {
+		out = append(out, fmt.Sprintf("[...%d files elided from changes...]", summary.changeFiles-maxChangeFiles))
 	}
-	if elidedFiles > 0 {
-		out = append(out, fmt.Sprintf("[...%d files elided from changes...]", elidedFiles))
-	}
-
-	return strings.Join(out, "\n") + "\n", true
+	return strings.Join(out, "\n") + "\n"
 }
 
 func parseHunkCount(s string) int {
@@ -636,21 +588,6 @@ func isLockOrGeneratedPath(p string) bool {
 	return false
 }
 
-// --- 5. git log ---
-
-func minimizeGitLog(args []string, stripped string) (string, bool) {
-	if hasFlag(args, "--format", "--pretty") || hasFlagPrefix(args, "--format=", "--pretty=") {
-		return "", false
-	}
-	lines := splitLinesPreserve(stripped)
-	if len(lines) <= 48 {
-		return "", false
-	}
-	capped := headTailLines(lines, 32, 16)
-	return strings.Join(capped, "\n") + "\n", true
-}
-
-// Sort helper used by tsc/lint minimizers.
 func sortCodeCounts(counts map[string]int) []string {
 	type kv struct {
 		code  string

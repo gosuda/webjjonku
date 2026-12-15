@@ -3,12 +3,11 @@ package artifact
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
-
-// --- 6. pytest ---
 
 var (
 	rePytestDots       = regexp.MustCompile(`^[.sFxXEs ]+(?:\[\s*\d+%\])?$`)
@@ -16,12 +15,7 @@ var (
 	rePytestBlockHead  = regexp.MustCompile(`^_{3,}\s+(.+?)\s+_{3,}$`)
 )
 
-func minimizePytest(exitCode int, stripped string) (string, bool) {
-	lines := splitLinesPreserve(stripped)
-	if len(lines) == 0 {
-		return "", false
-	}
-
+func minimizePytest(exitCode int, lines []string) string {
 	if exitCode == 0 {
 		var summary string
 		var xlines []string
@@ -48,116 +42,93 @@ func minimizePytest(exitCode int, stripped string) (string, bool) {
 			}
 		}
 		if summary == "" && len(xlines) == 0 {
-			return "", false
+			return ""
 		}
 		var out []string
 		if summary != "" {
 			out = append(out, "pytest: "+summary)
 		}
 		out = append(out, xlines...)
-		return strings.Join(out, "\n") + "\n", true
+		return strings.Join(out, "\n") + "\n"
 	}
 
-	// exitCode != 0: separate caps of 10 for ERRORS vs FAILURES + uncapped short test summary info.
-	const maxPytestBlocks = 10
-	const (
-		secNone     = 0
-		secErrors   = 1
-		secFailures = 2
-		secShort    = 3
-	)
-	section := secNone
-	var errBlocks [][]string
-	var failBlocks [][]string
-	var curBlock []string
+	return pytestFailureOutput(lines)
+}
+
+const maxPytestBlocks = 10
+
+type pytestGroup struct {
+	header    string
+	kind      string
+	count     int
+	lines     []string
+	keepBlock bool
+}
+
+func (g *pytestGroup) add(line, t string) {
+	if rePytestBlockHead.MatchString(t) {
+		g.count++
+		g.keepBlock = g.count <= maxPytestBlocks
+	}
+	if g.keepBlock {
+		g.lines = append(g.lines, line)
+	}
+}
+
+func (g *pytestGroup) appendTo(out []string) []string {
+	if g.count == 0 {
+		return out
+	}
+	out = append(out, g.header)
+	out = append(out, g.lines...)
+	if g.count > maxPytestBlocks {
+		out = append(out, fmt.Sprintf("[...%d %s elided...]", g.count-maxPytestBlocks, g.kind))
+	}
+	return out
+}
+
+func pytestBarTitle(t string) string {
+	if m := rePytestSummaryBar.FindStringSubmatch(t); m != nil {
+		return strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	return ""
+}
+
+func isPytestResult(t string) bool {
+	return strings.HasPrefix(t, "FAILED ") || strings.HasPrefix(t, "ERROR ") ||
+		strings.HasPrefix(t, "XFAIL ") || strings.HasPrefix(t, "XPASS ")
+}
+
+func pytestFailureOutput(lines []string) string {
+	errorsGroup := pytestGroup{header: "=== ERRORS ===", kind: "errors"}
+	failuresGroup := pytestGroup{header: "=== FAILURES ===", kind: "failures"}
+	var active *pytestGroup
+	inShort := false
 	var shortLines []string
 	var finalSummary string
-
-	flushBlock := func() {
-		if len(curBlock) == 0 {
-			return
-		}
-		switch section {
-		case secErrors:
-			errBlocks = append(errBlocks, curBlock)
-		case secFailures:
-			failBlocks = append(failBlocks, curBlock)
-		}
-		curBlock = nil
-	}
-
 	for _, line := range lines {
 		t := strings.TrimSpace(line)
-		if m := rePytestSummaryBar.FindStringSubmatch(t); m != nil {
-			title := strings.TrimSpace(m[1])
-			upper := strings.ToUpper(title)
-			switch {
-			case upper == "ERRORS":
-				flushBlock()
-				section = secErrors
-				continue
-			case upper == "FAILURES":
-				flushBlock()
-				section = secFailures
-				continue
-			case strings.Contains(strings.ToLower(title), "short test summary info"):
-				flushBlock()
-				section = secShort
-				continue
-			case strings.Contains(strings.ToLower(title), "failed") || strings.Contains(strings.ToLower(title), "error"):
-				flushBlock()
-				section = secNone
-				finalSummary = t
-				continue
-			}
-		}
-
-		switch section {
-		case secErrors, secFailures:
-			if rePytestBlockHead.MatchString(t) {
-				flushBlock()
-				curBlock = []string{line}
-			} else if len(curBlock) > 0 {
-				curBlock = append(curBlock, line)
-			}
-		case secShort:
-			if t != "" {
-				shortLines = append(shortLines, t)
-			}
-		default:
-			if strings.HasPrefix(t, "FAILED ") || strings.HasPrefix(t, "ERROR ") ||
-				strings.HasPrefix(t, "XFAIL ") || strings.HasPrefix(t, "XPASS ") {
-				shortLines = append(shortLines, t)
-			}
+		switch title := pytestBarTitle(t); {
+		case title == "errors":
+			active, inShort = &errorsGroup, false
+			active.keepBlock = false
+		case title == "failures":
+			active, inShort = &failuresGroup, false
+			active.keepBlock = false
+		case strings.Contains(title, "short test summary info"):
+			active, inShort = nil, true
+		case strings.Contains(title, "failed") || strings.Contains(title, "error"):
+			active, inShort = nil, false
+			finalSummary = t
+		case active != nil:
+			active.add(line, t)
+		case t != "" && (inShort || isPytestResult(t)):
+			shortLines = append(shortLines, t)
 		}
 	}
-	flushBlock()
-
-	if len(errBlocks) == 0 && len(failBlocks) == 0 && len(shortLines) == 0 && finalSummary == "" {
-		capped := headTailLines(lines, 100, 60)
-		return strings.Join(capped, "\n") + "\n", true
-	}
-
 	var out []string
-	if len(errBlocks) > 0 {
-		out = append(out, "=== ERRORS ===")
-		limit := min(len(errBlocks), maxPytestBlocks)
-		for i := range limit {
-			out = append(out, errBlocks[i]...)
-		}
-		if len(errBlocks) > maxPytestBlocks {
-			out = append(out, fmt.Sprintf("[...%d errors elided...]", len(errBlocks)-maxPytestBlocks))
-		}
-	}
-	if len(failBlocks) > 0 {
-		out = append(out, "=== FAILURES ===")
-		limit := min(len(failBlocks), maxPytestBlocks)
-		for i := range limit {
-			out = append(out, failBlocks[i]...)
-		}
-		if len(failBlocks) > maxPytestBlocks {
-			out = append(out, fmt.Sprintf("[...%d failures elided...]", len(failBlocks)-maxPytestBlocks))
-		}
+	for _, group := range []*pytestGroup{&errorsGroup, &failuresGroup} {
+		out = group.appendTo(out)
 	}
 	if len(shortLines) > 0 {
 		out = append(out, "=== short test summary info ===")
@@ -166,7 +137,10 @@ func minimizePytest(exitCode int, stripped string) (string, bool) {
 	if finalSummary != "" {
 		out = append(out, finalSummary)
 	}
-	return strings.Join(out, "\n") + "\n", true
+	if len(out) == 0 {
+		return headTailLines(lines, 100, 60)
+	}
+	return strings.Join(out, "\n") + "\n"
 }
 
 func isPytestHeaderLine(t string) bool {
@@ -181,8 +155,6 @@ func isPytestHeaderLine(t string) bool {
 		strings.HasPrefix(lower, "collected ")
 }
 
-// --- 7. jest / vitest / bun test ---
-
 var (
 	rePlaywrightFail = regexp.MustCompile(`^\s*\d+\)\s+`)
 	reCodeFrameLine  = regexp.MustCompile(`^\s*>?\s*\d+\s*\|`)
@@ -190,12 +162,7 @@ var (
 	reBunRanAcross   = regexp.MustCompile(`(?i)^Ran\s+\d+\s+tests?\s+across`)
 )
 
-func minimizeNodeTests(exitCode int, stripped string) (string, bool) {
-	lines := splitLinesPreserve(stripped)
-	if len(lines) == 0 {
-		return "", false
-	}
-
+func minimizeNodeTests(exitCode int, lines []string) string {
 	if exitCode == 0 {
 		var out []string
 		for _, line := range lines {
@@ -211,9 +178,9 @@ func minimizeNodeTests(exitCode int, stripped string) (string, bool) {
 			}
 		}
 		if len(out) == 0 {
-			return "", false
+			return ""
 		}
-		return strings.Join(out, "\n") + "\n", true
+		return strings.Join(out, "\n") + "\n"
 	}
 
 	// exitCode != 0: keep summary lines + failure blocks with 10-line refreshed context.
@@ -243,11 +210,9 @@ func minimizeNodeTests(exitCode int, stripped string) (string, bool) {
 	}
 
 	if !matchedFailure {
-		capped := headTailLines(lines, 80, 80)
-		return strings.Join(capped, "\n") + "\n", true
+		return headTailLines(lines, 80, 80)
 	}
-	capped := headTailLines(out, 140, 80)
-	return strings.Join(capped, "\n") + "\n", true
+	return headTailLines(out, 140, 80)
 }
 
 func isNodePassChatter(t string) bool {
@@ -305,153 +270,135 @@ func isNodeErrorContext(t string) bool {
 		reCodeFrameLine.MatchString(t)
 }
 
-// --- 8. cargo test ---
-
 var (
 	reCargoRunning    = regexp.MustCompile(`^running\s+\d+\s+tests?$`)
 	reCargoResultOk   = regexp.MustCompile(`^test result: ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+(\d+)\s+measured;\s+(\d+)\s+filtered out(?:;\s+finished in\s+([0-9.]+)s)?`)
 	reCargoTestOkLine = regexp.MustCompile(`^test\s+.+\.\.\.\s+ok$`)
 )
 
-func minimizeCargoTest(exitCode int, stripped string) (string, bool) {
-	lines := splitLinesPreserve(stripped)
-	if len(lines) == 0 {
-		return "", false
-	}
+type cargoTestTotals struct {
+	depth, suites, passed, ignored, measured, filtered, warnings int
+	seconds                                                      float64
+}
 
-	// Hoist first "Blocking waiting for file lock" line and drop duplicates.
+func (c *cargoTestTotals) add(line string) {
+	if strings.HasPrefix(line, "warning:") || strings.HasPrefix(line, "warning[") {
+		c.warnings++
+	}
+	if reCargoRunning.MatchString(line) {
+		c.depth++
+		return
+	}
+	m := reCargoResultOk.FindStringSubmatch(line)
+	if m == nil {
+		return
+	}
+	if c.depth > 0 {
+		c.depth--
+	}
+	// Ignore nested --nocapture test subprocesses (depth > 0 after decrement).
+	if c.depth > 0 {
+		return
+	}
+	c.suites++
+	c.passed += atoiSafe(m[1])
+	c.ignored += atoiSafe(m[3])
+	c.measured += atoiSafe(m[4])
+	c.filtered += atoiSafe(m[5])
+	if m[6] != "" {
+		if secs, err := strconv.ParseFloat(m[6], 64); err == nil {
+			c.seconds += secs
+		}
+	}
+}
+
+func (c *cargoTestTotals) format() string {
+	if c.suites == 0 {
+		return ""
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "cargo test: %d passed (%d suites", c.passed, c.suites)
+	if c.ignored > 0 {
+		fmt.Fprintf(&out, ", %d ignored", c.ignored)
+	}
+	if c.measured > 0 {
+		fmt.Fprintf(&out, ", %d measured", c.measured)
+	}
+	if c.filtered > 0 {
+		fmt.Fprintf(&out, ", %d filtered", c.filtered)
+	}
+	if c.warnings > 0 {
+		fmt.Fprintf(&out, ", %d warnings", c.warnings)
+	}
+	if c.seconds > 0 {
+		fmt.Fprintf(&out, ", %.2fs", c.seconds)
+	}
+	out.WriteString(")\n")
+	return out.String()
+}
+
+type cargoFailures struct {
+	fallback, kept  []string
+	inDetail, found bool
+}
+
+func (f *cargoFailures) add(line, trimmed string) {
+	if !f.found {
+		f.fallback = append(f.fallback, line)
+	}
+	switch {
+	case reCargoTestOkLine.MatchString(trimmed):
+		return
+	case strings.HasPrefix(trimmed, "---- ") && strings.HasSuffix(trimmed, " ----"):
+		f.inDetail, f.found = true, true
+	case trimmed == "failures:" || strings.HasPrefix(trimmed, "test result: FAILED"):
+		f.inDetail, f.found = false, true
+	case f.inDetail, strings.HasPrefix(trimmed, "running "):
+	case strings.HasPrefix(trimmed, "error:"), strings.HasPrefix(trimmed, "error["),
+		strings.HasPrefix(trimmed, "thread '"), strings.Contains(trimmed, "panicked at"),
+		strings.HasSuffix(trimmed, "... FAILED"):
+		f.found = true
+	default:
+		return
+	}
+	f.kept = append(f.kept, line)
+}
+
+func minimizeCargoTest(exitCode int, lines []string) string {
+	var totals cargoTestTotals
 	var hoistedLock string
-	filtered := make([]string, 0, len(lines))
+	failures := cargoFailures{fallback: lines[:0]}
 	for _, line := range lines {
-		if strings.Contains(line, "Blocking waiting for file lock") {
-			if hoistedLock == "" {
-				hoistedLock = strings.TrimSpace(line)
-			}
-			continue
-		}
-		filtered = append(filtered, line)
-	}
-
-	if exitCode == 0 {
-		depth := 0
-		suites := 0
-		passed, ignored, measured, filterCount, warnings := 0, 0, 0, 0, 0
-		var totalSecs float64
-
-		for _, line := range filtered {
-			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "warning:") || strings.HasPrefix(t, "warning[") {
-				warnings++
-			}
-			if reCargoRunning.MatchString(t) {
-				depth++
-				continue
-			}
-			if m := reCargoResultOk.FindStringSubmatch(t); m != nil {
-				if depth > 0 {
-					depth--
-				}
-				// Ignore nested --nocapture test subprocesses (depth > 0 after decrement).
-				if depth == 0 {
-					suites++
-					passed += atoiSafe(m[1])
-					ignored += atoiSafe(m[3])
-					measured += atoiSafe(m[4])
-					filterCount += atoiSafe(m[5])
-					if m[6] != "" {
-						if secs, err := strconv.ParseFloat(m[6], 64); err == nil {
-							totalSecs += secs
-						}
-					}
-				}
-			}
-		}
-
-		if suites == 0 {
-			return "", false
-		}
-
-		var details []string
-		details = append(details, fmt.Sprintf("%d suites", suites))
-		if ignored > 0 {
-			details = append(details, fmt.Sprintf("%d ignored", ignored))
-		}
-		if measured > 0 {
-			details = append(details, fmt.Sprintf("%d measured", measured))
-		}
-		if filterCount > 0 {
-			details = append(details, fmt.Sprintf("%d filtered", filterCount))
-		}
-		if warnings > 0 {
-			details = append(details, fmt.Sprintf("%d warnings", warnings))
-		}
-		if totalSecs > 0 {
-			details = append(details, fmt.Sprintf("%.2fs", totalSecs))
-		}
-
-		var out []string
-		if hoistedLock != "" {
-			out = append(out, hoistedLock)
-		}
-		out = append(out, fmt.Sprintf("cargo test: %d passed (%s)", passed, strings.Join(details, ", ")))
-		return strings.Join(out, "\n") + "\n", true
-	}
-
-	// exitCode != 0: unconditionally drop "test ... ok", keep failures/panics/build errors.
-	var kept []string
-	if hoistedLock != "" {
-		kept = append(kept, hoistedLock)
-	}
-	inDetailBlock := false
-	foundFailure := false
-
-	for _, line := range filtered {
 		t := strings.TrimSpace(line)
-		if reCargoTestOkLine.MatchString(t) {
-			continue
-		}
-		if strings.HasPrefix(t, "---- ") && strings.HasSuffix(t, " ----") {
-			inDetailBlock = true
-			foundFailure = true
-			kept = append(kept, line)
-			continue
-		}
-		if t == "failures:" || strings.HasPrefix(t, "test result: FAILED") {
-			inDetailBlock = false
-			foundFailure = true
-			kept = append(kept, line)
-			continue
-		}
-		if inDetailBlock {
-			kept = append(kept, line)
-			continue
-		}
-		if strings.HasPrefix(t, "running ") ||
-			strings.HasPrefix(t, "error:") ||
-			strings.HasPrefix(t, "error[") ||
-			strings.HasPrefix(t, "thread '") ||
-			strings.Contains(t, "panicked at") ||
-			strings.HasSuffix(t, "... FAILED") {
-			if !strings.HasPrefix(t, "running ") {
-				foundFailure = true
+		if strings.Contains(t, "Blocking waiting for file lock") {
+			if hoistedLock == "" {
+				hoistedLock = t
 			}
-			kept = append(kept, line)
+			continue
+		}
+		if exitCode == 0 {
+			totals.add(t)
+		} else {
+			failures.add(line, t)
 		}
 	}
 
-	if !foundFailure {
-		built := condenseBuildOutput(filtered, 20, 120, 60)
-		if built == "" {
-			return "", false
-		}
+	var out string
+	switch {
+	case exitCode == 0:
+		out = totals.format()
+	case failures.found:
 		if hoistedLock != "" {
-			return hoistedLock + "\n" + built, true
+			failures.kept = slices.Insert(failures.kept, 0, hoistedLock)
 		}
-		return built, true
+		return headTailLines(failures.kept, 120, 60)
+	default:
+		out = condenseBuildOutput(failures.fallback, 20, 120, 60)
 	}
-
-	capped := headTailLines(kept, 120, 60)
-	return strings.Join(capped, "\n") + "\n", true
+	if out != "" && hoistedLock != "" {
+		return hoistedLock + "\n" + out
+	}
+	return out
 }
 
 func atoiSafe(s string) int {
@@ -462,8 +409,6 @@ func atoiSafe(s string) int {
 	return n
 }
 
-// --- 9. tsc ---
-
 var (
 	reTSCParen    = regexp.MustCompile(`^(.+?)\((\d+),(\d+)\):\s*(.+)$`)
 	reTSCColon    = regexp.MustCompile(`^((?:[A-Za-z]:)?[^\s:][^:]*):(\d+):(\d+)(?:\s*-\s*|\s*:\s*)(.+)$`)
@@ -472,12 +417,7 @@ var (
 	reTSUnderline = regexp.MustCompile(`^\s*\|?\s*[~^]+\s*$`)
 )
 
-func minimizeTSC(stripped string) (string, bool) {
-	lines := splitLinesPreserve(stripped)
-	if len(lines) == 0 {
-		return "", false
-	}
-
+func minimizeTSC(lines []string) string {
 	byFile := make(map[string][]string)
 	codeCounts := make(map[string]int)
 	var ungrouped []string
@@ -515,7 +455,7 @@ func minimizeTSC(stripped string) (string, bool) {
 	}
 
 	if totalDiags == 0 {
-		return "", false
+		return ""
 	}
 
 	files := make([]string, 0, len(byFile))
@@ -546,6 +486,5 @@ func minimizeTSC(stripped string) (string, bool) {
 		}
 	}
 	out = append(out, ungrouped...)
-	out = headTailLines(out, 180, 100)
-	return strings.Join(out, "\n") + "\n", true
+	return headTailLines(out, 180, 100)
 }

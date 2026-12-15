@@ -25,64 +25,82 @@ func Minimize(cmd string, exitCode int, raw []byte) (minimized string, applied b
 	if len(raw) == 0 {
 		return "", false
 	}
-
-	target, args, ok := parseCommandTarget(cmd)
+	text := string(raw)
+	loc, ok := locateCommand(cmd, len(raw))
 	if !ok {
-		return string(raw), false
+		return text, false
 	}
-
-	stripped := StripANSI(strings.ReplaceAll(string(raw), "\r\n", "\n"))
-	if strings.TrimSpace(stripped) == "" {
-		return string(raw), false
+	stripped := StripANSI(strings.ReplaceAll(text, "\r\n", "\n"))
+	trimmed := strings.TrimSpace(stripped)
+	if trimmed == "" {
+		return text, false
 	}
-
-	// Global machine-readable flag passthrough for non-JSON-native filters.
-	if hasGlobalMachineReadableFlag(target, args) {
-		return string(raw), false
+	if loc.target == "golangci-lint" && strings.HasPrefix(trimmed, "{") {
+		if out := minimizeGolangciJSON(trimmed); out != "" {
+			return out, true
+		}
 	}
-
-	var out string
-	var matched bool
-	switch target {
-	case "go_test":
-		out, matched = minimizeGoTest(exitCode, stripped)
-	case "golangci-lint":
-		out, matched = minimizeGolangciLint(stripped)
-	case "git_status":
-		out, matched = minimizeGitStatus(args, stripped, len(raw))
-	case "git_diff":
-		out, matched = minimizeGitDiff(args, stripped, len(raw))
-	case "git_log":
-		out, matched = minimizeGitLog(args, stripped)
-	case "pytest":
-		out, matched = minimizePytest(exitCode, stripped)
-	case "node_test":
-		out, matched = minimizeNodeTests(exitCode, stripped)
-	case "cargo_test":
-		out, matched = minimizeCargoTest(exitCode, stripped)
-	case "tsc":
-		out, matched = minimizeTSC(stripped)
-	default:
-		return string(raw), false
-	}
-
-	if !matched || out == "" || out == stripped || out == string(raw) {
-		return string(raw), false
+	out := summarizeCommand(loc, exitCode, splitLinesPreserve(stripped))
+	if out == "" || out == stripped || out == text {
+		return text, false
 	}
 	return out, true
 }
 
+type commandLocation struct {
+	target      string
+	args        []string
+	shortStatus bool
+}
+
+func locateCommand(cmd string, rawLen int) (commandLocation, bool) {
+	target, args, ok := parseCommandTarget(cmd)
+	if !ok || hasGlobalMachineReadableFlag(target, args) {
+		return commandLocation{}, false
+	}
+	shortStatus := target == "git_status" && hasFlag(args, "-s", "--short")
+	if rawLen <= InlineMaxBytes && (target == "git_diff" || shortStatus) {
+		return commandLocation{}, false
+	}
+	return commandLocation{target: target, args: args, shortStatus: shortStatus}, true
+}
+
+func summarizeCommand(loc commandLocation, exitCode int, lines []string) string {
+	switch loc.target {
+	case "go_test":
+		return minimizeGoTest(exitCode, lines)
+	case "golangci-lint":
+		return minimizeGolangciLint(lines)
+	case "git_status":
+		if loc.shortStatus {
+			return minimizeShortGitStatus(lines)
+		}
+		return minimizeGitStatus(lines)
+	case "git_diff":
+		return minimizeGitDiff(loc.args, lines)
+	case "git_log":
+		if len(lines) > 48 {
+			return headTailLines(lines, 32, 16)
+		}
+	case "pytest":
+		return minimizePytest(exitCode, lines)
+	case "node_test":
+		return minimizeNodeTests(exitCode, lines)
+	case "cargo_test":
+		return minimizeCargoTest(exitCode, lines)
+	case "tsc":
+		return minimizeTSC(lines)
+	}
+	return ""
+}
+
 func parseCommandTarget(cmd string) (target string, args []string, ok bool) {
 	seg, piped := lastCommandSegment(cmd)
-	if piped || strings.TrimSpace(seg) == "" {
+	if piped || seg == "" {
 		return "", nil, false
 	}
 	tokens := splitShellTokens(seg)
-	if len(tokens) == 0 {
-		return "", nil, false
-	}
 
-	// Unwrap leading env assignments and common command wrappers.
 	idx := 0
 	for idx < len(tokens) {
 		tok := tokens[idx]
@@ -92,24 +110,12 @@ func parseCommandTarget(cmd string) (target string, args []string, ok bool) {
 		}
 		base := execBaseName(tok)
 		switch base {
-		case "env", "time", "command", "nohup", "sudo", "doas":
+		case "env", "time", "command", "nohup", "sudo", "doas", "npx", "bunx", "timeout":
 			idx++
 			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
 				idx++
 			}
-			continue
-		case "timeout":
-			idx++
-			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
-				idx++
-			}
-			if idx < len(tokens) {
-				idx++ // duration argument
-			}
-			continue
-		case "npx", "bunx":
-			idx++
-			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
+			if base == "timeout" && idx < len(tokens) {
 				idx++
 			}
 			continue
@@ -201,28 +207,32 @@ func extractGitSubcommand(args []string) (sub string, subArgs []string) {
 
 func hasGlobalMachineReadableFlag(target string, args []string) bool {
 	for i := range args {
-		a := args[i]
-		switch {
-		case a == "--outputjson" || a == "--output-json":
-			return true
-		case a == "-f" && i+1 < len(args):
-			fmtName := strings.ToLower(args[i+1])
-			if fmtName != "stylish" && fmtName != "text" && fmtName != "colored-line-number" {
-				return true
-			}
-		case strings.HasPrefix(a, "--format="):
-			// Handled explicitly in git_log; passthrough for other tools too.
-			return true
-		case a == "--format":
-			return true
-		case target == "git_log" && (a == "--pretty" || strings.HasPrefix(a, "--pretty=")):
-			return true
-		case (a == "--porcelain" || strings.HasPrefix(a, "--porcelain=")):
+		if isMachineReadableFlag(target, args[i:]) {
 			return true
 		}
-		if target == "tsc" && (a == "--listFiles" || a == "--listEmittedFiles" || a == "--showConfig") {
-			return true
-		}
+	}
+	return false
+}
+
+func isMachineReadableFlag(target string, args []string) bool {
+	a := args[0]
+	flag, _, _ := strings.Cut(a, "=")
+	if slices.Contains([]string{"--outputjson", "--output-json"}, a) ||
+		slices.Contains([]string{"--format", "--porcelain"}, flag) {
+		return true
+	}
+	if a == "-f" && len(args) > 1 {
+		return !slices.Contains([]string{"stylish", "text", "colored-line-number"}, strings.ToLower(args[1]))
+	}
+	switch target {
+	case "git_log":
+		return flag == "--pretty"
+	case "git_status":
+		return slices.Contains([]string{"-z", "--null"}, a)
+	case "git_diff":
+		return slices.Contains([]string{"--word-diff", "--color-words"}, flag) || a == "--summary"
+	case "tsc":
+		return slices.Contains([]string{"--listFiles", "--listEmittedFiles", "--showConfig"}, a)
 	}
 	return false
 }
@@ -356,53 +366,29 @@ func hasFlag(args []string, flags ...string) bool {
 	return false
 }
 
-func hasFlagPrefix(args []string, prefixes ...string) bool {
-	for _, a := range args {
-		for _, p := range prefixes {
-			if strings.HasPrefix(a, p) {
-				return true
-			}
-		}
+func headTailLines(lines []string, head, tail int) string {
+	if omitted := len(lines) - head - tail; omitted > 0 {
+		lines[head] = fmt.Sprintf("[...%d lines elided...]", omitted)
+		copy(lines[head+1:], lines[len(lines)-tail:])
+		lines = lines[:head+1+tail]
 	}
-	return false
-}
-
-func headTailLines(lines []string, head, tail int) []string {
-	if len(lines) <= head+tail {
-		return lines
-	}
-	omitted := len(lines) - head - tail
-	out := make([]string, 0, head+1+tail)
-	out = append(out, lines[:head]...)
-	out = append(out, fmt.Sprintf("[...%d lines elided...]", omitted))
-	out = append(out, lines[len(lines)-tail:]...)
-	return out
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func dedupConsecutiveLines(lines []string) []string {
-	if len(lines) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(lines))
-	prev := lines[0]
-	count := 1
-	flush := func() {
-		if count > 1 {
-			out = append(out, fmt.Sprintf("%s (x%d)", prev, count))
-		} else {
-			out = append(out, prev)
-		}
-	}
-	for i := 1; i < len(lines); i++ {
-		if lines[i] == prev {
+	out := lines[:0]
+	for len(lines) > 0 {
+		line := lines[0]
+		count := 1
+		for count < len(lines) && lines[count] == line {
 			count++
-			continue
 		}
-		flush()
-		prev = lines[i]
-		count = 1
+		if count > 1 {
+			line = fmt.Sprintf("%s (x%d)", line, count)
+		}
+		out = append(out, line)
+		lines = lines[count:]
 	}
-	flush()
 	return out
 }
 
@@ -416,7 +402,8 @@ func truncateLineChars(line string, maxBytes int) string {
 var reFileColonLine = regexp.MustCompile(`^([^\s:][^:]*\.(?:go|rs|ts|tsx|js|jsx|py|c|cc|cpp|h|hpp)):(\d+)(?::(\d+))?:\s*(.+)$`)
 
 func condenseBuildOutput(lines []string, perFileCap, headCap, tailCap int) string {
-	var filtered []string
+	byFile := make(map[string][]string)
+	var fileOrder, other []string
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -433,25 +420,18 @@ func condenseBuildOutput(lines []string, perFileCap, headCap, tailCap int) strin
 			strings.HasPrefix(trimmed, "Adding ") {
 			continue
 		}
-		filtered = append(filtered, line)
-	}
-	if len(filtered) == 0 {
-		return ""
-	}
-
-	byFile := make(map[string][]string)
-	var fileOrder []string
-	var other []string
-	for _, line := range filtered {
-		if m := reFileColonLine.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+		if m := reFileColonLine.FindStringSubmatch(trimmed); m != nil {
 			f := m[1]
 			if _, ok := byFile[f]; !ok {
 				fileOrder = append(fileOrder, f)
 			}
-			byFile[f] = append(byFile[f], strings.TrimSpace(line))
+			byFile[f] = append(byFile[f], trimmed)
 		} else {
 			other = append(other, line)
 		}
+	}
+	if len(fileOrder) == 0 && len(other) == 0 {
+		return ""
 	}
 
 	sort.SliceStable(fileOrder, func(i, j int) bool {
@@ -473,6 +453,5 @@ func condenseBuildOutput(lines []string, perFileCap, headCap, tailCap int) strin
 		}
 	}
 	out = append(out, dedupConsecutiveLines(other)...)
-	out = headTailLines(out, headCap, tailCap)
-	return strings.Join(out, "\n") + "\n"
+	return headTailLines(out, headCap, tailCap)
 }
