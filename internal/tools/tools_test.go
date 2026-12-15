@@ -562,6 +562,41 @@ func TestFSToolsConfinementAndHashlineEdit(t *testing.T) {
 	}
 }
 
+func TestLSPPartialWriteRefreshesOnlySurvivingFiles(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, false)
+	const chat = "c_partialedit1"
+	ctx := chatctx.WithID(t.Context(), chat)
+	path := filepath.Join(h.repo, "edited.go")
+	missing := filepath.Join(h.repo, "missing.go")
+	before := h.edits.RecordSnapshotFor(chat, path, "package old\n", nil)
+	const current = "package current\n"
+	if err := os.WriteFile(path, []byte(current), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalidated := make(map[string]bool)
+	h.deps.InvalidateReadCache = func(path string) { invalidated[path] = true }
+	meta := LSPLiveMeta{RootPath: h.repo, Applied: []string{"edited.go", "missing.go"}}
+	out := ToolOutcome{IsError: true, Text: "rollback failed", LiveMeta: meta}
+	recordLSPWrites(ctx, h.deps, meta, &out)
+	if !invalidated[path] || !invalidated[missing] || len(invalidated) != 2 {
+		t.Fatalf("stale read cache after partial write: %v", invalidated)
+	}
+	if len(out.ModifiedFiles) != 1 || out.ModifiedFiles[0].Content != current || len(out.Warnings) != 1 {
+		t.Fatalf("expected the surviving content and a missing-file warning: %+v", out)
+	}
+	if len(out.Diffs) != 1 || out.Diffs[0].OldTag != before || out.Diffs[0].NewTag != hashline.FileHash(current) {
+		t.Fatalf("diff should describe what is on disk: %+v", out.Diffs)
+	}
+	snap, ok := h.edits.ByHashFor(chat, path, hashline.FileHash(current))
+	if !ok || snap.SeenLines == nil {
+		t.Fatal("a failed edit must retain a restricted snapshot")
+	}
+	if _, seen := snap.SeenLines[1]; seen {
+		t.Fatal("an undisplayed line became editable after a failed edit")
+	}
+}
+
 func TestLSPToolEndToEnd(t *testing.T) {
 	h := newTestHarness(t, false)
 	if err := os.WriteFile(filepath.Join(h.repo, "bad.go"), []byte("package main\nfunc x( {}\n"), 0o644); err != nil {

@@ -1111,6 +1111,12 @@ func flattenWorkspaceEdit(edit *WorkspaceEdit) (map[string][]TextEdit, error) {
 	return byPath, nil
 }
 
+type stagedEdit struct {
+	rel, display  string
+	before, after string
+	perm          os.FileMode
+}
+
 func (p *Pool) applyFileEdits(root string, c *client, byPath map[string][]TextEdit) ([]string, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("workspace root is required to apply LSP file edits")
@@ -1119,77 +1125,97 @@ func (p *Pool) applyFileEdits(root string, c *client, byPath map[string][]TextEd
 	if resolved, err := filepath.EvalSymlinks(canonRoot); err == nil {
 		canonRoot = resolved
 	}
-
-	paths := make([]string, 0, len(byPath))
-	for target := range byPath {
-		paths = append(paths, target)
-	}
-	sort.Strings(paths)
-
 	osRoot, err := os.OpenRoot(canonRoot)
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root %q: %w", canonRoot, err)
 	}
 	defer func() { _ = osRoot.Close() }()
 
-	type stagedEdit struct {
-		target, rel   string
-		before, after string
-		perm          os.FileMode
+	staged, paths, err := p.stageFileEdits(osRoot, byPath)
+	if err != nil {
+		return nil, err
 	}
-	staged := make([]stagedEdit, len(paths))
-	for i, target := range paths {
-		if !isPathWithinRoot(canonRoot, target) {
-			return nil, fmt.Errorf("workspace edit path %q escapes workspace root", target)
-		}
-		if err := CheckRegularFile(target); err != nil {
-			return nil, err
-		}
-		if p.writeValidator != nil {
-			if err := p.writeValidator(target); err != nil {
-				return nil, fmt.Errorf("workspace edit path %q denied: %w", target, err)
-			}
-		}
-		canonTarget, err := filepath.EvalSymlinks(target)
-		if err != nil {
-			return nil, err
-		}
-		rel, err := filepath.Rel(canonRoot, canonTarget)
-		if err != nil || rel == "." || !filepath.IsLocal(rel) {
-			return nil, fmt.Errorf("workspace edit path %q escapes workspace root", target)
-		}
-		raw, perm, err := readEditTarget(osRoot, rel)
-		if err != nil {
-			return nil, err
-		}
-		before := string(raw)
-		after, err := applyTextEdits(before, byPath[target])
-		if err != nil {
-			return nil, fmt.Errorf("apply edits to %s: %w", target, err)
-		}
-		staged[i] = stagedEdit{target: target, rel: rel, before: before, after: after, perm: perm}
-		paths[i] = relativeDisplayPath(canonRoot, canonTarget)
-	}
-
 	for i, edit := range staged {
 		if err := writeFileAtomicInRoot(osRoot, edit.rel, edit.before, edit.after, edit.perm); err != nil {
-			err = fmt.Errorf("write %s: %w", paths[i], err)
-			var remaining []string
-			for j, written := range staged[:i] {
-				if restoreErr := writeFileAtomicInRoot(osRoot, written.rel, written.after, written.before, written.perm); restoreErr != nil {
-					remaining = append(remaining, paths[j])
-					err = errors.Join(err, fmt.Errorf("restore %s: %w", paths[j], restoreErr))
-				}
-			}
-			return remaining, err
+			return restoreFileEdits(osRoot, staged[:i], fmt.Errorf("write %s: %w", edit.display, err))
 		}
 	}
-	if c != nil {
-		for _, edit := range staged {
-			_, _, _ = c.syncDocument(edit.target, c.spec.LanguageID(edit.target), edit.after, true)
+	for i, target := range paths {
+		if c != nil {
+			_, _, _ = c.syncDocument(target, c.spec.LanguageID(target), staged[i].after, true)
 		}
+		paths[i] = staged[i].display
 	}
 	return paths, nil
+}
+
+func (p *Pool) stageFileEdits(root *os.Root, byPath map[string][]TextEdit) ([]stagedEdit, []string, error) {
+	paths := make([]string, 0, len(byPath))
+	for target := range byPath {
+		paths = append(paths, target)
+	}
+	sort.Strings(paths)
+
+	staged := make([]stagedEdit, len(paths))
+	for i, target := range paths {
+		edit, err := p.prepareFileEdit(root, target, byPath[target])
+		if err != nil {
+			return nil, nil, err
+		}
+		staged[i] = edit
+	}
+	return staged, paths, nil
+}
+
+func (p *Pool) prepareFileEdit(root *os.Root, target string, edits []TextEdit) (stagedEdit, error) {
+	rel, display, err := p.resolveEditTarget(root.Name(), target)
+	if err != nil {
+		return stagedEdit{}, err
+	}
+	raw, perm, err := readEditTarget(root, rel)
+	if err != nil {
+		return stagedEdit{}, err
+	}
+	before := string(raw)
+	after, err := applyTextEdits(before, edits)
+	if err != nil {
+		return stagedEdit{}, fmt.Errorf("apply edits to %s: %w", target, err)
+	}
+	return stagedEdit{rel: rel, display: display, before: before, after: after, perm: perm}, nil
+}
+
+func (p *Pool) resolveEditTarget(root, target string) (string, string, error) {
+	if !isPathWithinRoot(root, target) {
+		return "", "", fmt.Errorf("workspace edit path %q escapes workspace root", target)
+	}
+	if err := CheckRegularFile(target); err != nil {
+		return "", "", err
+	}
+	if p.writeValidator != nil {
+		if err := p.writeValidator(target); err != nil {
+			return "", "", fmt.Errorf("workspace edit path %q denied: %w", target, err)
+		}
+	}
+	canonTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", "", err
+	}
+	rel, err := filepath.Rel(root, canonTarget)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return "", "", fmt.Errorf("workspace edit path %q escapes workspace root", target)
+	}
+	return rel, relativeDisplayPath(root, canonTarget), nil
+}
+
+func restoreFileEdits(root *os.Root, written []stagedEdit, writeErr error) ([]string, error) {
+	var remaining []string
+	for _, edit := range written {
+		if err := writeFileAtomicInRoot(root, edit.rel, edit.after, edit.before, edit.perm); err != nil {
+			remaining = append(remaining, edit.display)
+			writeErr = errors.Join(writeErr, fmt.Errorf("restore %s: %w", edit.display, err))
+		}
+	}
+	return remaining, writeErr
 }
 
 func readEditTarget(root *os.Root, rel string) ([]byte, os.FileMode, error) {

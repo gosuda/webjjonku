@@ -1005,6 +1005,46 @@ func TestApplyFileEditsRollsBackOnConcurrentChange(t *testing.T) {
 	}
 }
 
+func TestRestoreFileEditsReportsOnlyUnrestoredPaths(t *testing.T) {
+	t.Parallel()
+
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	const original = "package old\n"
+	const applied = "package renamed\n"
+	const concurrent = "package user\n"
+	var written []stagedEdit
+	for _, file := range []struct{ path, content string }{{"a.go", concurrent}, {"b.go", applied}} {
+		if err := root.WriteFile(file.path, []byte(file.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := root.Stat(file.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		written = append(written, stagedEdit{
+			rel: file.path, display: file.path, before: original, after: applied, perm: info.Mode().Perm(),
+		})
+	}
+	writeErr := errors.New("write c.go failed")
+	remaining, err := restoreFileEdits(root, written, writeErr)
+	if !errors.Is(err, writeErr) || !strings.Contains(err.Error(), "a.go") {
+		t.Errorf("rollback error = %v, want write failure and conflicting path", err)
+	}
+	if len(remaining) != 1 || remaining[0] != "a.go" {
+		t.Errorf("remaining = %v, want only a.go", remaining)
+	}
+	for path, want := range map[string]string{"a.go": concurrent, "b.go": original} {
+		if got, err := root.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s after rollback = %q, %v, want %q", path, got, err, want)
+		}
+	}
+}
+
 func TestWorkspaceSymbolsPreferLiveRootThenProjectAndServer(t *testing.T) {
 	t.Parallel()
 
