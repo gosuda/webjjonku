@@ -89,31 +89,19 @@ func TestBuiltinSkillsContract(t *testing.T) {
 	}
 }
 
-// Property: Discovery precedence strictly orders Repo (.agents -> .webjjonku -> opt-in .claude)
-// > User (<configDir>/skills -> <homeDir>/.agents/skills) > Built-in, shadows duplicates
-// case-insensitively with em-dash-free warnings, and ignores unconfigured skill directories.
-// Fault detected: Precedence inversion, .claude opt-in leak, unconfigured dir scan, or case-sensitive duplicates.
-func TestDiscoverPrecedenceAndShadowing(t *testing.T) {
-	t.Parallel()
-
-	opts := isolatedOpts(t)
-
-	// Populate colliding skill across every tier with differing case.
+func populatePrecedenceSkills(t *testing.T, opts DiscoverOptions) {
+	t.Helper()
 	writeSkillFile(t, filepath.Join(opts.HomeDir, ".agents", "skills"), "s-home", "---\nname: Code-Review\ndescription: from user home\n---\nbody home\n")
 	writeSkillFile(t, filepath.Join(opts.ConfigDir, "skills"), "s-cfg", "---\nname: code-review\ndescription: from user config\n---\nbody cfg\n")
 	writeSkillFile(t, filepath.Join(opts.WorkspaceRoot, ".claude", "skills"), "s-claude", "---\nname: claude-only\ndescription: from repo claude\n---\nbody claude\n")
 	writeSkillFile(t, filepath.Join(opts.WorkspaceRoot, ".webjjonku", "skills"), "s-wj", "---\nname: CODE-REVIEW\ndescription: from repo webjjonku\n---\nbody wj\n")
 	writeSkillFile(t, filepath.Join(opts.WorkspaceRoot, ".agents", "skills"), "s-agents", "---\nname: code-Review\ndescription: from repo agents\n---\nbody agents\n")
-
-	// Unconfigured directories MUST be ignored.
 	writeSkillFile(t, filepath.Join(opts.WorkspaceRoot, ".other", "skills"), "bad", "---\nname: should-never-load\ndescription: must not load\n---\nbody\n")
 	writeSkillFile(t, filepath.Join(opts.HomeDir, ".other", "skills"), "bad2", "---\nname: should-never-load-home\ndescription: must not load\n---\nbody\n")
+}
 
-	// 1. Default IncludeClaudeSkills=false excludes .claude/skills.
-	cat, err := Discover(opts)
-	if err != nil {
-		t.Fatalf("Discover: %v", err)
-	}
+func assertDefaultPrecedence(t *testing.T, cat *Catalog) {
+	t.Helper()
 	sk, ok := cat.Lookup("code-review")
 	if !ok {
 		t.Fatal("code-review not found")
@@ -130,7 +118,6 @@ func TestDiscoverPrecedenceAndShadowing(t *testing.T) {
 	if _, ok := cat.Lookup("should-never-load-home"); ok {
 		t.Error("unconfigured home skill directory must never be discovered")
 	}
-	// Expect 4 shadowing warnings for code-review (.webjjonku, user config, user home, builtin).
 	if len(cat.Warnings) != 4 {
 		t.Errorf("warnings count = %d (%v), want 4", len(cat.Warnings), cat.Warnings)
 	}
@@ -139,6 +126,24 @@ func TestDiscoverPrecedenceAndShadowing(t *testing.T) {
 			t.Errorf("warning contains em-dash: %q", w)
 		}
 	}
+}
+
+// Property: Discovery precedence strictly orders Repo (.agents -> .webjjonku -> opt-in .claude)
+// > User (<configDir>/skills -> <homeDir>/.agents/skills) > Built-in, shadows duplicates
+// case-insensitively with em-dash-free warnings, and ignores unconfigured skill directories.
+// Fault detected: Precedence inversion, .claude opt-in leak, unconfigured dir scan, or case-sensitive duplicates.
+func TestDiscoverPrecedenceAndShadowing(t *testing.T) {
+	t.Parallel()
+
+	opts := isolatedOpts(t)
+	populatePrecedenceSkills(t, opts)
+
+	// 1. Default IncludeClaudeSkills=false excludes .claude/skills.
+	cat, err := Discover(opts)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	assertDefaultPrecedence(t, cat)
 
 	// 2. IncludeClaudeSkills=true enables repo .claude/skills (below .webjjonku/skills).
 	opts.IncludeClaudeSkills = true
@@ -249,22 +254,10 @@ func TestFrontmatterParsingAndValidation(t *testing.T) {
 	}
 }
 
-// Property: Resource reader enforces kernel confinement via os.OpenRoot, rejects path traversal,
-// absolute paths, drive letters, NUL bytes, backslashes, directories, and escaping symlinks.
-// Fault detected: Path traversal escape, symlink exfiltration, or directory read acceptance.
-func TestResourceReaderConfinement(t *testing.T) {
-	t.Parallel()
-
-	opts := isolatedOpts(t)
-	outsideDir := t.TempDir()
-	outsideFile := filepath.Join(outsideDir, "secret.txt")
-	if err := os.WriteFile(outsideFile, []byte("TOP_SECRET_DATA"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
+func writeConfinedSkill(t *testing.T, opts DiscoverOptions, outsideFile string) bool {
+	t.Helper()
 	skillDir := writeSkillFile(t, filepath.Join(opts.WorkspaceRoot, ".agents", "skills"), "confined",
 		"---\nname: confined\ndescription: confined skill\n---\nline1\nline2\n")
-
 	refsDir := filepath.Join(skillDir, "refs")
 	if err := os.MkdirAll(refsDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -272,7 +265,6 @@ func TestResourceReaderConfinement(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(refsDir, "guide.md"), []byte("safe guide\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
 	// Create symlinks on platforms that support them without elevated privileges.
 	symlinkSupported := true
 	if err := os.Symlink(outsideFile, filepath.Join(skillDir, "escape.txt")); err != nil {
@@ -287,7 +279,6 @@ func TestResourceReaderConfinement(t *testing.T) {
 			t.Fatalf("create local symlink: %v", err)
 		}
 	}
-
 	// Also create a skill whose SKILL.md itself is an escaping symlink.
 	if symlinkSupported {
 		escSkillDir := filepath.Join(opts.WorkspaceRoot, ".agents", "skills", "esc-skill")
@@ -298,7 +289,18 @@ func TestResourceReaderConfinement(t *testing.T) {
 			t.Fatalf("create escaping SKILL.md symlink: %v", err)
 		}
 	}
+	return symlinkSupported
+}
 
+func confinedCatalog(t *testing.T) (*Catalog, bool) {
+	t.Helper()
+	opts := isolatedOpts(t)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("TOP_SECRET_DATA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkSupported := writeConfinedSkill(t, opts, outsideFile)
 	cat, err := Discover(opts)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
@@ -308,7 +310,11 @@ func TestResourceReaderConfinement(t *testing.T) {
 			t.Fatal("skill with escaping SKILL.md symlink must not be discovered")
 		}
 	}
+	return cat, symlinkSupported
+}
 
+func assertBadPaths(t *testing.T, cat *Catalog) {
+	t.Helper()
 	// Invalid resource attacks must all fail with ErrInvalidResource.
 	badPaths := []string{
 		"/etc/passwd",
@@ -331,7 +337,10 @@ func TestResourceReaderConfinement(t *testing.T) {
 			}
 		})
 	}
+}
 
+func assertSymlinkReads(t *testing.T, cat *Catalog, symlinkSupported bool) {
+	t.Helper()
 	if symlinkSupported {
 		res, err := ReadFromCatalog(cat, "confined", "escape.txt", 0, 0)
 		if err == nil {
@@ -345,20 +354,25 @@ func TestResourceReaderConfinement(t *testing.T) {
 			t.Errorf("local symlink content = %q, want safe guide", localRes.Content)
 		}
 	}
+}
 
+func assertMissingResource(t *testing.T, cat *Catalog) {
+	t.Helper()
 	if _, err := ReadFromCatalog(cat, "confined", "refs/missing.md", 0, 0); !errors.Is(err, ErrResourceNotFound) {
 		t.Errorf("missing resource err = %v, want ErrResourceNotFound", err)
 	}
-
 	// Missing skill returns ErrSkillNotFound and lists available names.
-	_, err = ReadFromCatalog(cat, "nonexistent-skill", "", 0, 0)
+	_, err := ReadFromCatalog(cat, "nonexistent-skill", "", 0, 0)
 	if !errors.Is(err, ErrSkillNotFound) {
 		t.Fatalf("missing skill err = %v, want ErrSkillNotFound", err)
 	}
 	if !strings.Contains(err.Error(), "confined") {
 		t.Errorf("missing skill error should list available skill names, got: %v", err)
 	}
+}
 
+func assertBundledFiles(t *testing.T, cat *Catalog) {
+	t.Helper()
 	// Full SKILL.md read lists bundled files without SKILL.md and excludes escaping symlinks.
 	full, err := ReadFromCatalog(cat, "confined", "", 0, 0)
 	if err != nil {
@@ -375,16 +389,24 @@ func TestResourceReaderConfinement(t *testing.T) {
 	}
 }
 
-// Property: Line slicing returns exact line ranges, sets Truncated iff trailing lines remain,
-// and caps BundledFiles at MaxSkillPackageFiles (50) only on complete un-truncated SKILL.md reads.
-// Fault detected: Off-by-one slicing, bundled files emitted on partial read, or missing 50-file cap.
-func TestLineSlicingAndBundledFileCap(t *testing.T) {
+// Property: Resource reader enforces kernel confinement via os.OpenRoot, rejects path traversal,
+// absolute paths, drive letters, NUL bytes, backslashes, directories, and escaping symlinks.
+// Fault detected: Path traversal escape, symlink exfiltration, or directory read acceptance.
+func TestResourceReaderConfinement(t *testing.T) {
 	t.Parallel()
 
+	cat, symlinkSupported := confinedCatalog(t)
+	assertBadPaths(t, cat)
+	assertSymlinkReads(t, cat, symlinkSupported)
+	assertMissingResource(t, cat)
+	assertBundledFiles(t, cat)
+}
+
+func manyFilesCatalog(t *testing.T) *Catalog {
+	t.Helper()
 	opts := isolatedOpts(t)
 	skillDir := writeSkillFile(t, filepath.Join(opts.WorkspaceRoot, ".agents", "skills"), "many-files",
 		"---\nname: many-files\ndescription: slicing test\n---\nalpha\nbeta\ngamma\ndelta\n")
-
 	// Create 55 bundled files (exceeding MaxSkillPackageFiles = 50).
 	assetsDir := filepath.Join(skillDir, "assets")
 	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
@@ -396,12 +418,15 @@ func TestLineSlicingAndBundledFileCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-
 	cat, err := Discover(opts)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
+	return cat
+}
 
+func assertCompleteRead(t *testing.T, cat *Catalog) *ReadResult {
+	t.Helper()
 	// Complete read: 8 lines total (4 frontmatter + 4 body), BundledFiles capped at 50 of 55.
 	full, err := ReadFromCatalog(cat, "many-files", SkillFilename, 0, 0)
 	if err != nil {
@@ -419,7 +444,11 @@ func TestLineSlicingAndBundledFileCap(t *testing.T) {
 	if !slices.IsSorted(full.BundledFiles) {
 		t.Errorf("BundledFiles not sorted lexicographically")
 	}
+	return full
+}
 
+func assertPartialRead(t *testing.T, cat *Catalog) {
+	t.Helper()
 	// Truncated read (limit=2): MUST NOT include BundledFiles.
 	partial, err := ReadFromCatalog(cat, "many-files", SkillFilename, 0, 2)
 	if err != nil {
@@ -431,7 +460,10 @@ func TestLineSlicingAndBundledFileCap(t *testing.T) {
 	if len(partial.BundledFiles) != 0 {
 		t.Errorf("truncated read must not populate BundledFiles, got %d", len(partial.BundledFiles))
 	}
+}
 
+func assertOffsetRead(t *testing.T, cat *Catalog) {
+	t.Helper()
 	// Non-zero offset read: MUST NOT include BundledFiles.
 	offsetRead, err := ReadFromCatalog(cat, "many-files", SkillFilename, 4, 0)
 	if err != nil {
@@ -446,7 +478,10 @@ func TestLineSlicingAndBundledFileCap(t *testing.T) {
 	if len(offsetRead.BundledFiles) != 0 {
 		t.Errorf("non-zero offset read must not populate BundledFiles, got %d", len(offsetRead.BundledFiles))
 	}
+}
 
+func assertPastEOF(t *testing.T, cat *Catalog) {
+	t.Helper()
 	// Offset beyond EOF returns 0 lines and Truncated=false.
 	pastEOF, err := ReadFromCatalog(cat, "many-files", SkillFilename, 99, 10)
 	if err != nil {
@@ -455,7 +490,10 @@ func TestLineSlicingAndBundledFileCap(t *testing.T) {
 	if pastEOF.ReturnedLines != 0 || pastEOF.Truncated || pastEOF.Content != "" {
 		t.Errorf("pastEOF = (%d, %v, %q), want (0, false, \"\")", pastEOF.ReturnedLines, pastEOF.Truncated, pastEOF.Content)
 	}
+}
 
+func assertFormattedMany(t *testing.T, cat *Catalog, full *ReadResult) {
+	t.Helper()
 	// Formatting outputs contain zero em-dashes and include bundled resource cap info.
 	catText := FormatCatalog(cat)
 	resText := FormatReadResult(full)
@@ -465,6 +503,20 @@ func TestLineSlicingAndBundledFileCap(t *testing.T) {
 	if !strings.Contains(resText, "assets/f000.txt") {
 		t.Errorf("FormatReadResult should include bundled files, got:\n%s", resText)
 	}
+}
+
+// Property: Line slicing returns exact line ranges, sets Truncated iff trailing lines remain,
+// and caps BundledFiles at MaxSkillPackageFiles (50) only on complete un-truncated SKILL.md reads.
+// Fault detected: Off-by-one slicing, bundled files emitted on partial read, or missing 50-file cap.
+func TestLineSlicingAndBundledFileCap(t *testing.T) {
+	t.Parallel()
+
+	cat := manyFilesCatalog(t)
+	full := assertCompleteRead(t, cat)
+	assertPartialRead(t, cat)
+	assertOffsetRead(t, cat)
+	assertPastEOF(t, cat)
+	assertFormattedMany(t, cat, full)
 }
 
 // Property: Registry supports concurrent List, Read, and SetOptions without data races.
@@ -499,6 +551,74 @@ func TestRegistryConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func setupInternalLink(t *testing.T) (*Catalog, string) {
+	t.Helper()
+	opts := isolatedOpts(t)
+	sharedDir := writeSkillFile(t, opts.WorkspaceRoot, "shared_skill",
+		"---\nname: internal-linked\ndescription: in-workspace linked skill\n---\nshared body\n")
+	if err := os.WriteFile(filepath.Join(sharedDir, "note.txt"), []byte("INSIDE_OK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Another file in WorkspaceRoot outside shared_skill to verify per-skill confinement.
+	otherWSFile := filepath.Join(opts.WorkspaceRoot, "other_ws_secret.txt")
+	if err := os.WriteFile(otherWSFile, []byte("OTHER_WS"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../other_ws_secret.txt", filepath.Join(sharedDir, "escape_skill.txt")); err != nil {
+		t.Fatal(err)
+	}
+	repoSkillsDir := filepath.Join(opts.WorkspaceRoot, ".agents", "skills")
+	if err := os.MkdirAll(repoSkillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(repoSkillsDir, "internal")
+	if err := os.Symlink("../../shared_skill", linkPath); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := Discover(opts)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	sk, ok := cat.Lookup("internal-linked")
+	if !ok || sk.Scope != ScopeRepo {
+		t.Fatalf("in-workspace relative symlink skill = (%+v, %v), want ScopeRepo", sk, ok)
+	}
+	if len(cat.Warnings) != 0 {
+		t.Errorf("unexpected warnings for valid in-workspace symlink: %v", cat.Warnings)
+	}
+	return cat, linkPath
+}
+
+func assertInternalLink(t *testing.T, cat *Catalog) {
+	t.Helper()
+	res, err := ReadFromCatalog(cat, "internal-linked", "note.txt", 0, 0)
+	if err != nil || strings.TrimSpace(res.Content) != "INSIDE_OK" {
+		t.Fatalf("ReadFromCatalog(note.txt) = (%+v, %v), want INSIDE_OK", res, err)
+	}
+	if _, err := ReadFromCatalog(cat, "internal-linked", "escape_skill.txt", 0, 0); !errors.Is(err, ErrInvalidResource) {
+		t.Errorf("resource symlink escaping skill dir should fail with ErrInvalidResource, got %v", err)
+	}
+}
+
+func assertTOCTOUSwap(t *testing.T, cat *Catalog, linkPath string) {
+	t.Helper()
+	// Simulate TOCTOU symlink swap: replace .agents/skills/internal with an outside target after Discover.
+	outsideTarget := writeSkillFile(t, t.TempDir(), "outside-swap",
+		"---\nname: outside-swap\ndescription: swapped\n---\nswap\n")
+	if err := os.WriteFile(filepath.Join(outsideTarget, "note.txt"), []byte("SWAPPED_OUTSIDE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideTarget, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if swappedRes, err := ReadFromCatalog(cat, "internal-linked", "note.txt", 0, 0); err == nil {
+		t.Fatalf("TOCTOU symlink swap succeeded with content %q; must be rejected", swappedRes.Content)
+	}
 }
 
 // Property: Repo-scoped skill discovery and reads remain strictly confined inside WorkspaceRoot
@@ -598,64 +718,9 @@ func TestRepoSymlinkConfinementAndUserSymlinkSupport(t *testing.T) {
 	t.Run("repo_in_workspace_relative_symlink_and_toctou_swap", func(t *testing.T) {
 		t.Parallel()
 
-		opts := isolatedOpts(t)
-		sharedDir := writeSkillFile(t, opts.WorkspaceRoot, "shared_skill",
-			"---\nname: internal-linked\ndescription: in-workspace linked skill\n---\nshared body\n")
-		if err := os.WriteFile(filepath.Join(sharedDir, "note.txt"), []byte("INSIDE_OK"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		// Another file in WorkspaceRoot outside shared_skill to verify per-skill confinement.
-		otherWSFile := filepath.Join(opts.WorkspaceRoot, "other_ws_secret.txt")
-		if err := os.WriteFile(otherWSFile, []byte("OTHER_WS"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink("../other_ws_secret.txt", filepath.Join(sharedDir, "escape_skill.txt")); err != nil {
-			t.Fatal(err)
-		}
-
-		repoSkillsDir := filepath.Join(opts.WorkspaceRoot, ".agents", "skills")
-		if err := os.MkdirAll(repoSkillsDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		linkPath := filepath.Join(repoSkillsDir, "internal")
-		if err := os.Symlink("../../shared_skill", linkPath); err != nil {
-			t.Fatal(err)
-		}
-
-		cat, err := Discover(opts)
-		if err != nil {
-			t.Fatalf("Discover: %v", err)
-		}
-		sk, ok := cat.Lookup("internal-linked")
-		if !ok || sk.Scope != ScopeRepo {
-			t.Fatalf("in-workspace relative symlink skill = (%+v, %v), want ScopeRepo", sk, ok)
-		}
-		if len(cat.Warnings) != 0 {
-			t.Errorf("unexpected warnings for valid in-workspace symlink: %v", cat.Warnings)
-		}
-		res, err := ReadFromCatalog(cat, "internal-linked", "note.txt", 0, 0)
-		if err != nil || strings.TrimSpace(res.Content) != "INSIDE_OK" {
-			t.Fatalf("ReadFromCatalog(note.txt) = (%+v, %v), want INSIDE_OK", res, err)
-		}
-		if _, err := ReadFromCatalog(cat, "internal-linked", "escape_skill.txt", 0, 0); !errors.Is(err, ErrInvalidResource) {
-			t.Errorf("resource symlink escaping skill dir should fail with ErrInvalidResource, got %v", err)
-		}
-
-		// Simulate TOCTOU symlink swap: replace .agents/skills/internal with an outside target after Discover.
-		outsideTarget := writeSkillFile(t, t.TempDir(), "outside-swap",
-			"---\nname: outside-swap\ndescription: swapped\n---\nswap\n")
-		if err := os.WriteFile(filepath.Join(outsideTarget, "note.txt"), []byte("SWAPPED_OUTSIDE"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Remove(linkPath); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(outsideTarget, linkPath); err != nil {
-			t.Fatal(err)
-		}
-		if swappedRes, err := ReadFromCatalog(cat, "internal-linked", "note.txt", 0, 0); err == nil {
-			t.Fatalf("TOCTOU symlink swap succeeded with content %q; must be rejected", swappedRes.Content)
-		}
+		cat, linkPath := setupInternalLink(t)
+		assertInternalLink(t, cat)
+		assertTOCTOUSwap(t, cat, linkPath)
 	})
 
 	t.Run("user_scoped_symlink_allowed_with_skill_confinement", func(t *testing.T) {

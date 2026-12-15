@@ -260,39 +260,15 @@ func (st *discoveryState) scanRepoRoots(wsRoot string, includeClaude bool) {
 
 func (st *discoveryState) scanConfinedRepoSkillsDir(wsHandle *os.Root, wsRoot, relSkillsDir string) {
 	fullSkillsDir := filepath.Join(wsRoot, filepath.FromSlash(relSkillsDir))
-	fi, statErr := wsHandle.Stat(relSkillsDir)
-	if statErr != nil {
-		if !errors.Is(statErr, fs.ErrNotExist) {
-			st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skills dir %q: %v", ScopeRepo, fullSkillsDir, statErr))
-		} else if _, lstatErr := os.Lstat(fullSkillsDir); lstatErr == nil {
-			st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skills dir %q: %v", ScopeRepo, fullSkillsDir, statErr))
-		}
-		return
-	}
-	if !fi.IsDir() {
-		st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skills dir %q: not a directory", ScopeRepo, fullSkillsDir))
-		return
-	}
-
-	skillsDirRoot, err := wsHandle.OpenRoot(relSkillsDir)
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skills dir %q: %v", ScopeRepo, fullSkillsDir, err))
-		} else if _, lstatErr := os.Lstat(fullSkillsDir); lstatErr == nil {
-			st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skills dir %q: %v", ScopeRepo, fullSkillsDir, err))
-		}
+	skillsDirRoot, ok := st.openRepoSkillsDir(wsHandle, fullSkillsDir, relSkillsDir)
+	if !ok {
 		return
 	}
 	defer func() { _ = skillsDirRoot.Close() }()
 
-	canonDir := filepath.Clean(fullSkillsDir)
-	if resolved, evalErr := filepath.EvalSymlinks(canonDir); evalErr == nil {
-		canonDir = resolved
-	}
-	if _, already := st.scannedRoots[canonDir]; already {
+	if st.markScanned(fullSkillsDir) {
 		return
 	}
-	st.scannedRoots[canonDir] = struct{}{}
 
 	entries, err := fs.ReadDir(skillsDirRoot.FS(), ".")
 	if err != nil {
@@ -301,55 +277,92 @@ func (st *discoveryState) scanConfinedRepoSkillsDir(wsHandle *os.Root, wsRoot, r
 	}
 
 	for _, entry := range entries {
-		entryName := entry.Name()
-		isSymlink := entry.Type()&fs.ModeSymlink != 0
-		if !entry.IsDir() && !isSymlink {
-			continue
-		}
-
-		subDir := filepath.Join(fullSkillsDir, entryName)
-		repoRelDir := path.Join(relSkillsDir, entryName)
-		childInfo, childStatErr := wsHandle.Stat(repoRelDir)
-		if childStatErr != nil {
-			if isSymlink {
-				st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skill in %q: %v", ScopeRepo, subDir, childStatErr))
-			}
-			continue
-		}
-		if !childInfo.IsDir() {
-			continue
-		}
-
-		skillRoot, openErr := wsHandle.OpenRoot(repoRelDir)
-		if openErr != nil {
-			st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skill in %q: %v", ScopeRepo, subDir, openErr))
-			continue
-		}
-
-		data, found, readErr := readConfinedRootFile(skillRoot, SkillFilename)
-		_ = skillRoot.Close()
-		if readErr != nil {
-			st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skill in %q: %v", ScopeRepo, subDir, readErr))
-			continue
-		}
-		if !found {
-			continue
-		}
-
-		st.addParsedSkill(data, entryName, ScopeRepo, subDir, filepath.Join(subDir, SkillFilename), "", wsRoot, repoRelDir)
+		st.scanRepoSkill(wsHandle, wsRoot, fullSkillsDir, relSkillsDir, entry)
 	}
+}
+
+func (st *discoveryState) openRepoSkillsDir(wsHandle *os.Root, fullSkillsDir, relSkillsDir string) (*os.Root, bool) {
+	fi, statErr := wsHandle.Stat(relSkillsDir)
+	if statErr != nil {
+		st.warnRepoSkillsDir(fullSkillsDir, statErr)
+		return nil, false
+	}
+	if !fi.IsDir() {
+		st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skills dir %q: not a directory", ScopeRepo, fullSkillsDir))
+		return nil, false
+	}
+	skillsDirRoot, err := wsHandle.OpenRoot(relSkillsDir)
+	if err != nil {
+		st.warnRepoSkillsDir(fullSkillsDir, err)
+		return nil, false
+	}
+	return skillsDirRoot, true
+}
+
+func (st *discoveryState) warnRepoSkillsDir(fullSkillsDir string, err error) {
+	if errors.Is(err, fs.ErrNotExist) {
+		if _, lstatErr := os.Lstat(fullSkillsDir); lstatErr != nil {
+			return
+		}
+	}
+	st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skills dir %q: %v", ScopeRepo, fullSkillsDir, err))
+}
+
+func (st *discoveryState) markScanned(dir string) bool {
+	canonDir := filepath.Clean(dir)
+	if resolved, evalErr := filepath.EvalSymlinks(canonDir); evalErr == nil {
+		canonDir = resolved
+	}
+	if _, already := st.scannedRoots[canonDir]; already {
+		return true
+	}
+	st.scannedRoots[canonDir] = struct{}{}
+	return false
+}
+
+func (st *discoveryState) scanRepoSkill(wsHandle *os.Root, wsRoot, fullSkillsDir, relSkillsDir string, entry fs.DirEntry) {
+	entryName := entry.Name()
+	isSymlink := entry.Type()&fs.ModeSymlink != 0
+	if !entry.IsDir() && !isSymlink {
+		return
+	}
+	subDir := filepath.Join(fullSkillsDir, entryName)
+	repoRelDir := path.Join(relSkillsDir, entryName)
+	childInfo, childStatErr := wsHandle.Stat(repoRelDir)
+	if childStatErr != nil {
+		if isSymlink {
+			st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skill in %q: %v", ScopeRepo, subDir, childStatErr))
+		}
+		return
+	}
+	if !childInfo.IsDir() {
+		return
+	}
+	skillRoot, openErr := wsHandle.OpenRoot(repoRelDir)
+	if openErr != nil {
+		st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skill in %q: %v", ScopeRepo, subDir, openErr))
+		return
+	}
+	data, found, readErr := readConfinedRootFile(skillRoot, SkillFilename)
+	_ = skillRoot.Close()
+	if readErr != nil {
+		st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skill in %q: %v", ScopeRepo, subDir, readErr))
+		return
+	}
+	if !found {
+		return
+	}
+	st.addParsedSkill(skillParseInput{
+		raw: data, dirBase: entryName, scope: ScopeRepo, dir: subDir,
+		sourcePath: filepath.Join(subDir, SkillFilename), workspaceRoot: wsRoot, repoRelDir: repoRelDir,
+	})
 }
 
 func (st *discoveryState) scanDiskRoot(dir string, scope Scope) {
 	cleanDir := filepath.Clean(dir)
-	canonDir := cleanDir
-	if resolved, err := filepath.EvalSymlinks(cleanDir); err == nil {
-		canonDir = resolved
-	}
-	if _, already := st.scannedRoots[canonDir]; already {
+	if st.markScanned(cleanDir) {
 		return
 	}
-	st.scannedRoots[canonDir] = struct{}{}
 
 	fi, err := os.Stat(cleanDir)
 	if err != nil {
@@ -387,7 +400,16 @@ func (st *discoveryState) scanDiskRoot(dir string, scope Scope) {
 			continue
 		}
 
-		st.addParsedSkill(data, entry.Name(), scope, subDir, filepath.Join(subDir, SkillFilename), "", "", "")
+		st.addParsedSkill(skillParseInput{
+			raw:           data,
+			dirBase:       entry.Name(),
+			scope:         scope,
+			dir:           subDir,
+			sourcePath:    filepath.Join(subDir, SkillFilename),
+			builtinDir:    "",
+			workspaceRoot: "",
+			repoRelDir:    "",
+		})
 	}
 }
 
@@ -411,22 +433,42 @@ func (st *discoveryState) scanBuiltinRoot() {
 			}
 			continue
 		}
-		st.addParsedSkill(data, entry.Name(), ScopeBuiltin, builtinDir, srcPath, builtinDir, "", "")
+		st.addParsedSkill(skillParseInput{
+			raw:           data,
+			dirBase:       entry.Name(),
+			scope:         ScopeBuiltin,
+			dir:           builtinDir,
+			sourcePath:    srcPath,
+			builtinDir:    builtinDir,
+			workspaceRoot: "",
+			repoRelDir:    "",
+		})
 	}
 }
 
-func (st *discoveryState) addParsedSkill(raw []byte, dirBase string, scope Scope, dir, sourcePath, builtinDir, workspaceRoot, repoRelDir string) {
-	sk, err := parseSkillFrontmatter(raw, dirBase, scope, dir, sourcePath, builtinDir)
+type skillParseInput struct {
+	raw           []byte
+	dirBase       string
+	scope         Scope
+	dir           string
+	sourcePath    string
+	builtinDir    string
+	workspaceRoot string
+	repoRelDir    string
+}
+
+func (st *discoveryState) addParsedSkill(in skillParseInput) {
+	sk, err := parseSkillFrontmatter(in.raw, in.dirBase, in.scope, in.dir, in.sourcePath, in.builtinDir)
 	if err != nil {
-		st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skill %q: %v", scope, sourcePath, err))
+		st.warnings = append(st.warnings, fmt.Sprintf("skipping %s skill %q: %v", in.scope, in.sourcePath, err))
 		return
 	}
-	sk.workspaceRoot = workspaceRoot
-	sk.repoRelDir = repoRelDir
+	sk.workspaceRoot = in.workspaceRoot
+	sk.repoRelDir = in.repoRelDir
 
 	key := strings.ToLower(sk.Name)
 	if prev, exists := st.seenNames[key]; exists {
-		st.warnings = append(st.warnings, fmt.Sprintf("skill %q (%s) shadowed by %q (%s)", sk.Name, scope, prev.Name, prev.Scope))
+		st.warnings = append(st.warnings, fmt.Sprintf("skill %q (%s) shadowed by %q (%s)", sk.Name, in.scope, prev.Name, prev.Scope))
 		return
 	}
 	st.seenNames[key] = sk
@@ -442,7 +484,7 @@ func parseSkillFrontmatter(raw []byte, dirBase string, scope Scope, dir, sourceP
 
 	var fm frontmatter
 	if err := yaml.Unmarshal([]byte(yamlBlock), &fm); err != nil {
-		return Skill{}, fmt.Errorf("invalid YAML frontmatter: %v", err)
+		return Skill{}, fmt.Errorf("invalid YAML frontmatter: %w", err)
 	}
 
 	name := collapseWhitespace(fm.Name)
@@ -603,7 +645,7 @@ func readSkillResource(sk Skill, relResource string) ([]byte, error) {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil, fmt.Errorf("%w: %s/%s", ErrResourceNotFound, sk.Name, relResource)
 			}
-			return nil, fmt.Errorf("%w: %v", ErrInvalidResource, err)
+			return nil, fmt.Errorf("%w: %w", ErrInvalidResource, err)
 		}
 		if info.IsDir() || !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("%w: %q is not a regular file", ErrInvalidResource, relResource)
@@ -658,7 +700,7 @@ func openSkillRoot(sk Skill) (*os.Root, func(), error) {
 		skillRoot, err := openSubDirRoot(wsRoot, sk.repoRelDir)
 		if err != nil {
 			_ = wsRoot.Close()
-			return nil, nil, fmt.Errorf("%w: open repo skill root %q: %v", ErrInvalidResource, sk.repoRelDir, err)
+			return nil, nil, fmt.Errorf("%w: open repo skill root %q: %w", ErrInvalidResource, sk.repoRelDir, err)
 		}
 		cleanup := func() {
 			_ = skillRoot.Close()
@@ -694,7 +736,7 @@ func readConfinedRootFile(root *os.Root, relPath string) ([]byte, bool, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, nil
 		}
-		return nil, false, fmt.Errorf("%w: %v", ErrInvalidResource, err)
+		return nil, false, fmt.Errorf("%w: %w", ErrInvalidResource, err)
 	}
 	if preInfo.IsDir() || !preInfo.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("%w: %q is not a regular file", ErrInvalidResource, relPath)
@@ -705,7 +747,7 @@ func readConfinedRootFile(root *os.Root, relPath string) ([]byte, bool, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, nil
 		}
-		return nil, false, fmt.Errorf("%w: %v", ErrInvalidResource, err)
+		return nil, false, fmt.Errorf("%w: %w", ErrInvalidResource, err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -737,7 +779,7 @@ func listBundledFiles(sk Skill) ([]string, bool, int, error) {
 		}
 		err = fs.WalkDir(subFS, ".", func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
-				return nil
+				return walkErr
 			}
 			if p == "." || p == SkillFilename || d.IsDir() {
 				return nil
@@ -759,7 +801,7 @@ func listBundledFiles(sk Skill) ([]string, bool, int, error) {
 
 		err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
-				return nil
+				return walkErr
 			}
 			if p == "." || p == SkillFilename {
 				return nil

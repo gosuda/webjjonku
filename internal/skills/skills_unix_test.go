@@ -115,10 +115,11 @@ func TestFIFODoesNotDeadlockDiscoverOrRead(t *testing.T) {
 	t.Run("repo_skills_dir_fifo", func(t *testing.T) {
 		t.Parallel()
 
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+
 		for _, relDir := range []string{".webjjonku/skills", ".agents/skills", ".claude/skills"} {
 			t.Run(strings.ReplaceAll(relDir, "/", "_"), func(t *testing.T) {
-				t.Parallel()
-
 				opts := isolatedOpts(t)
 				opts.IncludeClaudeSkills = true
 				fifoDir := filepath.Join(opts.WorkspaceRoot, filepath.FromSlash(relDir))
@@ -139,6 +140,7 @@ func TestFIFODoesNotDeadlockDiscoverOrRead(t *testing.T) {
 					done <- outcome{cat: cat, err: err}
 				}()
 
+				timer.Reset(time.Second)
 				select {
 				case out := <-done:
 					if out.err != nil {
@@ -152,7 +154,7 @@ func TestFIFODoesNotDeadlockDiscoverOrRead(t *testing.T) {
 							t.Errorf("warning contains em-dash: %q", w)
 						}
 					}
-				case <-time.After(1 * time.Second):
+				case <-timer.C:
 					t.Fatalf("Discover deadlocked on FIFO repo skills dir %s", relDir)
 				}
 			})
