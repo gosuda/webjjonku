@@ -8,6 +8,103 @@ import (
 	"testing"
 )
 
+func TestGeneratedMountIDDoesNotReplaceLiveMount(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, id string }{
+		{"generated", ""},
+		{"explicit", "mount-3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mgr, err := NewManager([]string{t.TempDir()}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = mgr.Close() }()
+			static := mgr.ActiveRoot()
+			attach := func(id, alias string) Mount {
+				t.Helper()
+				mt, err := mgr.AttachMount(Mount{ID: id, Alias: alias, Root: t.TempDir(), Env: []string{"PROJECT=" + alias}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return mt
+			}
+			a := attach("", "a")
+			b := attach(tc.id, "b")
+			if tc.id != "" && b.ID != tc.id {
+				t.Fatalf("explicit ID = %q, want %q", b.ID, tc.id)
+			}
+			if err := mgr.DetachMount(a.ID); err != nil {
+				t.Fatal(err)
+			}
+			c := attach("", "c")
+			check := func(mt Mount) {
+				t.Helper()
+				res, err := mgr.ResolvePathInWorkspace(mt.Alias, ".")
+				if err != nil || res.AbsPath != mt.Root {
+					t.Fatalf("resolve %q after mount churn = %q, %v; want %q", mt.Alias, res.AbsPath, err, mt.Root)
+				}
+				if env := mgr.EnvForPath(res.AbsPath); len(env) != 1 || env[0] != "PROJECT="+mt.Alias {
+					t.Fatalf("environment for %q = %v", mt.Alias, env)
+				}
+			}
+			check(b)
+			if err := mgr.DetachMount(b.ID); err != nil {
+				t.Fatal(err)
+			}
+			check(c)
+			if got, err := mgr.RootForWorkspace(static); err != nil || got != static {
+				t.Fatalf("static root after detach = %q, %v; want %q", got, err, static)
+			}
+		})
+	}
+}
+
+func TestExplicitMountReplacementReleasesOnlyUnusedRoots(t *testing.T) {
+	t.Parallel()
+	mgr, err := NewManager([]string{t.TempDir()}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close() }()
+	attach := func(root string) Mount {
+		t.Helper()
+		mt, err := mgr.AttachMount(Mount{ID: "editor", Alias: "project", Root: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mt
+	}
+	static := mgr.ActiveRoot()
+	attach(static)
+	old := attach(t.TempDir())
+	if _, err := mgr.OpenRoot(static); err != nil {
+		t.Fatalf("replacing a shared mount dropped its static root: %v", err)
+	}
+	handle, err := mgr.OpenRoot(old.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const chat = "c_0123456789ab"
+	if !mgr.RestoreActiveRootFor(chat, old.Root) {
+		t.Fatal("could not select the original mount")
+	}
+	current := attach(t.TempDir())
+	if got, err := mgr.RootForWorkspace(old.Alias); err != nil || got != current.Root {
+		t.Fatalf("replacement alias = %q, %v; want %q", got, err, current.Root)
+	}
+	if _, err := mgr.OpenRoot(old.Root); !errors.Is(err, ErrOutsideWorkspace) {
+		t.Fatalf("opening replaced root: got %v, want ErrOutsideWorkspace", err)
+	}
+	if _, err := handle.Stat("."); err == nil {
+		t.Fatal("handle for the replaced root is still usable")
+	}
+	if got := mgr.ActiveRootFor(chat); got != static || !mgr.WorkspaceChangedFor(chat) {
+		t.Fatalf("chat after replacement = %q, changed=%v; want %q, changed=true", got, mgr.WorkspaceChangedFor(chat), static)
+	}
+}
+
 func TestMountsAliasRoutingEnvIsolationAndDotGitGuard(t *testing.T) {
 	t.Parallel()
 

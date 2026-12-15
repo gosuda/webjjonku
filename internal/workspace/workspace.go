@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -108,6 +109,7 @@ type Manager struct {
 	mu               sync.RWMutex // guards roots, mounts, activeRoot, openRoots, workspaceChanged, sessions, closed
 	roots            []string
 	mounts           []*Mount
+	mountSeq         uint64
 	activeRoot       string
 	openRoots        map[string]*os.Root
 	workspaceChanged bool
@@ -198,25 +200,37 @@ func (m *Manager) activeRootForLocked(chatID string) string {
 	return m.activeRoot
 }
 
-// RestoreActiveRootFor binds a previously persisted activeRoot for an explicit chatID
-// if targetPath still exists inside allowed roots, without flipping workspaceChanged.
+// TouchChatRoot reports whether the chat's root selection, including the default, is cached and refreshes its recency.
+func (m *Manager) TouchChatRoot(chatID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.sessions[chatID]
+	if st == nil {
+		return false
+	}
+	m.sessionOrder.MoveToFront(st.elem)
+	return true
+}
+
+// RestoreActiveRootFor caches an explicit chat's persisted root or its absence
+// without replacing a live selection or changing the workspace-changed flag.
 func (m *Manager) RestoreActiveRootFor(chatID, targetPath string) bool {
-	if !chatctx.IsExplicitID(chatID) || strings.TrimSpace(targetPath) == "" {
+	if !chatctx.IsExplicitID(chatID) {
 		return false
 	}
 	canon, err := m.validateExistingDir(targetPath)
-	if err != nil {
-		return false
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return false
 	}
+	st := m.touchChatLocked(chatID)
+	if err != nil {
+		return false
+	}
 	if _, _, allowed := m.matchAllowedRootLocked(canon); !allowed {
 		return false
 	}
-	st := m.touchChatLocked(chatID)
 	if st.activeRoot == "" {
 		st.activeRoot = canon
 	}
@@ -309,15 +323,18 @@ func (m *Manager) AttachMount(in Mount) (Mount, error) {
 	}
 
 	id := strings.TrimSpace(in.ID)
+	var oldRoot string
 	if id == "" {
-		id = fmt.Sprintf("mount-%d", len(m.mounts)+1)
-	}
-	// Replace existing mount with same ID if re-attaching.
-	for i, existing := range m.mounts {
-		if existing.ID == id {
-			m.mounts = append(m.mounts[:i], m.mounts[i+1:]...)
-			break
+		m.mountSeq = max(m.mountSeq, uint64(len(m.mounts)))
+		for {
+			m.mountSeq++
+			id = fmt.Sprintf("mount-%d", m.mountSeq)
+			if m.findMountIndexLocked(id) < 0 {
+				break
+			}
 		}
+	} else if idx := m.findMountIndexLocked(id); idx >= 0 {
+		oldRoot = m.removeMountLocked(idx)
 	}
 
 	aliasBase := sanitizeMountAlias(in.Alias)
@@ -351,13 +368,17 @@ func (m *Manager) AttachMount(in Mount) (Mount, error) {
 		m.workspaceChanged = true
 	}
 
+	var closeErr error
+	if oldRoot != "" {
+		closeErr = m.releaseMountRootLocked(oldRoot)
+	}
 	return Mount{
 		ID:       mt.ID,
 		Alias:    mt.Alias,
 		Root:     mt.Root,
 		GitName:  mt.GitName,
 		GitEmail: mt.GitEmail,
-	}, nil
+	}, closeErr
 }
 
 // DetachMount removes an attached mount by ID, wipes its in-memory shell environment,
@@ -369,58 +390,40 @@ func (m *Manager) DetachMount(id string) error {
 		return ErrClosed
 	}
 
-	idx := -1
-	for i, mt := range m.mounts {
-		if mt.ID == id {
-			idx = i
-			break
-		}
-	}
+	idx := m.findMountIndexLocked(id)
 	if idx < 0 {
 		return fmt.Errorf("mount %q: %w", id, ErrRootNotFound)
 	}
+	root := m.removeMountLocked(idx)
+	return m.releaseMountRootLocked(root)
+}
 
+func (m *Manager) findMountIndexLocked(id string) int {
+	for i, mt := range m.mounts {
+		if mt.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *Manager) removeMountLocked(idx int) string {
 	removed := m.mounts[idx]
-	// Wipe in-memory environment snapshot immediately on detach.
 	clear(removed.Env)
-	removed.Env = nil
-	m.mounts = append(m.mounts[:idx], m.mounts[idx+1:]...)
+	m.mounts = slices.Delete(m.mounts, idx, idx+1)
+	return removed.Root
+}
 
-	stillUsed := false
+func (m *Manager) releaseMountRootLocked(root string) error {
 	for _, mt := range m.mounts {
-		if mt.Root == removed.Root {
-			stillUsed = true
-			break
+		if samePath(mt.Root, root, m.env.goos) {
+			return nil
 		}
 	}
-	if !stillUsed {
-		if rIdx := m.findRootIndexLocked(removed.Root); rIdx >= 0 {
-			m.roots = append(m.roots[:rIdx], m.roots[rIdx+1:]...)
-		}
+	if idx := m.findRootIndexLocked(root); idx >= 0 {
+		return m.removeRootLocked(idx)
 	}
-
-	var closeErrs []error
-	for cachedPath, handle := range m.openRoots {
-		if _, _, ok := m.matchAllowedRootLocked(cachedPath); !ok {
-			if err := handle.Close(); err != nil {
-				closeErrs = append(closeErrs, err)
-			}
-			delete(m.openRoots, cachedPath)
-		}
-	}
-
-	if m.activeRoot != "" {
-		if _, _, ok := m.matchAllowedRootLocked(m.activeRoot); !ok {
-			if len(m.roots) > 0 {
-				m.activeRoot = m.roots[0]
-			} else {
-				m.activeRoot = ""
-			}
-			m.workspaceChanged = true
-		}
-	}
-	m.pruneInvalidSessionRootsLocked()
-	return errors.Join(closeErrs...)
+	return nil
 }
 
 // UpdateMountEnv replaces the in-memory shell environment snapshot for mount id.
@@ -646,7 +649,11 @@ func (m *Manager) RemoveRoot(dir string) error {
 		return fmt.Errorf("%q: %w", dir, ErrRootNotFound)
 	}
 
-	m.roots = append(m.roots[:idx], m.roots[idx+1:]...)
+	return m.removeRootLocked(idx)
+}
+
+func (m *Manager) removeRootLocked(idx int) error {
+	m.roots = slices.Delete(m.roots, idx, idx+1)
 
 	var closeErrs []error
 	for cachedPath, handle := range m.openRoots {
