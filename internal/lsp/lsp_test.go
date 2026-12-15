@@ -940,6 +940,94 @@ func TestConcurrentSyncDocumentWireOrder(t *testing.T) {
 	}
 }
 
+func TestApplyFileEditsInvalidLaterRangeLeavesFilesUnchanged(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	first := filepath.Join(root, "a.go")
+	last := filepath.Join(root, "b.go")
+	const original = "package old\n"
+	for _, path := range []string{first, last} {
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	valid := TextEdit{Range: Range{Start: Position{Character: 8}, End: Position{Character: 11}}, NewText: "renamed"}
+	invalid := valid
+	invalid.Range.Start, invalid.Range.End = valid.Range.End, valid.Range.Start
+	applied, err := NewPool().applyFileEdits(root, nil, map[string][]TextEdit{
+		first: {valid},
+		last:  {invalid},
+	})
+	if err == nil || !strings.Contains(err.Error(), "b.go") || len(applied) != 0 {
+		t.Errorf("applied = %v, err = %v, want failure at b.go with no edits", applied, err)
+	}
+	for _, path := range []string{first, last} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != original {
+			t.Errorf("%s after invalid edit = %q, %v, want %q", path, got, err, original)
+		}
+	}
+}
+
+func TestApplyFileEditsRollsBackOnConcurrentChange(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	first := filepath.Join(root, "a.go")
+	second := filepath.Join(root, "b.go")
+	last := filepath.Join(root, "c.go")
+	const original = "package old\n"
+	const concurrent = "package user\n"
+	edit := TextEdit{Range: Range{Start: Position{Character: 8}, End: Position{Character: 11}}, NewText: "renamed"}
+	edits := make(map[string][]TextEdit)
+	for _, path := range []string{first, second, last} {
+		if err := os.WriteFile(path, []byte(original), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		edits[path] = []TextEdit{edit}
+	}
+	pool := NewPool(WithWriteValidator(func(path string) error {
+		if path == last {
+			return os.WriteFile(second, []byte(concurrent), 0o600)
+		}
+		return nil
+	}))
+
+	applied, err := pool.applyFileEdits(root, nil, edits)
+	if err == nil || !strings.Contains(err.Error(), "b.go") || len(applied) != 0 {
+		t.Errorf("applied = %v, err = %v, want conflict at b.go with no edits left", applied, err)
+	}
+	for path, want := range map[string]string{first: original, second: concurrent, last: original} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s after conflict = %q, %v, want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestWorkspaceSymbolsPreferLiveRootThenProjectAndServer(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	keys := []serverKey{
+		{name: "root-a", root: root},
+		{name: "root-b", root: root},
+		{name: "z", root: filepath.Join(root, "a")},
+		{name: "a", root: filepath.Join(root, "b")},
+	}
+	pool := NewPool()
+	for _, key := range keys {
+		pool.clients[key] = &client{spec: ServerSpec{Name: key.name}, rootDir: key.root, conn: &rpcConn{}}
+	}
+	for _, want := range keys {
+		got := pool.getOrStartForWorkspace(t.Context(), root)
+		if got != pool.clients[want] {
+			t.Fatalf("workspace symbols did not select %+v", want)
+		}
+		got.closing.Store(true)
+	}
+}
+
 func TestSymlinkEscapeBlocked(t *testing.T) {
 	t.Parallel()
 

@@ -97,6 +97,16 @@ type serverKey struct {
 	root string
 }
 
+func (k serverKey) preferredForWorkspace(other serverKey, root string) bool {
+	if k.root == other.root {
+		return k.name < other.name
+	}
+	if k.root == root || other.root == root {
+		return k.root == root
+	}
+	return k.root < other.root
+}
+
 type startCall struct {
 	done chan struct{}
 }
@@ -593,7 +603,7 @@ func (p *Pool) execRename(ctx context.Context, root, absPath, content string, re
 	if req.Apply {
 		applied, err = p.applyFileEdits(root, c, fileEdits)
 		if err != nil {
-			return Response{}, err
+			return Response{Applied: applied}, err
 		}
 	}
 
@@ -669,7 +679,7 @@ func (p *Pool) execCodeActions(ctx context.Context, root, absPath, content strin
 			}
 			applied, err = p.applyFileEdits(root, c, fileEdits)
 			if err != nil {
-				return Response{}, err
+				return Response{Applied: applied}, err
 			}
 		}
 	}
@@ -701,17 +711,21 @@ func (p *Pool) getOrStartForWorkspace(ctx context.Context, workspaceRoot string)
 		}
 	}
 
+	var best *client
+	var bestKey serverKey
 	p.mu.RLock()
-	for _, c := range p.clients {
-		if c.isAlive() && (cleanRoot == "" || c.rootDir == cleanRoot || isPathWithinRoot(cleanRoot, c.rootDir)) {
-			p.mu.RUnlock()
-			return c
+	for key, c := range p.clients {
+		if best != nil && !key.preferredForWorkspace(bestKey, cleanRoot) {
+			continue
+		}
+		if c.isAlive() && (key.root == cleanRoot || isPathWithinRoot(cleanRoot, key.root)) {
+			best, bestKey = c, key
 		}
 	}
 	p.mu.RUnlock()
 
-	if cleanRoot == "" {
-		return nil
+	if best != nil || cleanRoot == "" {
+		return best
 	}
 	for _, spec := range p.specs {
 		for _, marker := range spec.RootMarkers {
@@ -1108,6 +1122,23 @@ func (p *Pool) applyFileEdits(root string, c *client, byPath map[string][]TextEd
 
 	paths := make([]string, 0, len(byPath))
 	for target := range byPath {
+		paths = append(paths, target)
+	}
+	sort.Strings(paths)
+
+	osRoot, err := os.OpenRoot(canonRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root %q: %w", canonRoot, err)
+	}
+	defer func() { _ = osRoot.Close() }()
+
+	type stagedEdit struct {
+		target, rel   string
+		before, after string
+		perm          os.FileMode
+	}
+	staged := make([]stagedEdit, len(paths))
+	for i, target := range paths {
 		if !isPathWithinRoot(canonRoot, target) {
 			return nil, fmt.Errorf("workspace edit path %q escapes workspace root", target)
 		}
@@ -1119,53 +1150,61 @@ func (p *Pool) applyFileEdits(root string, c *client, byPath map[string][]TextEd
 				return nil, fmt.Errorf("workspace edit path %q denied: %w", target, err)
 			}
 		}
-		paths = append(paths, target)
-	}
-	sort.Strings(paths)
-
-	osRoot, err := os.OpenRoot(canonRoot)
-	if err != nil {
-		return nil, fmt.Errorf("open workspace root %q: %w", canonRoot, err)
-	}
-	defer func() { _ = osRoot.Close() }()
-
-	applied := make([]string, 0, len(paths))
-	for _, target := range paths {
-		canonTarget := filepath.Clean(target)
-		if resolved, err := filepath.EvalSymlinks(canonTarget); err == nil {
-			canonTarget = resolved
+		canonTarget, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			return nil, err
 		}
 		rel, err := filepath.Rel(canonRoot, canonTarget)
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return applied, fmt.Errorf("workspace edit path %q escapes workspace root", target)
+		if err != nil || rel == "." || !filepath.IsLocal(rel) {
+			return nil, fmt.Errorf("workspace edit path %q escapes workspace root", target)
 		}
-		info, err := osRoot.Lstat(rel)
+		raw, perm, err := readEditTarget(osRoot, rel)
 		if err != nil {
-			return applied, err
+			return nil, err
 		}
-		if !info.Mode().IsRegular() {
-			return applied, fmt.Errorf("workspace edit path %q is not a regular file", target)
-		}
-		rawBytes, err := osRoot.ReadFile(rel)
+		before := string(raw)
+		after, err := applyTextEdits(before, byPath[target])
 		if err != nil {
-			return applied, err
+			return nil, fmt.Errorf("apply edits to %s: %w", target, err)
 		}
-		updated, err := applyTextEdits(string(rawBytes), byPath[target])
-		if err != nil {
-			return applied, fmt.Errorf("apply edits to %s: %w", target, err)
-		}
-		if err := writeFileAtomicInRoot(osRoot, rel, []byte(updated), info.Mode().Perm()); err != nil {
-			return applied, err
-		}
-		if c != nil {
-			_, _, _ = c.syncDocument(target, c.spec.LanguageID(target), updated, true)
-		}
-		applied = append(applied, relativeDisplayPath(canonRoot, canonTarget))
+		staged[i] = stagedEdit{target: target, rel: rel, before: before, after: after, perm: perm}
+		paths[i] = relativeDisplayPath(canonRoot, canonTarget)
 	}
-	return applied, nil
+
+	for i, edit := range staged {
+		if err := writeFileAtomicInRoot(osRoot, edit.rel, edit.before, edit.after, edit.perm); err != nil {
+			err = fmt.Errorf("write %s: %w", paths[i], err)
+			var remaining []string
+			for j, written := range staged[:i] {
+				if restoreErr := writeFileAtomicInRoot(osRoot, written.rel, written.after, written.before, written.perm); restoreErr != nil {
+					remaining = append(remaining, paths[j])
+					err = errors.Join(err, fmt.Errorf("restore %s: %w", paths[j], restoreErr))
+				}
+			}
+			return remaining, err
+		}
+	}
+	if c != nil {
+		for _, edit := range staged {
+			_, _, _ = c.syncDocument(edit.target, c.spec.LanguageID(edit.target), edit.after, true)
+		}
+	}
+	return paths, nil
 }
 
-func writeFileAtomicInRoot(root *os.Root, rel string, data []byte, perm os.FileMode) error {
+func readEditTarget(root *os.Root, rel string) ([]byte, os.FileMode, error) {
+	info, err := root.Lstat(rel)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("workspace edit path %q is not a regular file", rel)
+	}
+	raw, err := root.ReadFile(rel)
+	return raw, info.Mode().Perm(), err
+}
+
+func writeFileAtomicInRoot(root *os.Root, rel, before, after string, perm os.FileMode) error {
 	dir := filepath.Dir(rel)
 	base := filepath.Base(rel)
 	var tmpRel string
@@ -1192,7 +1231,7 @@ func writeFileAtomicInRoot(root *os.Root, rel string, data []byte, perm os.FileM
 			_ = root.Remove(tmpRel)
 		}
 	}()
-	if _, err := f.Write(data); err != nil {
+	if _, err := f.WriteString(after); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -1206,6 +1245,13 @@ func writeFileAtomicInRoot(root *os.Root, rel string, data []byte, perm os.FileM
 	}
 	if err := f.Close(); err != nil {
 		return err
+	}
+	current, mode, err := readEditTarget(root, rel)
+	if err != nil {
+		return err
+	}
+	if mode != perm || string(current) != before {
+		return errors.New("workspace edit target changed")
 	}
 	if err := root.Rename(tmpRel, rel); err != nil {
 		return err
