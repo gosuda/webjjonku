@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -402,6 +403,44 @@ func TestWorkspaceToolsEndToEnd(t *testing.T) {
 	assertEnvironmentTool(t, h)
 	assertDocAndProjectList(t, h)
 	assertRootSwitchAndBrief(t, h, subProj)
+}
+
+func TestReadOnlyRootSelectionDoesNotCreateAWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	for _, key := range []string{"TMPDIR", "TEMP", "TMP"} {
+		t.Setenv(key, tmp)
+	}
+	h := newTestHarness(t, true)
+	h.cfg.AllowWrite = false
+	target := filepath.Join(h.repo, "subproject")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	before := h.ws.Roots()
+	out := h.call("set_project_root", map[string]any{"path": h.repo, "create_worktree": true})
+	if !out.IsError || !strings.Contains(out.Text, "allowWrite") {
+		t.Fatalf("expected set_project_root with create_worktree=true to fail when allowWrite=false, got: %s", out.Text)
+	}
+	if !slices.Equal(h.ws.Roots(), before) {
+		t.Fatalf("roots changed after rejected set_project_root: got %v, want %v", h.ws.Roots(), before)
+	}
+	if h.ws.ActiveRoot() != h.repo {
+		t.Fatalf("active root changed after rejected set_project_root: got %q, want %q", h.ws.ActiveRoot(), h.repo)
+	}
+	registrations, err := exec.CommandContext(t.Context(), "git", "-C", h.repo, "worktree", "list", "--porcelain").Output()
+	if err != nil {
+		t.Fatalf("git worktree list: %v", err)
+	}
+	if count := strings.Count("\n"+string(registrations), "\nworktree "); count != 1 {
+		t.Fatalf("expected exactly 1 worktree registration, got %d: %s", count, string(registrations))
+	}
+	out = h.call("set_project_root", map[string]any{"path": target, "create_worktree": false})
+	if out.IsError {
+		t.Fatalf("set_project_root to existing target without worktree failed: %s", out.Text)
+	}
+	if h.ws.ActiveRoot() != target {
+		t.Fatalf("active root = %q, want %q", h.ws.ActiveRoot(), target)
+	}
 }
 
 func TestGlobBoundsOversizedRequests(t *testing.T) {
