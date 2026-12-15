@@ -13,6 +13,20 @@ func TestDefaultFontEmbedded8x13(t *testing.T) {
 		t.Fatalf("DefaultFont() error: %v", err)
 	}
 
+	checkFontMetrics(t, f)
+	checkZeroGlyph(t, f)
+
+	// Verify indentation markers exist in 8x13.bdf.
+	for _, r := range []rune{indentTabGlyph, indentSpaceGlyph, '?'} {
+		if !f.HasGlyph(r) {
+			t.Errorf("embedded 8x13.bdf missing expected glyph U+%04X", r)
+		}
+	}
+}
+
+func checkFontMetrics(t *testing.T, f *BDFFont) {
+	t.Helper()
+
 	if f.DeclaredChars != 3703 {
 		t.Fatalf("DeclaredChars = %d, want 3703", f.DeclaredChars)
 	}
@@ -25,6 +39,10 @@ func TestDefaultFontEmbedded8x13(t *testing.T) {
 	if f.Ascent != 11 || f.Descent != 2 {
 		t.Fatalf("Ascent/Descent = (%d,%d), want (11,2)", f.Ascent, f.Descent)
 	}
+}
+
+func checkZeroGlyph(t *testing.T, f *BDFFont) {
+	t.Helper()
 
 	// Verify slashed zero '0' (U+0030) has exact bitmap rows and is distinct from 'O' (U+004F).
 	zero, ok := f.Glyph('0')
@@ -42,13 +60,6 @@ func TestDefaultFontEmbedded8x13(t *testing.T) {
 	}
 	if bytes.Equal(zero.Bitmap, capO.Bitmap) {
 		t.Fatal("glyph '0' bitmap must be distinct from glyph 'O'")
-	}
-
-	// Verify indentation markers exist in 8x13.bdf.
-	for _, r := range []rune{indentTabGlyph, indentSpaceGlyph, '?'} {
-		if !f.HasGlyph(r) {
-			t.Errorf("embedded 8x13.bdf missing expected glyph U+%04X", r)
-		}
 	}
 }
 

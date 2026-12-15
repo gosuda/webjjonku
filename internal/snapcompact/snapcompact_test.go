@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"image"
 	"image/color"
 	"image/png"
 	"os"
@@ -37,6 +38,100 @@ func parsePNGIHDR(t *testing.T, data []byte) pngIHDR {
 		Height:    int(binary.BigEndian.Uint32(data[20:24])),
 		BitDepth:  data[24],
 		ColorType: data[25],
+	}
+}
+
+func newTestEngine(t *testing.T, opts Options) *Engine {
+	t.Helper()
+	eng, err := NewEngine(opts)
+	if err != nil {
+		t.Fatalf("NewEngine() error: %v", err)
+	}
+	return eng
+}
+
+func packMust(t *testing.T, eng *Engine, text string) *PackResult {
+	t.Helper()
+	res, err := eng.Pack(text)
+	if err != nil {
+		t.Fatalf("Pack() error: %v", err)
+	}
+	return res
+}
+
+func packFrame(t *testing.T, eng *Engine, text string) Frame {
+	t.Helper()
+	res := packMust(t, eng, text)
+	if res.Skipped || len(res.Frames) != 1 {
+		t.Fatalf("got Skipped=%v frames=%d, want false / 1", res.Skipped, len(res.Frames))
+	}
+	return res.Frames[0]
+}
+
+func packSegmentsMust(t *testing.T, eng *Engine, segs []Segment) *PackResult {
+	t.Helper()
+	res, err := eng.PackSegments(segs)
+	if err != nil {
+		t.Fatalf("PackSegments() error: %v", err)
+	}
+	return res
+}
+
+func decodePNG(t *testing.T, data []byte) image.Image {
+	t.Helper()
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("png.Decode() error: %v", err)
+	}
+	return img
+}
+
+func cellRect(col, row int) image.Rectangle {
+	return image.Rect(col*CellWidth, row*CellHeight, (col+1)*CellWidth, (row+1)*CellHeight)
+}
+
+func assertRectSolid(t *testing.T, img image.Image, r image.Rectangle, want color.RGBA) {
+	t.Helper()
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
+			if c != want {
+				t.Fatalf("pixel (%d,%d) = %v, want %v", x, y, c, want)
+			}
+		}
+	}
+}
+
+func rectHasColor(img image.Image, r image.Rectangle, want color.RGBA) bool {
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			if color.RGBAModel.Convert(img.At(x, y)).(color.RGBA) == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func countRectNotColor(img image.Image, r image.Rectangle, bg color.RGBA) int {
+	n := 0
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			if color.RGBAModel.Convert(img.At(x, y)).(color.RGBA) != bg {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func assertBottomWhite(t *testing.T, img image.Image) {
+	t.Helper()
+	for x := 0; x < 2048; x += 64 {
+		c := color.RGBAModel.Convert(img.At(x, MinCanvasHeight-1)).(color.RGBA)
+		if c != paletteWhite {
+			t.Fatalf("bottom unused pixel (%d,%d) = %v, want white", x, MinCanvasHeight-1, c)
+		}
 	}
 }
 
@@ -85,20 +180,10 @@ func TestIsWideRanges(t *testing.T) {
 func TestASCIIFrameIndexed1BitPNGAndTightHeight(t *testing.T) {
 	t.Parallel()
 
-	eng, err := NewEngine(Options{FrameSize: DefaultFrameSize, Force: true})
-	if err != nil {
-		t.Fatalf("NewEngine() error: %v", err)
-	}
+	eng := newTestEngine(t, Options{FrameSize: DefaultFrameSize, Force: true})
 
 	// 1 row -> tight height floored to MinCanvasHeight (64).
-	res1, err := eng.Pack("hello 0O world")
-	if err != nil {
-		t.Fatalf("Pack() error: %v", err)
-	}
-	if res1.Skipped || len(res1.Frames) != 1 {
-		t.Fatalf("got Skipped=%v frames=%d, want false / 1", res1.Skipped, len(res1.Frames))
-	}
-	f1 := res1.Frames[0]
+	f1 := packFrame(t, eng, "hello 0O world")
 	ihdr1 := parsePNGIHDR(t, f1.PNG)
 	if ihdr1.Width != 2048 || ihdr1.Height != MinCanvasHeight {
 		t.Fatalf("IHDR dims = %dx%d, want 2048x%d", ihdr1.Width, ihdr1.Height, MinCanvasHeight)
@@ -111,23 +196,11 @@ func TestASCIIFrameIndexed1BitPNGAndTightHeight(t *testing.T) {
 	}
 
 	// Verify unused bottom pixels are pure white [255,255,255].
-	img, err := png.Decode(bytes.NewReader(f1.PNG))
-	if err != nil {
-		t.Fatalf("png.Decode() error: %v", err)
-	}
-	for x := 0; x < 2048; x += 64 {
-		c := color.RGBAModel.Convert(img.At(x, MinCanvasHeight-1)).(color.RGBA)
-		if c != paletteWhite {
-			t.Fatalf("bottom unused pixel (%d,%d) = %v, want white", x, MinCanvasHeight-1, c)
-		}
-	}
+	assertBottomWhite(t, decodePNG(t, f1.PNG))
 
 	// 4 rows (1000 chars at 256 cols -> ceil(1000/256) = 4 rows -> height = 88).
-	res4, err := eng.Pack(strings.Repeat("a", 1000))
-	if err != nil {
-		t.Fatalf("Pack(1000) error: %v", err)
-	}
-	ihdr4 := parsePNGIHDR(t, res4.Frames[0].PNG)
+	f4 := packFrame(t, eng, strings.Repeat("a", 1000))
+	ihdr4 := parsePNGIHDR(t, f4.PNG)
 	if ihdr4.Width != 2048 || ihdr4.Height != 4*CellHeight {
 		t.Fatalf("4-row IHDR dims = %dx%d, want 2048x%d", ihdr4.Width, ihdr4.Height, 4*CellHeight)
 	}
@@ -136,17 +209,11 @@ func TestASCIIFrameIndexed1BitPNGAndTightHeight(t *testing.T) {
 func TestDimModeTrustedVsUntrustedAndPitchBlackNewline(t *testing.T) {
 	t.Parallel()
 
-	eng, err := NewEngine(Options{FrameSize: DefaultFrameSize, Force: true})
-	if err != nil {
-		t.Fatalf("NewEngine() error: %v", err)
-	}
+	eng := newTestEngine(t, Options{FrameSize: DefaultFrameSize, Force: true})
 
 	// Untrusted raw text attempting to inject U+000E / U+000F must stay 1-bit (controls stripped).
 	untrusted := "normal" + string(DimOn) + "spoofed" + string(DimOff)
-	resUntrusted, err := eng.Pack(untrusted)
-	if err != nil {
-		t.Fatalf("Pack(untrusted) error: %v", err)
-	}
+	resUntrusted := packMust(t, eng, untrusted)
 	ihdrUntrusted := parsePNGIHDR(t, resUntrusted.Frames[0].PNG)
 	if ihdrUntrusted.ColorType != 3 || ihdrUntrusted.BitDepth != 1 {
 		t.Fatalf("untrusted dim injection leaked: colorType=%d bitDepth=%d, want 3/1", ihdrUntrusted.ColorType, ihdrUntrusted.BitDepth)
@@ -154,46 +221,23 @@ func TestDimModeTrustedVsUntrustedAndPitchBlackNewline(t *testing.T) {
 
 	// Trusted dim segment produces 2-bit indexed PNG (White + Black + DimGray)
 	// AND NewlineMarker inside a dim segment still renders pitch black [0,0,0] across full 8x22 cell.
-	resDim, err := eng.PackSegments([]Segment{
+	resDim := packSegmentsMust(t, eng, []Segment{
 		{Text: "lead", Dim: false},
 		{Text: "\ndimline1\ndimline2", Dim: true},
 	})
-	if err != nil {
-		t.Fatalf("PackSegments(dim) error: %v", err)
-	}
 	ihdrDim := parsePNGIHDR(t, resDim.Frames[0].PNG)
 	if ihdrDim.ColorType != 3 || ihdrDim.BitDepth != 2 {
 		t.Fatalf("dim IHDR colorType=%d bitDepth=%d, want 3/2", ihdrDim.ColorType, ihdrDim.BitDepth)
 	}
 
-	img, err := png.Decode(bytes.NewReader(resDim.Frames[0].PNG))
-	if err != nil {
-		t.Fatalf("png.Decode() error: %v", err)
-	}
+	img := decodePNG(t, resDim.Frames[0].PNG)
 
 	// Cell layout: "lead" (cells 0..3), █ (cell 4), "dimline1" (cells 5..12, dim), █ (cell 13, pitch black!), "dimline2" (cells 14..21, dim).
 	// Check cell 13 (the newline marker inside the dim segment) is 100% pitch black across all 8x22 pixels.
-	nlCellX := 13 * CellWidth
-	for y := range CellHeight {
-		for x := nlCellX; x < nlCellX+CellWidth; x++ {
-			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
-			if c != paletteBlack {
-				t.Fatalf("dim newline marker pixel (%d,%d) = %v, want pitch black %v", x, y, c, paletteBlack)
-			}
-		}
-	}
+	assertRectSolid(t, img, cellRect(13, 0), paletteBlack)
 
 	// Verify at least one DimGray pixel exists in cell 5 ("d" in "dimline1").
-	foundDim := false
-	for y := range CellHeight {
-		for x := 5 * CellWidth; x < 6*CellWidth; x++ {
-			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
-			if c == paletteDimGray {
-				foundDim = true
-			}
-		}
-	}
-	if !foundDim {
+	if !rectHasColor(img, cellRect(5, 0), paletteDimGray) {
 		t.Fatal("expected DimGray pixels in trusted dim segment cell")
 	}
 }
@@ -201,10 +245,15 @@ func TestDimModeTrustedVsUntrustedAndPitchBlackNewline(t *testing.T) {
 func TestNormalizationIndentANSIFoldingAndUnrenderableGuard(t *testing.T) {
 	t.Parallel()
 
-	eng, err := NewEngine(Options{Force: true})
-	if err != nil {
-		t.Fatalf("NewEngine() error: %v", err)
-	}
+	eng := newTestEngine(t, Options{Force: true})
+	checkNormText(t, eng)
+	checkLiteralQuestion(t, eng)
+	checkUnrenderableGuard(t, eng)
+	checkNFKDNorm(t)
+}
+
+func checkNormText(t *testing.T, eng *Engine) {
+	t.Helper()
 
 	raw := "\x1b]0;window title\x07\x1b[32m\t\tfunc main()\x1b[0m\r\n" +
 		"    x := \u201chello\u201d \u2014 \u2013 \u2192 \u2705 \u274c \u26a0\ufe0f \U0001f680\n\n" +
@@ -232,6 +281,10 @@ func TestNormalizationIndentANSIFoldingAndUnrenderableGuard(t *testing.T) {
 	if stats.FallbackQuestion != 0 {
 		t.Errorf("FallbackQuestion = %d, want 0", stats.FallbackQuestion)
 	}
+}
+
+func checkLiteralQuestion(t *testing.T, eng *Engine) {
+	t.Helper()
 
 	// Literal '?' characters must NOT trigger the >5% unrenderable guard.
 	if _, qStats, err := eng.Normalize("????????????????????????????"); err != nil {
@@ -239,10 +292,14 @@ func TestNormalizationIndentANSIFoldingAndUnrenderableGuard(t *testing.T) {
 	} else if qStats.FallbackQuestion != 0 {
 		t.Fatalf("literal '?' counted as fallback: %d", qStats.FallbackQuestion)
 	}
+}
+
+func checkUnrenderableGuard(t *testing.T, eng *Engine) {
+	t.Helper()
 
 	// >5% unassigned private/unassigned runes must fail closed with ErrTooManyUnrenderable.
 	unrenderableInput := strings.Repeat("a", 90) + strings.Repeat(string(rune(0x0378)), 10)
-	_, err = eng.Pack(unrenderableInput)
+	_, err := eng.Pack(unrenderableInput)
 	if !errors.Is(err, ErrTooManyUnrenderable) {
 		t.Fatalf("expected ErrTooManyUnrenderable for 10%% unrenderable input, got: %v", err)
 	}
@@ -256,6 +313,10 @@ func TestNormalizationIndentANSIFoldingAndUnrenderableGuard(t *testing.T) {
 	if lowStats.FallbackQuestion != 2 || !strings.HasSuffix(lowNorm, "??") {
 		t.Fatalf("lowUnrenderable fallback = %d, norm=%q", lowStats.FallbackQuestion, lowNorm)
 	}
+}
+
+func checkNFKDNorm(t *testing.T) {
+	t.Helper()
 
 	// NFKD decomposition fallback: SMP mathematical bold letters are absent from 8x13.bdf
 	// and decompose via NFKD to plain ASCII "AB" with zero fallback '?' count.
@@ -278,62 +339,8 @@ func TestNormalizationIndentANSIFoldingAndUnrenderableGuard(t *testing.T) {
 func TestHangulWideAlignmentNoSplitAndOpenTypeFallbacks(t *testing.T) {
 	t.Parallel()
 
-	// Use a deterministic synthetic TrueType font when the host has no system Hangul
-	// OpenType font installed (e.g. minimal headless Linux CI runners), while still
-	// exercising the real OpenType rasterizer, 2-cell wide wrap, and pixel checks.
-	opts := Options{FrameSize: DefaultFrameSize, Force: true}
-	probeEng, err := NewEngine(opts)
-	if err != nil {
-		t.Fatalf("NewEngine() error: %v", err)
-	}
-	if !probeEng.fallback.HasGlyph('한') {
-		opts.FontPath = writeSyntheticHangulTTF(t, []rune{'한'})
-	}
-
-	eng, err := NewEngine(opts)
-	if err != nil {
-		t.Fatalf("NewEngine() error: %v", err)
-	}
-
-	// 255 ASCII chars fill cols 0..254 of row 0; the Hangul syllable '한' lands on col 255 (cols-1)
-	// and MUST pad 1 cell and wrap cleanly to row 1, col 0..1.
-	input := strings.Repeat("a", 255) + "한"
-	res, err := eng.Pack(input)
-	if err != nil {
-		t.Fatalf("Pack(hangul wrap) error: %v", err)
-	}
-	if len(res.Frames) != 1 || res.Frames[0].Rows != 2 {
-		t.Fatalf("got frames=%d rows=%d, want 1 frame / 2 rows", len(res.Frames), res.Frames[0].Rows)
-	}
-
-	img, err := png.Decode(bytes.NewReader(res.Frames[0].PNG))
-	if err != nil {
-		t.Fatalf("png.Decode() error: %v", err)
-	}
-
-	// Column 255 of row 0 must be completely white (padded cell).
-	for y := range CellHeight {
-		for x := 255 * CellWidth; x < 256*CellWidth; x++ {
-			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
-			if c != paletteWhite {
-				t.Fatalf("row 0 col 255 pixel (%d,%d) = %v, want white (wide glyph split across row edge!)", x, y, c)
-			}
-		}
-	}
-
-	// Row 1 cols 0..1 (x in [0, 16), y in [22, 44)) must contain ink pixels for '한'.
-	inkPixels := 0
-	for y := CellHeight; y < 2*CellHeight; y++ {
-		for x := range 2 * CellWidth {
-			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
-			if c != paletteWhite {
-				inkPixels++
-			}
-		}
-	}
-	if inkPixels == 0 {
-		t.Fatal("expected non-white ink pixels for wrapped Hangul glyph at row 1 col 0..1")
-	}
+	eng := hangulEngine(t)
+	checkHangulWrap(t, eng)
 
 	// Always exercise explicit FontPath OpenType loading via the synthetic TTF,
 	// plus system .ttc/.otf fonts when installed.
@@ -352,47 +359,79 @@ func TestHangulWideAlignmentNoSplitAndOpenTypeFallbacks(t *testing.T) {
 		}
 		t.Run(fp.name, func(t *testing.T) {
 			t.Parallel()
-			e, err := NewEngine(Options{FontPath: fp.path, Force: true})
-			if err != nil {
-				t.Fatalf("NewEngine(%s) error: %v", fp.path, err)
-			}
-			out, err := e.Pack("한글 테스트 가나다")
-			if err != nil {
-				t.Fatalf("Pack(%s) error: %v", fp.path, err)
-			}
-			if len(out.Frames) != 1 {
-				t.Fatalf("frames = %d, want 1", len(out.Frames))
-			}
-			if got := e.fallback.SourcePath(); got != fp.path {
-				t.Fatalf("fallback SourcePath = %q, want %q", got, fp.path)
-			}
-			decoded, err := png.Decode(bytes.NewReader(out.Frames[0].PNG))
-			if err != nil {
-				t.Fatalf("png.Decode() error: %v", err)
-			}
-			nonWhite := 0
-			for y := range CellHeight {
-				for x := range 2 * CellWidth {
-					if color.RGBAModel.Convert(decoded.At(x, y)).(color.RGBA) != paletteWhite {
-						nonWhite++
-					}
-				}
-			}
-			if nonWhite == 0 {
-				t.Fatalf("font %s produced blank Hangul cell", fp.path)
-			}
+			checkFallbackFont(t, fp.path)
 		})
+	}
+}
+
+func hangulEngine(t *testing.T) *Engine {
+	t.Helper()
+
+	// Use a deterministic synthetic TrueType font when the host has no system Hangul
+	// OpenType font installed (e.g. minimal headless Linux CI runners), while still
+	// exercising the real OpenType rasterizer, 2-cell wide wrap, and pixel checks.
+	opts := Options{FrameSize: DefaultFrameSize, Force: true}
+	probeEng := newTestEngine(t, opts)
+	if !probeEng.fallback.HasGlyph('한') {
+		opts.FontPath = writeSyntheticHangulTTF(t, []rune{'한'})
+	}
+	return newTestEngine(t, opts)
+}
+
+func checkHangulWrap(t *testing.T, eng *Engine) {
+	t.Helper()
+
+	// 255 ASCII chars fill cols 0..254 of row 0; the Hangul syllable '한' lands on col 255 (cols-1)
+	// and MUST pad 1 cell and wrap cleanly to row 1, col 0..1.
+	input := strings.Repeat("a", 255) + "한"
+	res := packMust(t, eng, input)
+	if len(res.Frames) != 1 || res.Frames[0].Rows != 2 {
+		t.Fatalf("got frames=%d rows=%d, want 1 frame / 2 rows", len(res.Frames), res.Frames[0].Rows)
+	}
+
+	img := decodePNG(t, res.Frames[0].PNG)
+
+	// Column 255 of row 0 must be completely white (padded cell).
+	assertRectSolid(t, img, cellRect(255, 0), paletteWhite)
+
+	// Row 1 cols 0..1 (x in [0, 16), y in [22, 44)) must contain ink pixels for '한'.
+	if countRectNotColor(img, image.Rect(0, CellHeight, 2*CellWidth, 2*CellHeight), paletteWhite) == 0 {
+		t.Fatal("expected non-white ink pixels for wrapped Hangul glyph at row 1 col 0..1")
+	}
+}
+
+func checkFallbackFont(t *testing.T, path string) {
+	t.Helper()
+
+	e := newTestEngine(t, Options{FontPath: path, Force: true})
+	out := packMust(t, e, "한글 테스트 가나다")
+	if len(out.Frames) != 1 {
+		t.Fatalf("frames = %d, want 1", len(out.Frames))
+	}
+	if got := e.fallback.SourcePath(); got != path {
+		t.Fatalf("fallback SourcePath = %q, want %q", got, path)
+	}
+	decoded := decodePNG(t, out.Frames[0].PNG)
+	if countRectNotColor(decoded, image.Rect(0, 0, 2*CellWidth, CellHeight), paletteWhite) == 0 {
+		t.Fatalf("font %s produced blank Hangul cell", path)
 	}
 }
 
 func TestMultiFramePaginationAndGuardrails(t *testing.T) {
 	t.Parallel()
 
+	eng := newTestEngine(t, OptionsFromConfig(config.Default().SnapCompact))
+	checkSmallSkip(t, eng)
+	large := checkLargeCompacts(t, eng)
+	checkStrictSkip(t, eng, large)
+	checkMultiFrame(t)
+	checkInvalidFrameSizes(t)
+}
+
+func checkSmallSkip(t *testing.T, eng *Engine) {
+	t.Helper()
+
 	// Default guardrails skip small input (< 3000 tokens).
-	eng, err := NewEngine(OptionsFromConfig(config.Default().SnapCompact))
-	if err != nil {
-		t.Fatalf("NewEngine() error: %v", err)
-	}
 	small, err := eng.Pack("short text below minimum tokens")
 	if err != nil {
 		t.Fatalf("Pack(small) error: %v", err)
@@ -400,6 +439,10 @@ func TestMultiFramePaginationAndGuardrails(t *testing.T) {
 	if !small.Skipped || len(small.Frames) != 0 || small.SkipReason == "" {
 		t.Fatalf("expected small input to be skipped, got %+v", small)
 	}
+}
+
+func checkLargeCompacts(t *testing.T, eng *Engine) string {
+	t.Helper()
 
 	// Large ASCII payload (>= 3000 tokens -> 16,000 bytes = 4,000 tokens) should compact with >= 10% savings.
 	large := strings.Repeat("func example(x int) int { return x + 1 }\n", 420)
@@ -413,6 +456,11 @@ func TestMultiFramePaginationAndGuardrails(t *testing.T) {
 	if compacted.SavingsPct < DefaultMinSavingsPct {
 		t.Fatalf("SavingsPct = %d, want >= %d", compacted.SavingsPct, DefaultMinSavingsPct)
 	}
+	return large
+}
+
+func checkStrictSkip(t *testing.T, eng *Engine, large string) {
+	t.Helper()
 
 	// Impossibly high MinSavingsPct skips compaction cleanly.
 	strictSkip, err := eng.Pack(large, Options{MinSavingsPct: 99})
@@ -422,17 +470,15 @@ func TestMultiFramePaginationAndGuardrails(t *testing.T) {
 	if !strictSkip.Skipped || len(strictSkip.Frames) != 0 {
 		t.Fatalf("expected MinSavingsPct=99 to skip, got skipped=%v frames=%d", strictSkip.Skipped, len(strictSkip.Frames))
 	}
+}
+
+func checkMultiFrame(t *testing.T) {
+	t.Helper()
 
 	// Multi-frame pagination at FrameSize=512 (cols=64, maxRows=23 -> capacity 1472 cells).
 	// 3200 chars -> 3 frames (1472 + 1472 + 256).
-	multiEng, err := NewEngine(Options{FrameSize: 512, Force: true})
-	if err != nil {
-		t.Fatalf("NewEngine(512) error: %v", err)
-	}
-	multiRes, err := multiEng.Pack(strings.Repeat("x", 3200))
-	if err != nil {
-		t.Fatalf("Pack(multi) error: %v", err)
-	}
+	multiEng := newTestEngine(t, Options{FrameSize: 512, Force: true})
+	multiRes := packMust(t, multiEng, strings.Repeat("x", 3200))
 	if len(multiRes.Frames) != 3 {
 		t.Fatalf("got %d frames, want 3", len(multiRes.Frames))
 	}
@@ -444,6 +490,10 @@ func TestMultiFramePaginationAndGuardrails(t *testing.T) {
 	if multiRes.Frames[2].Height != 4*CellHeight {
 		t.Fatalf("last frame height = %d, want %d", multiRes.Frames[2].Height, 4*CellHeight)
 	}
+}
+
+func checkInvalidFrameSizes(t *testing.T) {
+	t.Helper()
 
 	// Invalid frame sizes rejected.
 	for _, bad := range []int{256, 511, 2049, -100} {
@@ -474,10 +524,8 @@ func TestEngineConcurrentPackRaceSafe(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
 
-	for i := range workers {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			res, err := eng.PackSegments([]Segment{
 				{Text: "Worker ASCII 0123456789 한글 테스트 가나다라마바사\n", Dim: false},
 				{Text: "dim output line 한국어 데이터\n", Dim: true},
@@ -489,7 +537,7 @@ func TestEngineConcurrentPackRaceSafe(t *testing.T) {
 			if len(res.Frames) == 0 || len(res.Frames[0].PNG) == 0 {
 				errs <- errors.New("empty frame produced under concurrency")
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -505,6 +553,63 @@ func TestEngineConcurrentPackRaceSafe(t *testing.T) {
 func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 	t.Helper()
 
+	codes := synthCodes(runes)
+	glyf := synthGlyf()
+
+	// loca (indexToLocFormat = 1, 3 uint32 offsets for 2 glyphs).
+	loca := make([]byte, 12)
+	binary.BigEndian.PutUint32(loca[0:4], 0)
+	binary.BigEndian.PutUint32(loca[4:8], 0)
+	binary.BigEndian.PutUint32(loca[8:12], uint32(len(glyf)))
+
+	cmap := synthCmap(codes)
+	head := synthHead()
+	hheaDesc := int16(-120)
+	hhea := synthHhea(hheaDesc)
+
+	// hmtx (8 bytes for 2 glyphs).
+	hmtx := make([]byte, 8)
+	binary.BigEndian.PutUint16(hmtx[0:2], 1000)
+	binary.BigEndian.PutUint16(hmtx[2:4], 0)
+	binary.BigEndian.PutUint16(hmtx[4:6], 1000)
+	binary.BigEndian.PutUint16(hmtx[6:8], 100)
+
+	// maxp (32 bytes, TrueType v1.0).
+	maxp := make([]byte, 32)
+	binary.BigEndian.PutUint32(maxp[0:4], 0x00010000)
+	binary.BigEndian.PutUint16(maxp[4:6], 2) // numGlyphs
+	binary.BigEndian.PutUint16(maxp[6:8], 4) // maxPoints
+	binary.BigEndian.PutUint16(maxp[8:10], 1)
+
+	os2 := synthOS2(hheaDesc)
+
+	// name (6 bytes, empty) and post (32 bytes, format 3.0).
+	nameTbl := make([]byte, 6)
+	binary.BigEndian.PutUint16(nameTbl[4:6], 6)
+	post := make([]byte, 32)
+	binary.BigEndian.PutUint32(post[0:4], 0x00030000)
+
+	tables := []sfntTable{
+		{"OS/2", os2},
+		{"cmap", cmap},
+		{"glyf", glyf},
+		{"head", head},
+		{"hhea", hhea},
+		{"hmtx", hmtx},
+		{"loca", loca},
+		{"maxp", maxp},
+		{"name", nameTbl},
+		{"post", post},
+	}
+	return writeSynthTTF(t, tables)
+}
+
+type sfntTable struct {
+	tag  string
+	data []byte
+}
+
+func synthCodes(runes []rune) []uint16 {
 	seen := make(map[uint16]struct{}, len(runes))
 	codes := make([]uint16, 0, len(runes))
 	for _, r := range runes {
@@ -518,7 +623,10 @@ func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 		}
 	}
 	slices.Sort(codes)
+	return codes
+}
 
+func synthGlyf() []byte {
 	// glyf: glyph 0 (.notdef) empty; glyph 1 = 1 clockwise square contour (100,100)-(900,900).
 	var glyfBuf bytes.Buffer
 	_ = binary.Write(&glyfBuf, binary.BigEndian, int16(1))   // numberOfContours
@@ -538,14 +646,10 @@ func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 	for glyfBuf.Len()%4 != 0 {
 		glyfBuf.WriteByte(0)
 	}
-	glyf := glyfBuf.Bytes()
+	return glyfBuf.Bytes()
+}
 
-	// loca (indexToLocFormat = 1, 3 uint32 offsets for 2 glyphs).
-	loca := make([]byte, 12)
-	binary.BigEndian.PutUint32(loca[0:4], 0)
-	binary.BigEndian.PutUint32(loca[4:8], 0)
-	binary.BigEndian.PutUint32(loca[8:12], uint32(len(glyf)))
-
+func synthCmap(codes []uint16) []byte {
 	// cmap (format 4, Unicode BMP platformID=3 encodingID=1).
 	segCount := len(codes) + 1
 	segCountX2 := uint16(segCount * 2)
@@ -588,8 +692,10 @@ func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 	for range segCount {
 		_ = binary.Write(&cmapBuf, binary.BigEndian, uint16(0)) // idRangeOffset
 	}
-	cmap := cmapBuf.Bytes()
+	return cmapBuf.Bytes()
+}
 
+func synthHead() []byte {
 	// head (54 bytes).
 	head := make([]byte, 54)
 	binary.BigEndian.PutUint32(head[0:4], 0x00010000)
@@ -603,30 +709,21 @@ func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 	binary.BigEndian.PutUint16(head[46:48], 8)    // lowestRecPPEM
 	binary.BigEndian.PutUint16(head[48:50], 2)    // fontDirectionHint
 	binary.BigEndian.PutUint16(head[50:52], 1)    // indexToLocFormat (long)
+	return head
+}
 
+func synthHhea(desc int16) []byte {
 	// hhea (36 bytes).
 	hhea := make([]byte, 36)
 	binary.BigEndian.PutUint32(hhea[0:4], 0x00010000)
 	binary.BigEndian.PutUint16(hhea[4:6], uint16(880))
-	hheaDesc := int16(-120)
-	binary.BigEndian.PutUint16(hhea[6:8], uint16(hheaDesc))
+	binary.BigEndian.PutUint16(hhea[6:8], uint16(desc))
 	binary.BigEndian.PutUint16(hhea[10:12], 1000) // advanceWidthMax
 	binary.BigEndian.PutUint16(hhea[34:36], 2)    // numberOfHMetrics
+	return hhea
+}
 
-	// hmtx (8 bytes for 2 glyphs).
-	hmtx := make([]byte, 8)
-	binary.BigEndian.PutUint16(hmtx[0:2], 1000)
-	binary.BigEndian.PutUint16(hmtx[2:4], 0)
-	binary.BigEndian.PutUint16(hmtx[4:6], 1000)
-	binary.BigEndian.PutUint16(hmtx[6:8], 100)
-
-	// maxp (32 bytes, TrueType v1.0).
-	maxp := make([]byte, 32)
-	binary.BigEndian.PutUint32(maxp[0:4], 0x00010000)
-	binary.BigEndian.PutUint16(maxp[4:6], 2) // numGlyphs
-	binary.BigEndian.PutUint16(maxp[6:8], 4) // maxPoints
-	binary.BigEndian.PutUint16(maxp[8:10], 1)
-
+func synthOS2(desc int16) []byte {
 	// OS/2 (96 bytes, version 4).
 	os2 := make([]byte, 96)
 	binary.BigEndian.PutUint16(os2[0:2], 4)
@@ -634,46 +731,28 @@ func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 	binary.BigEndian.PutUint16(os2[4:6], 400)
 	binary.BigEndian.PutUint16(os2[6:8], 5)
 	binary.BigEndian.PutUint16(os2[68:70], uint16(880))
-	binary.BigEndian.PutUint16(os2[70:72], uint16(hheaDesc))
+	binary.BigEndian.PutUint16(os2[70:72], uint16(desc))
 	binary.BigEndian.PutUint16(os2[74:76], 880)
 	binary.BigEndian.PutUint16(os2[76:78], 120)
 	binary.BigEndian.PutUint16(os2[86:88], 500)
 	binary.BigEndian.PutUint16(os2[88:90], 700)
+	return os2
+}
 
-	// name (6 bytes, empty) and post (32 bytes, format 3.0).
-	nameTbl := make([]byte, 6)
-	binary.BigEndian.PutUint16(nameTbl[4:6], 6)
-	post := make([]byte, 32)
-	binary.BigEndian.PutUint32(post[0:4], 0x00030000)
-
-	type sfntTable struct {
-		tag  string
-		data []byte
-	}
-	tables := []sfntTable{
-		{"OS/2", os2},
-		{"cmap", cmap},
-		{"glyf", glyf},
-		{"head", head},
-		{"hhea", hhea},
-		{"hmtx", hmtx},
-		{"loca", loca},
-		{"maxp", maxp},
-		{"name", nameTbl},
-		{"post", post},
-	}
-
-	checksum := func(b []byte) uint32 {
-		var sum uint32
-		for i := 0; i < len(b); i += 4 {
-			var word uint32
-			for j := 0; j < 4 && i+j < len(b); j++ {
-				word |= uint32(b[i+j]) << (24 - 8*j)
-			}
-			sum += word
+func sfntChecksum(b []byte) uint32 {
+	var sum uint32
+	for i := 0; i < len(b); i += 4 {
+		var word uint32
+		for j := 0; j < 4 && i+j < len(b); j++ {
+			word |= uint32(b[i+j]) << (24 - 8*j)
 		}
-		return sum
+		sum += word
 	}
+	return sum
+}
+
+func writeSynthTTF(t *testing.T, tables []sfntTable) string {
+	t.Helper()
 
 	numTables := len(tables)
 	tPow2 := 1
@@ -697,7 +776,7 @@ func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 			headOffset = offset
 		}
 		out.WriteString(tbl.tag)
-		_ = binary.Write(&out, binary.BigEndian, checksum(tbl.data))
+		_ = binary.Write(&out, binary.BigEndian, sfntChecksum(tbl.data))
 		_ = binary.Write(&out, binary.BigEndian, uint32(offset))
 		_ = binary.Write(&out, binary.BigEndian, uint32(len(tbl.data)))
 		offset += (len(tbl.data) + 3) &^ 3
@@ -710,7 +789,7 @@ func writeSyntheticHangulTTF(t *testing.T, runes []rune) string {
 	}
 
 	fontBytes := out.Bytes()
-	adj := uint32(0xB1B0AFBA) - checksum(fontBytes)
+	adj := uint32(0xB1B0AFBA) - sfntChecksum(fontBytes)
 	binary.BigEndian.PutUint32(fontBytes[headOffset+8:headOffset+12], adj)
 
 	fontPath := filepath.Join(t.TempDir(), "synthetic-hangul.ttf")

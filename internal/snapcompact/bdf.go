@@ -68,131 +68,170 @@ func (f *BDFFont) HasGlyph(r rune) bool {
 	return ok
 }
 
+const (
+	bdfFontPhase = iota
+	bdfGlyphPhase
+	bdfBitmapPhase
+)
+
+type bdfParser struct {
+	font    *BDFFont
+	cur     BDFGlyph
+	phase   int
+	encoded bool
+	hasBBX  bool
+	rowIdx  int
+	lineNum int
+}
+
 // ParseBDF parses a Glyph Bitmap Distribution Format (BDF) byte stream into a BDFFont.
 func ParseBDF(data []byte) (*BDFFont, error) {
 	if len(data) == 0 {
 		return nil, errors.New("bdf data is empty")
 	}
-
 	font := &BDFFont{
 		Glyphs: make(map[rune]BDFGlyph),
 	}
-
+	p := &bdfParser{font: font}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	// Allow long comment/property lines safely.
 	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
-
-	const (
-		fontHeader = iota
-		glyphHeader
-		bitmapRows
-	)
-	phase := fontHeader
-	var (
-		cur     BDFGlyph
-		encoded bool
-		hasBBX  bool
-		rowIdx  int
-		lineNum int
-	)
-
 	for scanner.Scan() {
-		lineNum++
+		p.lineNum++
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
-
-		if phase == fontHeader {
-			if strings.HasPrefix(line, "STARTCHAR") {
-				phase = glyphHeader
-				encoded = false
-				hasBBX = false
-				cur = BDFGlyph{
-					Width:  font.BBoxWidth,
-					Height: font.BBoxHeight,
-					XOff:   font.BBoxXOff,
-					YOff:   font.BBoxYOff,
-				}
-			} else if err := parseBDFHeaderLine(font, line, lineNum); err != nil {
-				return nil, err
-			}
-			continue
-		}
-
-		if line == "ENDCHAR" {
-			if phase == bitmapRows && rowIdx != cur.Height {
-				return nil, fmt.Errorf("bdf line %d: glyph U+%04X bitmap truncated (got %d rows, want %d)", lineNum, cur.Encoding, rowIdx, cur.Height)
-			}
-			if phase == bitmapRows && encoded {
-				font.Glyphs[cur.Encoding] = cur
-			}
-			phase = fontHeader
-			continue
-		}
-
-		if phase == bitmapRows {
-			if rowIdx >= cur.Height {
-				return nil, fmt.Errorf("bdf line %d: glyph U+%04X has excess bitmap rows", lineNum, cur.Encoding)
-			}
-			rowBytes, err := decodeBDFHexRow(line, cur.RowBytes)
-			if err != nil {
-				return nil, fmt.Errorf("bdf line %d: glyph U+%04X invalid bitmap row %q: %w", lineNum, cur.Encoding, line, err)
-			}
-			copy(cur.Bitmap[rowIdx*cur.RowBytes:(rowIdx+1)*cur.RowBytes], rowBytes)
-			rowIdx++
-			continue
-		}
-
-		switch {
-		case strings.HasPrefix(line, "ENCODING "):
-			fields := strings.Fields(line[len("ENCODING "):])
-			if len(fields) == 0 {
-				return nil, fmt.Errorf("bdf line %d: missing ENCODING value", lineNum)
-			}
-			enc, err := strconv.Atoi(fields[0])
-			if err != nil {
-				return nil, fmt.Errorf("bdf line %d: parse ENCODING: %w", lineNum, err)
-			}
-			cur.Encoding = rune(enc)
-			encoded = cur.Encoding >= 0
-		case strings.HasPrefix(line, "BBX "):
-			vals, err := parseInts(line[len("BBX "):], 4)
-			if err != nil {
-				return nil, fmt.Errorf("bdf line %d: parse BBX: %w", lineNum, err)
-			}
-			if vals[0] < 0 || vals[1] < 0 {
-				return nil, fmt.Errorf("bdf line %d: negative BBX dimensions %v", lineNum, vals)
-			}
-			cur.Width, cur.Height, cur.XOff, cur.YOff = vals[0], vals[1], vals[2], vals[3]
-			hasBBX = true
-		case line == "BITMAP":
-			if !hasBBX && (cur.Width <= 0 || cur.Height <= 0) {
-				return nil, fmt.Errorf("bdf line %d: BITMAP without valid BBX", lineNum)
-			}
-			cur.RowBytes = (cur.Width + 7) / 8
-			cur.Bitmap = make([]byte, cur.Height*cur.RowBytes)
-			rowIdx = 0
-			phase = bitmapRows
+		if err := p.handleLine(line); err != nil {
+			return nil, err
 		}
 	}
-
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan bdf: %w", err)
 	}
-	if phase != fontHeader {
-		return nil, errors.New("bdf ended inside unterminated STARTCHAR block")
-	}
-	if len(font.Glyphs) == 0 {
-		return nil, errors.New("bdf contains no encoded glyphs")
-	}
-	if font.Ascent == 0 && font.BBoxHeight > 0 {
-		font.Ascent = font.BBoxHeight + font.BBoxYOff
-	}
-	if font.Descent == 0 && font.BBoxYOff < 0 {
-		font.Descent = -font.BBoxYOff
+	if err := p.finish(); err != nil {
+		return nil, err
 	}
 	return font, nil
+}
+
+func (p *bdfParser) finish() error {
+	if p.phase != bdfFontPhase {
+		return errors.New("bdf ended inside unterminated STARTCHAR block")
+	}
+	if len(p.font.Glyphs) == 0 {
+		return errors.New("bdf contains no encoded glyphs")
+	}
+	if p.font.Ascent == 0 && p.font.BBoxHeight > 0 {
+		p.font.Ascent = p.font.BBoxHeight + p.font.BBoxYOff
+	}
+	if p.font.Descent == 0 && p.font.BBoxYOff < 0 {
+		p.font.Descent = -p.font.BBoxYOff
+	}
+	return nil
+}
+
+func (p *bdfParser) handleLine(text string) error {
+	if p.phase == bdfFontPhase {
+		if strings.HasPrefix(text, "STARTCHAR") {
+			p.startGlyph()
+			return nil
+		}
+		return parseBDFHeaderLine(p.font, text, p.lineNum)
+	}
+	if text == "ENDCHAR" {
+		return p.endGlyph()
+	}
+	if p.phase == bdfBitmapPhase {
+		return p.bitmapRow(text)
+	}
+	return p.glyphLine(text)
+}
+
+func (p *bdfParser) startGlyph() {
+	p.phase = bdfGlyphPhase
+	p.encoded = false
+	p.hasBBX = false
+	p.cur = BDFGlyph{
+		Width:  p.font.BBoxWidth,
+		Height: p.font.BBoxHeight,
+		XOff:   p.font.BBoxXOff,
+		YOff:   p.font.BBoxYOff,
+	}
+}
+
+func (p *bdfParser) endGlyph() error {
+	if p.phase == bdfBitmapPhase && p.rowIdx != p.cur.Height {
+		return fmt.Errorf("bdf line %d: glyph U+%04X bitmap truncated (got %d rows, want %d)", p.lineNum, p.cur.Encoding, p.rowIdx, p.cur.Height)
+	}
+	if p.phase == bdfBitmapPhase && p.encoded {
+		p.font.Glyphs[p.cur.Encoding] = p.cur
+	}
+	p.phase = bdfFontPhase
+	return nil
+}
+
+func (p *bdfParser) bitmapRow(text string) error {
+	if p.rowIdx >= p.cur.Height {
+		return fmt.Errorf("bdf line %d: glyph U+%04X has excess bitmap rows", p.lineNum, p.cur.Encoding)
+	}
+	row, err := decodeBDFHexRow(text, p.cur.RowBytes)
+	if err != nil {
+		return fmt.Errorf("bdf line %d: glyph U+%04X invalid bitmap row %q: %w", p.lineNum, p.cur.Encoding, text, err)
+	}
+	copy(p.cur.Bitmap[p.rowIdx*p.cur.RowBytes:(p.rowIdx+1)*p.cur.RowBytes], row)
+	p.rowIdx++
+	return nil
+}
+
+func (p *bdfParser) glyphLine(text string) error {
+	switch {
+	case strings.HasPrefix(text, "ENCODING "):
+		return p.parseEncoding(text)
+	case strings.HasPrefix(text, "BBX "):
+		return p.parseBBX(text)
+	case text == "BITMAP":
+		return p.startBitmap()
+	}
+	return nil
+}
+
+func (p *bdfParser) parseEncoding(text string) error {
+	fields := strings.Fields(text[len("ENCODING "):])
+	if len(fields) == 0 {
+		return fmt.Errorf("bdf line %d: missing ENCODING value", p.lineNum)
+	}
+	enc, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return fmt.Errorf("bdf line %d: parse ENCODING: %w", p.lineNum, err)
+	}
+	p.cur.Encoding = rune(enc)
+	p.encoded = p.cur.Encoding >= 0
+	return nil
+}
+
+func (p *bdfParser) parseBBX(text string) error {
+	vals, err := parseInts(text[len("BBX "):], 4)
+	if err != nil {
+		return fmt.Errorf("bdf line %d: parse BBX: %w", p.lineNum, err)
+	}
+	if vals[0] < 0 || vals[1] < 0 {
+		return fmt.Errorf("bdf line %d: negative BBX dimensions %v", p.lineNum, vals)
+	}
+	p.cur.Width, p.cur.Height, p.cur.XOff, p.cur.YOff = vals[0], vals[1], vals[2], vals[3]
+	p.hasBBX = true
+	return nil
+}
+
+func (p *bdfParser) startBitmap() error {
+	if !p.hasBBX && (p.cur.Width <= 0 || p.cur.Height <= 0) {
+		return fmt.Errorf("bdf line %d: BITMAP without valid BBX", p.lineNum)
+	}
+	p.cur.RowBytes = (p.cur.Width + 7) / 8
+	p.cur.Bitmap = make([]byte, p.cur.Height*p.cur.RowBytes)
+	p.rowIdx = 0
+	p.phase = bdfBitmapPhase
+	return nil
 }
 
 func parseBDFHeaderLine(font *BDFFont, line string, lineNum int) error {

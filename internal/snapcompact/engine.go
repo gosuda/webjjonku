@@ -157,13 +157,9 @@ func (e *Engine) Pack(text string, overrides ...Options) (*PackResult, error) {
 // PackSegments normalizes and packs trusted segments (supporting dim-gray spans)
 // into one or more indexed PNG frames.
 func (e *Engine) PackSegments(segments []Segment, overrides ...Options) (*PackResult, error) {
-	opts := e.defaults
-	if len(overrides) > 0 {
-		var err error
-		opts, err = resolveOptions(overrides[0], e.defaults)
-		if err != nil {
-			return nil, err
-		}
+	opts, err := e.effectiveOptions(overrides)
+	if err != nil {
+		return nil, err
 	}
 
 	rawTokens := estimateSegmentsTokens(segments)
@@ -179,10 +175,7 @@ func (e *Engine) PackSegments(segments []Segment, overrides ...Options) (*PackRe
 		}, nil
 	}
 
-	fallback := e.fallback
-	if opts.FontPath != "" && opts.FontPath != e.defaults.FontPath {
-		fallback = newFallbackFont(opts.FontPath)
-	}
+	fallback := e.fallbackFor(opts)
 
 	normalized, stats, err := normalizeSegments(segments, e.bdf, fallback)
 	if err != nil {
@@ -199,14 +192,7 @@ func (e *Engine) PackSegments(segments []Segment, overrides ...Options) (*PackRe
 		return nil, ErrEmptyInput
 	}
 
-	frameTokens := 0
-	for _, p := range plans {
-		frameTokens += EstimateFrameTokens(opts.FrameSize, p.height)
-	}
-	savingsPct := 0
-	if rawTokens > 0 {
-		savingsPct = ((rawTokens - frameTokens) * 100) / rawTokens
-	}
+	frameTokens, savingsPct := frameEstimate(plans, opts.FrameSize, rawTokens)
 
 	if !opts.Force && savingsPct < opts.MinSavingsPct {
 		return &PackResult{
@@ -220,13 +206,9 @@ func (e *Engine) PackSegments(segments []Segment, overrides ...Options) (*PackRe
 		}, nil
 	}
 
-	frames := make([]Frame, 0, len(plans))
-	for i, plan := range plans {
-		frame, err := renderFrame(i, opts.FrameSize, cols, plan, e.bdf, fallback)
-		if err != nil {
-			return nil, err
-		}
-		frames = append(frames, frame)
+	frames, err := e.renderAll(plans, cols, opts.FrameSize, fallback)
+	if err != nil {
+		return nil, err
 	}
 
 	return &PackResult{
@@ -238,6 +220,44 @@ func (e *Engine) PackSegments(segments []Segment, overrides ...Options) (*PackRe
 		UnrenderableCount:    stats.FallbackQuestion,
 		TotalGraphicCount:    stats.TotalGraphic,
 	}, nil
+}
+
+func (e *Engine) effectiveOptions(overrides []Options) (Options, error) {
+	if len(overrides) == 0 {
+		return e.defaults, nil
+	}
+	return resolveOptions(overrides[0], e.defaults)
+}
+
+func (e *Engine) fallbackFor(opts Options) *fallbackFont {
+	if opts.FontPath != "" && opts.FontPath != e.defaults.FontPath {
+		return newFallbackFont(opts.FontPath)
+	}
+	return e.fallback
+}
+
+func frameEstimate(plans []framePlan, size, rawTokens int) (int, int) {
+	frameTokens := 0
+	for _, p := range plans {
+		frameTokens += EstimateFrameTokens(size, p.height)
+	}
+	savingsPct := 0
+	if rawTokens > 0 {
+		savingsPct = ((rawTokens - frameTokens) * 100) / rawTokens
+	}
+	return frameTokens, savingsPct
+}
+
+func (e *Engine) renderAll(plans []framePlan, cols, size int, fallback *fallbackFont) ([]Frame, error) {
+	frames := make([]Frame, 0, len(plans))
+	for i, plan := range plans {
+		frame, err := renderFrame(i, size, cols, plan, e.bdf, fallback)
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, frame)
+	}
+	return frames, nil
 }
 
 // EstimateFrameTokens computes a deterministic Gemini tiled vision token estimate
@@ -255,7 +275,15 @@ func EstimateFrameTokens(width, height int) int {
 }
 
 func resolveOptions(in, base Options) (Options, error) {
-	out := base
+	out := withDefaults(base)
+	applyOverrides(&out, in)
+	if err := validateOptions(out); err != nil {
+		return Options{}, err
+	}
+	return out, nil
+}
+
+func withDefaults(out Options) Options {
 	if out.FrameSize == 0 {
 		out.FrameSize = DefaultFrameSize
 	}
@@ -265,7 +293,10 @@ func resolveOptions(in, base Options) (Options, error) {
 	if out.MinSavingsPct == 0 && !out.ExplicitMinSavings {
 		out.MinSavingsPct = DefaultMinSavingsPct
 	}
+	return out
+}
 
+func applyOverrides(out *Options, in Options) {
 	if in.FrameSize != 0 {
 		out.FrameSize = in.FrameSize
 	}
@@ -277,23 +308,25 @@ func resolveOptions(in, base Options) (Options, error) {
 		out.MinSavingsPct = in.MinSavingsPct
 		out.ExplicitMinSavings = true
 	}
-	if strings.TrimSpace(in.FontPath) != "" {
-		out.FontPath = strings.TrimSpace(in.FontPath)
+	if fontPath := strings.TrimSpace(in.FontPath); fontPath != "" {
+		out.FontPath = fontPath
 	}
 	if in.Force {
 		out.Force = true
 	}
+}
 
+func validateOptions(out Options) error {
 	if out.FrameSize < MinFrameSize || out.FrameSize > MaxFrameSize {
-		return Options{}, fmt.Errorf("%w: %d not in [%d, %d]", ErrInvalidFrameSize, out.FrameSize, MinFrameSize, MaxFrameSize)
+		return fmt.Errorf("%w: %d not in [%d, %d]", ErrInvalidFrameSize, out.FrameSize, MinFrameSize, MaxFrameSize)
 	}
 	if out.MinTokens < 0 {
-		return Options{}, fmt.Errorf("minTokens %d must be non-negative", out.MinTokens)
+		return fmt.Errorf("minTokens %d must be non-negative", out.MinTokens)
 	}
 	if out.MinSavingsPct < 0 || out.MinSavingsPct > 100 {
-		return Options{}, fmt.Errorf("minSavingsPct %d out of range [0, 100]", out.MinSavingsPct)
+		return fmt.Errorf("minSavingsPct %d out of range [0, 100]", out.MinSavingsPct)
 	}
-	return out, nil
+	return nil
 }
 
 func estimateSegmentsTokens(segments []Segment) int {
@@ -381,19 +414,25 @@ func paginateRunes(normalized string, cols, maxRows int) []framePlan {
 	return plans
 }
 
+type canvas struct {
+	buf    []uint8
+	width  int
+	height int
+}
+
 func renderFrame(index, width, cols int, plan framePlan, bdf *BDFFont, fallback *fallbackFont) (Frame, error) {
 	height := plan.height
 	buf := make([]uint8, width*height) // zero-initialized to colorSlotWhite
+	pix := canvas{buf: buf, width: width, height: height}
 
 	for _, g := range plan.glyphs {
 		col := g.cell % cols
 		row := g.cell / cols
-		cellX := col * CellWidth
-		cellY := row * CellHeight
+		origin := image.Pt(col*CellWidth, row*CellHeight)
 
 		// NewlineMarker fills its full 8x22 cell with pitch black regardless of dim state.
 		if g.r == NewlineMarker {
-			fillRect(buf, width, height, cellX, cellY, CellWidth, CellHeight, colorSlotBlack)
+			pix.fillRect(image.Rectangle{Min: origin, Max: origin.Add(image.Pt(CellWidth, CellHeight))}, colorSlotBlack)
 			continue
 		}
 
@@ -407,20 +446,20 @@ func renderFrame(index, width, cols int, plan framePlan, bdf *BDFFont, fallback 
 		}
 
 		if glyph, ok := bdf.Glyph(g.r); ok {
-			drawBDFGlyph(buf, width, height, cellX, cellY, glyph, ink)
+			pix.drawBDFGlyph(origin, glyph, ink)
 			continue
 		}
 
 		if fallback != nil {
 			if mask, ok := fallback.Rasterize(g.r, g.units, CellWidth, CellHeight, bdf.Ascent); ok {
-				drawAlphaMask(buf, width, height, cellX, cellY, mask, ink)
+				pix.drawAlphaMask(origin, mask, ink)
 				continue
 			}
 		}
 
 		// Final fallback if glyph unexpectedly unavailable at render time.
 		if qGlyph, ok := bdf.Glyph('?'); ok {
-			drawBDFGlyph(buf, width, height, cellX, cellY, qGlyph, ink)
+			pix.drawBDFGlyph(origin, qGlyph, ink)
 		}
 	}
 
@@ -444,64 +483,71 @@ func renderFrame(index, width, cols int, plan framePlan, bdf *BDFFont, fallback 
 	}, nil
 }
 
-func fillRect(buf []uint8, width, height, x0, y0, w, h int, slot uint8) {
-	yEnd := min(y0+h, height)
-	xEnd := min(x0+w, width)
-	for y := max(y0, 0); y < yEnd; y++ {
-		rowOff := y * width
-		for x := max(x0, 0); x < xEnd; x++ {
-			buf[rowOff+x] = slot
+func (c canvas) fillRect(rect image.Rectangle, slot uint8) {
+	yEnd := min(rect.Max.Y, c.height)
+	xEnd := min(rect.Max.X, c.width)
+	for y := max(rect.Min.Y, 0); y < yEnd; y++ {
+		rowOff := y * c.width
+		for x := max(rect.Min.X, 0); x < xEnd; x++ {
+			c.buf[rowOff+x] = slot
 		}
 	}
 }
 
-func drawBDFGlyph(buf []uint8, width, height, cellX, cellY int, g BDFGlyph, ink uint8) {
+func (c canvas) drawBDFGlyph(origin image.Point, g BDFGlyph, ink uint8) {
 	for gy := 0; gy < g.Height; gy++ {
-		py := cellY + gy
-		if py < 0 || py >= height {
+		py := origin.Y + gy
+		if py < 0 || py >= c.height {
 			continue
 		}
-		rowOff := py * width
+		rowOff := py * c.width
 		srcOff := gy * g.RowBytes
 		for gx := 0; gx < g.Width; gx++ {
-			px := cellX + gx
-			if px < 0 || px >= width {
+			px := origin.X + gx
+			if px < 0 || px >= c.width {
 				continue
 			}
 			b := g.Bitmap[srcOff+gx/8]
 			if (b & (0x80 >> uint(gx%8))) != 0 {
-				buf[rowOff+px] = ink
+				c.buf[rowOff+px] = ink
 			}
 		}
 	}
 }
 
-func drawAlphaMask(buf []uint8, width, height, cellX, cellY int, mask *image.Alpha, ink uint8) {
+func (c canvas) drawAlphaMask(origin image.Point, mask *image.Alpha, ink uint8) {
 	bounds := mask.Bounds()
 	mw := bounds.Dx()
 	mh := bounds.Dy()
 	for gy := range mh {
-		py := cellY + gy
-		if py < 0 || py >= height {
+		py := origin.Y + gy
+		if py < 0 || py >= c.height {
 			continue
 		}
-		rowOff := py * width
+		rowOff := py * c.width
 		for gx := range mw {
-			px := cellX + gx
-			if px < 0 || px >= width {
+			px := origin.X + gx
+			if px < 0 || px >= c.width {
 				continue
 			}
 			cov := mask.AlphaAt(bounds.Min.X+gx, bounds.Min.Y+gy).A
-			switch {
-			case cov >= 170:
-				buf[rowOff+px] = ink
-			case ink == colorSlotBlack && cov >= 56:
-				buf[rowOff+px] = colorSlotDimGray
-			case cov >= 110:
-				buf[rowOff+px] = ink
+			if slot, ok := maskInk(cov, ink); ok {
+				c.buf[rowOff+px] = slot
 			}
 		}
 	}
+}
+
+func maskInk(cov, ink uint8) (uint8, bool) {
+	switch {
+	case cov >= 170:
+		return ink, true
+	case ink == colorSlotBlack && cov >= 56:
+		return colorSlotDimGray, true
+	case cov >= 110:
+		return ink, true
+	}
+	return 0, false
 }
 
 // compactPaletted builds an *image.Paletted whose palette contains ONLY the colors

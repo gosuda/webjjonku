@@ -1,23 +1,32 @@
 package snapcompact
 
+var wideRanges = [][2]rune{
+	{0x1100, 0x115F},
+	{0x2E80, 0x2EFF},
+	{0x2F00, 0x2FDF},
+	{0x3000, 0x303E},
+	{0x3041, 0x33FF},
+	{0x3400, 0x4DBF},
+	{0x4E00, 0x9FFF},
+	{0xA000, 0xA4CF},
+	{0xAC00, 0xD7A3},
+	{0xF900, 0xFAFF},
+	{0xFE30, 0xFE4F},
+	{0xFF00, 0xFF60},
+	{0xFFE0, 0xFFE6},
+	{0x20000, 0x2FFFD},
+	{0x30000, 0x3FFFD},
+}
+
 // IsWide reports whether rune r occupies 2 cells in the fixed-width snapcompact grid
 // (Hangul, CJK ideographs, Hiragana/Katakana, and fullwidth forms).
 func IsWide(r rune) bool {
-	return (r >= 0x1100 && r <= 0x115F) ||
-		(r >= 0x2E80 && r <= 0x2EFF) ||
-		(r >= 0x2F00 && r <= 0x2FDF) ||
-		(r >= 0x3000 && r <= 0x303E) ||
-		(r >= 0x3041 && r <= 0x33FF) ||
-		(r >= 0x3400 && r <= 0x4DBF) ||
-		(r >= 0x4E00 && r <= 0x9FFF) ||
-		(r >= 0xA000 && r <= 0xA4CF) ||
-		(r >= 0xAC00 && r <= 0xD7A3) ||
-		(r >= 0xF900 && r <= 0xFAFF) ||
-		(r >= 0xFE30 && r <= 0xFE4F) ||
-		(r >= 0xFF00 && r <= 0xFF60) ||
-		(r >= 0xFFE0 && r <= 0xFFE6) ||
-		(r >= 0x20000 && r <= 0x2FFFD) ||
-		(r >= 0x30000 && r <= 0x3FFFD)
+	for _, pair := range wideRanges {
+		if r >= pair[0] && r <= pair[1] {
+			return true
+		}
+	}
+	return false
 }
 
 // CellUnits returns the horizontal grid cell count (1 or 2) occupied by rune r.

@@ -60,76 +60,91 @@ func (e *Engine) NormalizeSegments(segments []Segment) (string, NormalizeStats, 
 	return normalizeSegments(segments, e.bdf, e.fallback)
 }
 
-func normalizeSegments(segments []Segment, bdf *BDFFont, fallback glyphChecker) (string, NormalizeStats, error) {
-	var (
-		out         strings.Builder
-		stats       NormalizeStats
-		dimActive   bool
-		haveContent bool
-		pendingNL   bool
-	)
+type segmentWriter struct {
+	out         strings.Builder
+	stats       NormalizeStats
+	dimActive   bool
+	haveContent bool
+	pendingNL   bool
+	bdf         *BDFFont
+	fallback    glyphChecker
+}
 
-	for _, seg := range segments {
-		cleaned := stripControlAndANSI(seg.Text)
-		lines := splitNormalizedLines(cleaned)
-
-		for i, rawLine := range lines {
-			isLastLine := i == len(lines)-1
-			formattedLine, hasBody := formatIndentAndSpaces(rawLine)
-			if !hasBody {
-				if haveContent {
-					pendingNL = true
-				}
-				continue
-			}
-
-			if pendingNL && haveContent {
-				out.WriteRune(NewlineMarker)
-				stats.TotalGraphic++
-				pendingNL = false
-			}
-
-			if seg.Dim && !dimActive {
-				out.WriteRune(DimOn)
-				dimActive = true
-			} else if !seg.Dim && dimActive {
-				out.WriteRune(DimOff)
-				dimActive = false
-			}
-
-			foldLineRunes(formattedLine, &out, &stats, bdf, fallback)
-			haveContent = true
-
-			if !isLastLine {
-				pendingNL = true
-			}
-		}
-
-		// Preserve newline boundary across adjacent segments when a segment ended with a newline.
-		if len(cleaned) > 0 && hasTrailingNewline(cleaned) && haveContent {
-			pendingNL = true
-		}
+func (w *segmentWriter) syncDim(dim bool) {
+	if dim && !w.dimActive {
+		w.out.WriteRune(DimOn)
+		w.dimActive = true
+		return
 	}
-
-	if dimActive {
-		out.WriteRune(DimOff)
+	if !dim && w.dimActive {
+		w.out.WriteRune(DimOff)
+		w.dimActive = false
 	}
+}
 
-	if stats.TotalGraphic > 0 {
-		stats.UnrenderableRatio = float64(stats.FallbackQuestion) / float64(stats.TotalGraphic)
-		if stats.UnrenderableRatio > MaxUnrenderableRatio {
-			return "", stats, fmt.Errorf(
+func (w *segmentWriter) flushPendingNewline() {
+	if w.pendingNL && w.haveContent {
+		w.out.WriteRune(NewlineMarker)
+		w.stats.TotalGraphic++
+		w.pendingNL = false
+	}
+}
+
+func (w *segmentWriter) writeLine(rawLine string, dim bool, intermediate bool) {
+	formattedLine, hasBody := formatIndentAndSpaces(rawLine)
+	if !hasBody {
+		if w.haveContent {
+			w.pendingNL = true
+		}
+		return
+	}
+	w.flushPendingNewline()
+	w.syncDim(dim)
+	w.foldLineRunes(formattedLine)
+	w.haveContent = true
+	if intermediate {
+		w.pendingNL = true
+	}
+}
+
+func (w *segmentWriter) writeSegment(seg Segment) {
+	cleaned := stripControlAndANSI(seg.Text)
+	lines := splitNormalizedLines(cleaned)
+	for i, rawLine := range lines {
+		w.writeLine(rawLine, seg.Dim, i != len(lines)-1)
+	}
+	// Preserve newline boundary across adjacent segments when a segment ended with a newline.
+	if len(cleaned) > 0 && hasTrailingNewline(cleaned) && w.haveContent {
+		w.pendingNL = true
+	}
+}
+
+func (w *segmentWriter) result() (string, NormalizeStats, error) {
+	if w.dimActive {
+		w.out.WriteRune(DimOff)
+	}
+	if w.stats.TotalGraphic > 0 {
+		w.stats.UnrenderableRatio = float64(w.stats.FallbackQuestion) / float64(w.stats.TotalGraphic)
+		if w.stats.UnrenderableRatio > MaxUnrenderableRatio {
+			return "", w.stats, fmt.Errorf(
 				"%w: %d of %d graphic runes (%.1f%%) unrenderable (limit %.0f%%)",
 				ErrTooManyUnrenderable,
-				stats.FallbackQuestion,
-				stats.TotalGraphic,
-				stats.UnrenderableRatio*100,
+				w.stats.FallbackQuestion,
+				w.stats.TotalGraphic,
+				w.stats.UnrenderableRatio*100,
 				MaxUnrenderableRatio*100,
 			)
 		}
 	}
+	return w.out.String(), w.stats, nil
+}
 
-	return out.String(), stats, nil
+func normalizeSegments(segments []Segment, bdf *BDFFont, fallback glyphChecker) (string, NormalizeStats, error) {
+	w := &segmentWriter{bdf: bdf, fallback: fallback}
+	for _, seg := range segments {
+		w.writeSegment(seg)
+	}
+	return w.result()
 }
 
 func stripControlAndANSI(s string) string {
@@ -172,12 +187,7 @@ func hasTrailingNewline(s string) bool {
 	return strings.HasSuffix(s, "\u2028") || strings.HasSuffix(s, "\u2029")
 }
 
-// formatIndentAndSpaces preserves leading tabs/spaces as [»T·S] markers before
-// collapsing remaining horizontal whitespace runs into single ASCII spaces.
-func formatIndentAndSpaces(line string) (string, bool) {
-	tabs := 0
-	spaces := 0
-	idx := 0
+func countIndent(line string) (tabs int, spaces int, idx int) {
 	for idx < len(line) {
 		switch line[idx] {
 		case '\t':
@@ -187,33 +197,36 @@ func formatIndentAndSpaces(line string) (string, bool) {
 			spaces++
 			idx++
 		default:
-			goto doneIndent
+			return tabs, spaces, idx
 		}
 	}
-doneIndent:
-	rest := strings.TrimSpace(line[idx:])
-	if rest == "" {
-		return "", false
-	}
+	return tabs, spaces, idx
+}
 
-	var b strings.Builder
-	b.Grow(len(rest) + 12)
-	if tabs > 0 || spaces > 0 {
-		b.WriteByte('[')
-		if tabs > 0 {
-			b.WriteRune(indentTabGlyph)
-			b.WriteString(strconv.Itoa(tabs))
-		}
-		if spaces > 0 {
-			b.WriteRune(indentSpaceGlyph)
-			b.WriteString(strconv.Itoa(spaces))
-		}
-		b.WriteByte(']')
+func writeIndentMarker(b *strings.Builder, tabs int, spaces int) {
+	if tabs == 0 && spaces == 0 {
+		return
 	}
+	b.WriteByte('[')
+	if tabs > 0 {
+		b.WriteRune(indentTabGlyph)
+		b.WriteString(strconv.Itoa(tabs))
+	}
+	if spaces > 0 {
+		b.WriteRune(indentSpaceGlyph)
+		b.WriteString(strconv.Itoa(spaces))
+	}
+	b.WriteByte(']')
+}
 
+func isCollapsibleSpace(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\u00a0' || (r >= 0x2000 && r <= 0x200a)
+}
+
+func collapseSpaces(b *strings.Builder, rest string) {
 	inSpace := false
 	for _, r := range rest {
-		if r == ' ' || r == '\t' || r == '\u00a0' || (r >= 0x2000 && r <= 0x200a) {
+		if isCollapsibleSpace(r) {
 			if !inSpace {
 				b.WriteByte(' ')
 				inSpace = true
@@ -223,69 +236,88 @@ doneIndent:
 		inSpace = false
 		b.WriteRune(r)
 	}
+}
+
+// formatIndentAndSpaces preserves leading tabs/spaces as [»T·S] markers before
+// collapsing remaining horizontal whitespace runs into single ASCII spaces.
+func formatIndentAndSpaces(line string) (string, bool) {
+	tabs, spaces, idx := countIndent(line)
+	rest := strings.TrimSpace(line[idx:])
+	if rest == "" {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(rest) + 12)
+	writeIndentMarker(&b, tabs, spaces)
+	collapseSpaces(&b, rest)
 	return b.String(), true
 }
 
-func foldLineRunes(line string, out *strings.Builder, stats *NormalizeStats, bdf *BDFFont, fallback glyphChecker) {
+func (w *segmentWriter) foldLineRunes(line string) {
 	for _, r := range line {
-		// Drop invisible formatting/variation selectors/BOM cleanly.
-		if isIgnoredZeroWidth(r) {
-			continue
-		}
-		if r == ' ' {
-			out.WriteByte(' ')
-			continue
-		}
-		if r == NewlineMarker {
-			out.WriteRune(NewlineMarker)
-			stats.TotalGraphic++
-			continue
-		}
-
-		// Fold typographic punctuation, arrows, bullets, dashes, and meaningful status emoji.
-		if folded, ok := foldSpecialRune(r); ok {
-			for _, fr := range folded {
-				out.WriteRune(fr)
-				if fr != ' ' {
-					stats.TotalGraphic++
-				}
-			}
-			continue
-		}
-
-		// Fold box-drawing characters (U+2500..U+257F) to ASCII | / - / +.
-		if r >= 0x2500 && r <= 0x257F {
-			out.WriteByte(foldBoxDrawing(r))
-			stats.TotalGraphic++
-			continue
-		}
-
-		// Drop decorative emoji silently without penalizing renderability ratio.
-		if isDecorativeEmoji(r) {
-			continue
-		}
-
-		// Drop non-printable C0/C1 control characters.
-		if unicode.IsControl(r) {
-			continue
-		}
-
-		stats.TotalGraphic++
-		if canRenderRune(r, bdf, fallback) {
-			out.WriteRune(r)
-			continue
-		}
-
-		// NFKD fallback for accented Latin, ligatures, superscripts, etc.
-		if decomposed, ok := nfkdRenderable(r, bdf, fallback); ok {
-			out.WriteString(decomposed)
-			continue
-		}
-
-		// Unrenderable graphic character falls back to '?' and increments guard counter.
-		out.WriteByte('?')
-		stats.FallbackQuestion++
+		w.foldRune(r)
 	}
+}
+
+func (w *segmentWriter) writeFoldedRunes(folded string) {
+	for _, fr := range folded {
+		w.out.WriteRune(fr)
+		if fr != ' ' {
+			w.stats.TotalGraphic++
+		}
+	}
+}
+
+func (w *segmentWriter) writeRenderableRune(r rune) {
+	w.stats.TotalGraphic++
+	if canRenderRune(r, w.bdf, w.fallback) {
+		w.out.WriteRune(r)
+		return
+	}
+	// NFKD fallback for accented Latin, ligatures, superscripts, etc.
+	if decomposed, ok := nfkdRenderable(r, w.bdf, w.fallback); ok {
+		w.out.WriteString(decomposed)
+		return
+	}
+	// Unrenderable graphic character falls back to '?' and increments guard counter.
+	w.out.WriteByte('?')
+	w.stats.FallbackQuestion++
+}
+
+func (w *segmentWriter) foldRune(r rune) {
+	// Drop invisible formatting/variation selectors/BOM cleanly.
+	if isIgnoredZeroWidth(r) {
+		return
+	}
+	if r == ' ' {
+		w.out.WriteByte(' ')
+		return
+	}
+	if r == NewlineMarker {
+		w.out.WriteRune(NewlineMarker)
+		w.stats.TotalGraphic++
+		return
+	}
+	// Fold typographic punctuation, arrows, bullets, dashes, and meaningful status emoji.
+	if folded, ok := foldSpecialRune(r); ok {
+		w.writeFoldedRunes(folded)
+		return
+	}
+	// Fold box-drawing characters (U+2500..U+257F) to ASCII | / - / +.
+	if r >= 0x2500 && r <= 0x257f {
+		w.out.WriteByte(foldBoxDrawing(r))
+		w.stats.TotalGraphic++
+		return
+	}
+	// Drop decorative emoji silently without penalizing renderability ratio.
+	if isDecorativeEmoji(r) {
+		return
+	}
+	// Drop non-printable C0/C1 control characters.
+	if unicode.IsControl(r) {
+		return
+	}
+	w.writeRenderableRune(r)
 }
 
 func canRenderRune(r rune, bdf *BDFFont, fallback glyphChecker) bool {
@@ -337,7 +369,7 @@ func isIgnoredZeroWidth(r rune) bool {
 	return false
 }
 
-func foldSpecialRune(r rune) (string, bool) {
+func foldPunctRune(r rune) (string, bool) {
 	switch r {
 	// Curly quotes and primes.
 	case '\u2018', '\u2019', '\u201a', '\u201b', '\u2032':
@@ -354,6 +386,12 @@ func foldSpecialRune(r rune) (string, bool) {
 		return "...", true
 	case '\u2022', '\u2023', '\u25e6', '\u2043', '\u25aa', '\u25ab', '\u25cf', '\u25cb':
 		return "*", true
+	}
+	return "", false
+}
+
+func foldSymbolRune(r rune) (string, bool) {
+	switch r {
 	// Arrows and comparisons.
 	case '\u2192', '\u2794', '\u279c', '\u27a1':
 		return "->", true
@@ -375,6 +413,12 @@ func foldSpecialRune(r rune) (string, bool) {
 		return ">=", true
 	case '\u2260':
 		return "!=", true
+	}
+	return "", false
+}
+
+func foldStatusRune(r rune) (string, bool) {
+	switch r {
 	// Meaningful status emoji.
 	case '\u2705', '\u2714':
 		return "[OK]", true
@@ -396,6 +440,16 @@ func foldSpecialRune(r rune) (string, bool) {
 		return "[SYNC]", true
 	}
 	return "", false
+}
+
+func foldSpecialRune(r rune) (string, bool) {
+	if folded, ok := foldPunctRune(r); ok {
+		return folded, true
+	}
+	if folded, ok := foldSymbolRune(r); ok {
+		return folded, true
+	}
+	return foldStatusRune(r)
 }
 
 func foldBoxDrawing(r rune) byte {
