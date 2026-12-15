@@ -121,10 +121,10 @@ func isDirectSelfCall(call *syntax.CallExpr, names map[string]bool, src string) 
 			}
 			cur = cur[next:]
 		case "exec":
-			next := skipWrapperFlags(cur, 1, execValueFlags, false)
+			next := skipWrapperFlags(cur, execValueFlags, false)
 			cur = cur[next:]
 		case "time":
-			next := skipWrapperFlags(cur, 1, timeValueFlags, false)
+			next := skipWrapperFlags(cur, timeValueFlags, false)
 			cur = cur[next:]
 		default:
 			return false

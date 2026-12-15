@@ -82,8 +82,8 @@ func skipEnvFlags(args []decodedArg, start int) (int, []string) {
 	return min(i, len(args)), payloads
 }
 
-func skipWrapperFlags(args []decodedArg, start int, valueFlags map[string]bool, skipAssignments bool) int {
-	i := start
+func skipWrapperFlags(args []decodedArg, valueFlags map[string]bool, skipAssignments bool) int {
+	i := 1
 	for i < len(args) {
 		tok := args[i].posix
 		if tok == "--" {

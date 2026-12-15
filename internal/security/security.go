@@ -185,12 +185,12 @@ func (st *checkState) checkCallArgs(args []decodedArg, depth int, rawLine string
 		base := argExecutableBasename(cur[0])
 		switch base {
 		case "sudo":
-			next := skipWrapperFlags(cur, 1, sudoValueFlags, true)
+			next := skipWrapperFlags(cur, sudoValueFlags, true)
 			rawLine = skipLeadingRawTokens(rawLine, next)
 			cur = cur[next:]
 			continue
 		case "doas":
-			next := skipWrapperFlags(cur, 1, doasValueFlags, false)
+			next := skipWrapperFlags(cur, doasValueFlags, false)
 			rawLine = skipLeadingRawTokens(rawLine, next)
 			cur = cur[next:]
 			continue
@@ -229,7 +229,7 @@ func (st *checkState) checkCallArgs(args []decodedArg, depth int, rawLine string
 			cur = cur[next:]
 			continue
 		case "exec":
-			next := skipWrapperFlags(cur, 1, execValueFlags, false)
+			next := skipWrapperFlags(cur, execValueFlags, false)
 			rawLine = skipLeadingRawTokens(rawLine, next)
 			cur = cur[next:]
 			continue
@@ -250,7 +250,7 @@ func (st *checkState) checkCallArgs(args []decodedArg, depth int, rawLine string
 			cur = cur[next:]
 			continue
 		case "time":
-			next := skipWrapperFlags(cur, 1, timeValueFlags, false)
+			next := skipWrapperFlags(cur, timeValueFlags, false)
 			rawLine = skipLeadingRawTokens(rawLine, next)
 			cur = cur[next:]
 			continue
