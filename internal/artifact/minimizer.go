@@ -100,75 +100,88 @@ func parseCommandTarget(cmd string) (target string, args []string, ok bool) {
 		return "", nil, false
 	}
 	tokens := splitShellTokens(seg)
-
-	idx := 0
-	for idx < len(tokens) {
-		tok := tokens[idx]
-		if isEnvAssign(tok) {
-			idx++
-			continue
-		}
-		base := execBaseName(tok)
-		switch base {
-		case "env", "time", "command", "nohup", "sudo", "doas", "npx", "bunx", "timeout":
-			idx++
-			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
-				idx++
-			}
-			if base == "timeout" && idx < len(tokens) {
-				idx++
-			}
-			continue
-		case "pnpm", "yarn":
-			if idx+1 < len(tokens) {
-				next := tokens[idx+1]
-				if next == "exec" || next == "dlx" || next == "run" {
-					idx += 2
-					continue
-				}
-				switch execBaseName(next) {
-				case "jest", "vitest", "tsc":
-					idx++
-					continue
-				}
-			}
-		}
-		break
-	}
+	idx := exeIndex(tokens)
 	if idx >= len(tokens) {
 		return "", nil, false
 	}
+	return targetForExe(execBaseName(tokens[idx]), tokens[idx+1:])
+}
 
-	exe := execBaseName(tokens[idx])
-	rest := tokens[idx+1:]
+func exeIndex(tokens []string) int {
+	idx := 0
+	for idx < len(tokens) {
+		if isEnvAssign(tokens[idx]) {
+			idx++
+			continue
+		}
+		next, consumed := skipExePrefix(tokens, idx)
+		if !consumed {
+			break
+		}
+		idx = next
+	}
+	return idx
+}
 
+func skipExePrefix(tokens []string, idx int) (int, bool) {
+	switch execBaseName(tokens[idx]) {
+	case "env", "time", "command", "nohup", "sudo", "doas", "npx", "bunx", "timeout":
+		return skipWrapper(tokens, idx), true
+	case "pnpm", "yarn":
+		return pnpmIndex(tokens, idx)
+	}
+	return idx, false
+}
+
+func skipWrapper(tokens []string, idx int) int {
+	base := execBaseName(tokens[idx])
+	idx++
+	for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
+		idx++
+	}
+	if base == "timeout" && idx < len(tokens) {
+		idx++
+	}
+	return idx
+}
+
+func pnpmIndex(tokens []string, idx int) (int, bool) {
+	if idx+1 >= len(tokens) {
+		return idx, false
+	}
+	next := tokens[idx+1]
+	if next == "exec" || next == "dlx" || next == "run" {
+		return idx + 2, true
+	}
+	switch execBaseName(next) {
+	case "jest", "vitest", "tsc":
+		return idx + 1, true
+	}
+	return idx, false
+}
+
+func targetForExe(exe string, rest []string) (string, []string, bool) {
+	if slices.Contains([]string{"jest", "vitest"}, exe) {
+		return "node_test", rest, true
+	}
+	if exe == "golangci-lint" || exe == "tsc" {
+		return exe, rest, true
+	}
+	if target, args, ok := subcommandTarget(exe, rest); ok {
+		return target, args, true
+	}
+	if exe == "git" {
+		return gitTarget(rest)
+	}
+	return pytestTarget(exe, rest)
+}
+
+func subcommandTarget(exe string, rest []string) (string, []string, bool) {
 	switch exe {
 	case "go":
 		if len(rest) > 0 && rest[0] == "test" {
 			return "go_test", rest[1:], true
 		}
-	case "golangci-lint":
-		return "golangci-lint", rest, true
-	case "git":
-		sub, subArgs := extractGitSubcommand(rest)
-		switch sub {
-		case "status":
-			return "git_status", subArgs, true
-		case "diff":
-			return "git_diff", subArgs, true
-		case "log":
-			return "git_log", subArgs, true
-		}
-	case "pytest", "py.test":
-		return "pytest", rest, true
-	case "python", "python3", "py":
-		for i := 0; i+1 < len(rest); i++ {
-			if rest[i] == "-m" && rest[i+1] == "pytest" {
-				return "pytest", rest[i+2:], true
-			}
-		}
-	case "jest", "vitest":
-		return "node_test", rest, true
 	case "bun":
 		if len(rest) > 0 && rest[0] == "test" {
 			return "node_test", rest[1:], true
@@ -177,10 +190,34 @@ func parseCommandTarget(cmd string) (target string, args []string, ok bool) {
 		if len(rest) > 0 && (rest[0] == "test" || rest[0] == "nextest") {
 			return "cargo_test", rest[1:], true
 		}
-	case "tsc":
-		return "tsc", rest, true
 	}
+	return "", nil, false
+}
 
+func gitTarget(rest []string) (string, []string, bool) {
+	sub, subArgs := extractGitSubcommand(rest)
+	switch sub {
+	case "status":
+		return "git_status", subArgs, true
+	case "diff":
+		return "git_diff", subArgs, true
+	case "log":
+		return "git_log", subArgs, true
+	}
+	return "", nil, false
+}
+
+func pytestTarget(exe string, rest []string) (string, []string, bool) {
+	switch exe {
+	case "pytest", "py.test":
+		return "pytest", rest, true
+	case "python", "python3", "py":
+		for i := 0; i+1 < len(rest); i++ {
+			if rest[i] == "-m" && rest[i+1] == "pytest" {
+				return "pytest", rest[i+2:], true
+			}
+		}
+	}
 	return "", nil, false
 }
 
@@ -237,83 +274,85 @@ func isMachineReadableFlag(target string, args []string) bool {
 	return false
 }
 
+type quoteScan struct {
+	single, double, escaped bool
+}
+
+func (q *quoteScan) quoted() bool {
+	return q.single || q.double
+}
+
+func (q *quoteScan) toggle(ch byte) bool {
+	switch {
+	case ch == '\\' && !q.single:
+		q.escaped = true
+		return true
+	case ch == '\'' && !q.double:
+		q.single = !q.single
+		return true
+	case ch == '"' && !q.single:
+		q.double = !q.double
+		return true
+	}
+	return false
+}
+
 func lastCommandSegment(cmd string) (segment string, hasPipe bool) {
-	var inSingle, inDouble, escaped bool
+	var q quoteScan
 	lastStart := 0
-	n := len(cmd)
-	for i := 0; i < n; i++ {
-		ch := cmd[i]
-		if escaped {
-			escaped = false
+	for i := 0; i < len(cmd); i++ {
+		if q.escaped {
+			q.escaped = false
 			continue
 		}
-		if ch == '\\' && !inSingle {
-			escaped = true
+		if q.toggle(cmd[i]) {
 			continue
 		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
+		if q.quoted() {
 			continue
 		}
-		if ch == '"' && !inSingle {
-			inDouble = !inDouble
-			continue
-		}
-		if inSingle || inDouble {
-			continue
-		}
-		switch ch {
-		case ';':
-			lastStart = i + 1
-			hasPipe = false
-		case '&':
-			if i+1 < n && cmd[i+1] == '&' {
-				i++
-				lastStart = i + 1
-				hasPipe = false
-			}
-		case '|':
-			if i+1 < n && cmd[i+1] == '|' {
-				i++
-				lastStart = i + 1
-				hasPipe = false
-			} else {
-				hasPipe = true
-			}
-		}
+		var skip int
+		lastStart, hasPipe, skip = separatorAt(cmd, i, lastStart, hasPipe)
+		i += skip
 	}
 	return strings.TrimSpace(cmd[lastStart:]), hasPipe
+}
+
+func separatorAt(cmd string, i, lastStart int, hasPipe bool) (int, bool, int) {
+	switch cmd[i] {
+	case ';':
+		return i + 1, false, 0
+	case '&':
+		if i+1 < len(cmd) && cmd[i+1] == '&' {
+			return i + 2, false, 1
+		}
+	case '|':
+		if i+1 < len(cmd) && cmd[i+1] == '|' {
+			return i + 2, false, 1
+		}
+		return lastStart, true, 0
+	}
+	return lastStart, hasPipe, 0
 }
 
 func splitShellTokens(s string) []string {
 	var tokens []string
 	var cur strings.Builder
-	var inSingle, inDouble, escaped, inToken bool
-
+	var q quoteScan
+	var inToken bool
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
-		if escaped {
+		if q.escaped {
 			cur.WriteByte(ch)
-			escaped = false
+			q.escaped = false
 			inToken = true
 			continue
 		}
-		if ch == '\\' && !inSingle {
-			escaped = true
+		if q.toggle(ch) {
 			inToken = true
 			continue
 		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-			inToken = true
-			continue
-		}
-		if ch == '"' && !inSingle {
-			inDouble = !inDouble
-			inToken = true
-			continue
-		}
-		if !inSingle && !inDouble && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+		if !q.quoted() && isShellSpace(ch) {
 			if inToken {
 				tokens = append(tokens, cur.String())
 				cur.Reset()
@@ -330,22 +369,36 @@ func splitShellTokens(s string) []string {
 	return tokens
 }
 
+func isShellSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
 func isEnvAssign(tok string) bool {
 	eq := strings.IndexByte(tok, '=')
 	if eq <= 0 {
 		return false
 	}
-	name := tok[:eq]
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if i == 0 && !(c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-			return false
-		}
-		if !(c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+	return isEnvName(tok[:eq])
+}
+
+func isEnvName(name string) bool {
+	if !isEnvStart(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if !isEnvChar(name[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func isEnvStart(c byte) bool {
+	return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func isEnvChar(c byte) bool {
+	return isEnvStart(c) || (c >= '0' && c <= '9')
 }
 
 func execBaseName(tok string) string {
@@ -402,22 +455,36 @@ func truncateLineChars(line string, maxBytes int) string {
 var reFileColonLine = regexp.MustCompile(`^([^\s:][^:]*\.(?:go|rs|ts|tsx|js|jsx|py|c|cc|cpp|h|hpp)):(\d+)(?::(\d+))?:\s*(.+)$`)
 
 func condenseBuildOutput(lines []string, perFileCap, headCap, tailCap int) string {
+	byFile, fileOrder, other := groupBuildLines(lines)
+	if len(fileOrder) == 0 && len(other) == 0 {
+		return ""
+	}
+	sortBuildFiles(byFile, fileOrder)
+	out := appendBuildFiles(nil, byFile, fileOrder, perFileCap)
+	out = append(out, dedupConsecutiveLines(other)...)
+	return headTailLines(out, headCap, tailCap)
+}
+
+var buildNoisePrefixes = []string{
+	"Compiling ", "Checking ", "Fresh ", "Finished ", "Downloading ",
+	"Downloaded ", "Updating ", "Locking ", "Adding ",
+}
+
+func isBuildNoise(trimmed string) bool {
+	for _, prefix := range buildNoisePrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func groupBuildLines(lines []string) (map[string][]string, []string, []string) {
 	byFile := make(map[string][]string)
 	var fileOrder, other []string
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "Compiling ") ||
-			strings.HasPrefix(trimmed, "Checking ") ||
-			strings.HasPrefix(trimmed, "Fresh ") ||
-			strings.HasPrefix(trimmed, "Finished ") ||
-			strings.HasPrefix(trimmed, "Downloading ") ||
-			strings.HasPrefix(trimmed, "Downloaded ") ||
-			strings.HasPrefix(trimmed, "Updating ") ||
-			strings.HasPrefix(trimmed, "Locking ") ||
-			strings.HasPrefix(trimmed, "Adding ") {
+		if trimmed == "" || isBuildNoise(trimmed) {
 			continue
 		}
 		if m := reFileColonLine.FindStringSubmatch(trimmed); m != nil {
@@ -430,18 +497,19 @@ func condenseBuildOutput(lines []string, perFileCap, headCap, tailCap int) strin
 			other = append(other, line)
 		}
 	}
-	if len(fileOrder) == 0 && len(other) == 0 {
-		return ""
-	}
+	return byFile, fileOrder, other
+}
 
+func sortBuildFiles(byFile map[string][]string, fileOrder []string) {
 	sort.SliceStable(fileOrder, func(i, j int) bool {
 		if len(byFile[fileOrder[i]]) != len(byFile[fileOrder[j]]) {
 			return len(byFile[fileOrder[i]]) > len(byFile[fileOrder[j]])
 		}
 		return fileOrder[i] < fileOrder[j]
 	})
+}
 
-	var out []string
+func appendBuildFiles(out []string, byFile map[string][]string, fileOrder []string, perFileCap int) []string {
 	for _, f := range fileOrder {
 		items := dedupConsecutiveLines(byFile[f])
 		if len(items) > perFileCap {
@@ -452,6 +520,5 @@ func condenseBuildOutput(lines []string, perFileCap, headCap, tailCap int) strin
 			out = append(out, items...)
 		}
 	}
-	out = append(out, dedupConsecutiveLines(other)...)
-	return headTailLines(out, headCap, tailCap)
+	return out
 }

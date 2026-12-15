@@ -165,11 +165,23 @@ func TestMinimizeGitStatus(t *testing.T) {
 func TestMinimizeGitDiff(t *testing.T) {
 	t.Parallel()
 
+	checkSmallGitDiff(t)
+	checkGitDiffNames(t)
+	checkLargeGitDiff(t)
+}
+
+func checkSmallGitDiff(t *testing.T) {
+	t.Helper()
+
 	// 1. Small unified diff (<= 16 KiB) passes through whole!
 	smallDiff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,2 @@\n-old\n+new\n"
 	if got, applied := Minimize("git diff", 0, []byte(smallDiff)); applied || got != smallDiff {
 		t.Fatalf("diff <= 16 KiB must passthrough: applied=%v", applied)
 	}
+}
+
+func checkGitDiffNames(t *testing.T) {
+	t.Helper()
 
 	// 2. Large --name-only > 16 KiB caps at top 20.
 	var names []string
@@ -184,26 +196,12 @@ func TestMinimizeGitDiff(t *testing.T) {
 	if !appliedNames || !strings.Contains(gotNames, "[...330 entries elided...]") {
 		t.Fatalf("expected --name-only top 20 cap: applied=%v out=\n%s", appliedNames, gotNames)
 	}
+}
 
-	// 3. Large unified diff (> 16 KiB) with "-- " / "+++ " payload lines inside a hunk
-	// must NOT confuse hunk payload for diff headers.
-	var b strings.Builder
-	for f := 1; f <= 15; f++ {
-		name := fmt.Sprintf("pkg/file%02d.go", f)
-		fmt.Fprintf(&b, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n", name, name, name, name)
-		b.WriteString("@@ -1,10 +1,10 @@\n")
-		b.WriteString("--- sql comment removed inside hunk\n")
-		b.WriteString("+++ fake header added inside hunk\n")
-		for k := range 8 {
-			fmt.Fprintf(&b, "-old line %d %s\n", k, strings.Repeat("x", 80))
-			fmt.Fprintf(&b, "+new line %d %s\n", k, strings.Repeat("y", 80))
-		}
-	}
-	b.WriteString("diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1,2 +1,2 @@\n-oldhash\n+newhash\n")
-	bigDiff := b.String()
-	if len(bigDiff) <= InlineMaxBytes {
-		t.Fatalf("unified diff fixture too small: %d", len(bigDiff))
-	}
+func checkLargeGitDiff(t *testing.T) {
+	t.Helper()
+
+	bigDiff := buildLargeGitDiff(t)
 
 	if _, appliedWD := Minimize("git diff --word-diff", 0, []byte(bigDiff)); appliedWD {
 		t.Fatalf("--word-diff must passthrough")
@@ -225,6 +223,31 @@ func TestMinimizeGitDiff(t *testing.T) {
 	if strings.Contains(gotDiff, "diff go.sum") {
 		t.Fatalf("lockfile go.sum should be stat-only, not expanded in Changes:\n%s", gotDiff)
 	}
+}
+
+func buildLargeGitDiff(t *testing.T) string {
+	t.Helper()
+
+	// 3. Large unified diff (> 16 KiB) with "-- " / "+++ " payload lines inside a hunk
+	// must NOT confuse hunk payload for diff headers.
+	var b strings.Builder
+	for f := 1; f <= 15; f++ {
+		name := fmt.Sprintf("pkg/file%02d.go", f)
+		fmt.Fprintf(&b, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n", name, name, name, name)
+		b.WriteString("@@ -1,10 +1,10 @@\n")
+		b.WriteString("--- sql comment removed inside hunk\n")
+		b.WriteString("+++ fake header added inside hunk\n")
+		for k := range 8 {
+			fmt.Fprintf(&b, "-old line %d %s\n", k, strings.Repeat("x", 80))
+			fmt.Fprintf(&b, "+new line %d %s\n", k, strings.Repeat("y", 80))
+		}
+	}
+	b.WriteString("diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1,2 +1,2 @@\n-oldhash\n+newhash\n")
+	bigDiff := b.String()
+	if len(bigDiff) <= InlineMaxBytes {
+		t.Fatalf("unified diff fixture too small: %d", len(bigDiff))
+	}
+	return bigDiff
 }
 
 func TestMinimizeGitLog(t *testing.T) {
