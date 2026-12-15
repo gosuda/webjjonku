@@ -40,7 +40,7 @@ const (
 type persistedChatSession struct {
 	ChatID     string    `json:"chatId"`
 	ActiveRoot string    `json:"activeRoot,omitempty"`
-	UpdatedAt  time.Time `json:"updatedAt,omitempty"`
+	UpdatedAt  time.Time `json:"updatedAt"`
 }
 
 type chatSessionEntry struct {

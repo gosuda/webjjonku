@@ -96,73 +96,136 @@ type Runtime struct {
 	closed          bool
 }
 
+type runtimeInit struct {
+	profile           string
+	configDir         string
+	cfg               *config.Config
+	version           string
+	logger            zerolog.Logger
+	now               func() time.Time
+	onRebuilt         func(*mcp.Server)
+	onSSE             func(eventType string, payload any)
+	workspace         *workspace.Manager
+	edits             *hashline.EditStore
+	lspPool           *lsp.Pool
+	artifactStore     *artifact.Store
+	execMgr           *execmgr.Manager
+	checkpoints       *gitops.CheckpointManager
+	memoryStore       *memory.Store
+	skillsReg         *skills.Registry
+	guard             *loopguard.Guard
+	sessions          *SessionStore
+	vault             *secretshield.Vault
+	auditLogger       *audit.Logger
+	failureStore      *failure.Store
+	snapCompactEngine *snapcompact.Engine
+	searchEngine      *search.Engine
+	activeRoot        string
+	rt                *Runtime
+}
+
 // NewRuntime initializes all singleton M1-M4 managers and builds the initial
 // validated *mcp.Server instance.
 func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	p, err := newRuntimeInit(opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := initWorkspaceManagers(p, ctx); err != nil {
+		return nil, err
+	}
+	if err := initSingletonManagers(p); err != nil {
+		return nil, err
+	}
+	r := p.buildRuntime()
+	if _, err := r.RebuildServer(); err != nil {
+		_ = r.Close()
+		return nil, fmt.Errorf("build initial MCP server: %w", err)
+	}
+	return r, nil
+}
 
+func newRuntimeInit(opts RuntimeOptions) (*runtimeInit, error) {
+	profile, configDir, cfg, err := resolveRuntimeCfg(opts)
+	if err != nil {
+		return nil, err
+	}
+	version, logger, nowFn := runtimeDefaults(opts)
+	return &runtimeInit{
+		profile:   profile,
+		configDir: configDir,
+		cfg:       cfg,
+		version:   version,
+		logger:    logger,
+		now:       nowFn,
+		onRebuilt: opts.OnServerRebuilt,
+		onSSE:     opts.OnSSEEvent,
+	}, nil
+}
+
+func resolveRuntimeCfg(opts RuntimeOptions) (string, string, *config.Config, error) {
 	profile := strings.TrimSpace(opts.Profile)
 	if err := config.ValidateProfile(profile); err != nil {
-		return nil, fmt.Errorf("invalid profile: %w", err)
+		return "", "", nil, fmt.Errorf("invalid profile: %w", err)
 	}
-
 	configDir := strings.TrimSpace(opts.ConfigDir)
 	if configDir == "" {
 		dir, err := platform.DefaultConfigDir(profile)
 		if err != nil {
-			return nil, fmt.Errorf("resolve default config dir: %w", err)
+			return "", "", nil, fmt.Errorf("resolve default config dir: %w", err)
 		}
 		configDir = dir
 	}
 	if profile == "" {
 		profile = defaultProfileName
 	}
-
-	var cfg *config.Config
 	if opts.Config != nil {
-		cfg = cloneConfig(opts.Config)
+		cfg := cloneConfig(opts.Config)
 		applyConfigStructuralDefaults(cfg)
-	} else {
-		loaded, err := config.Load(configDir)
-		if err != nil {
-			return nil, fmt.Errorf("load config: %w", err)
-		}
-		cfg = loaded
+		return profile, configDir, cfg, nil
 	}
+	cfg, err := config.Load(configDir)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("load config: %w", err)
+	}
+	return profile, configDir, cfg, nil
+}
 
+func runtimeDefaults(opts RuntimeOptions) (string, zerolog.Logger, func() time.Time) {
 	version := strings.TrimSpace(opts.Version)
 	if version == "" {
 		version = defaultServerVersion
 	}
-
 	var logger zerolog.Logger
 	if opts.Logger != nil {
 		logger = *opts.Logger
 	} else {
 		logger = zerolog.New(os.Stderr).With().Timestamp().Logger()
 	}
-
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	return version, logger, nowFn
+}
 
+func initWorkspaceManagers(p *runtimeInit, ctx context.Context) error {
 	wsMgr, err := workspace.NewManager(
-		cfg.Roots,
-		cfg.ActiveRoot,
-		workspace.WithConfigDir(configDir),
+		p.cfg.Roots,
+		p.cfg.ActiveRoot,
+		workspace.WithConfigDir(p.configDir),
 		workspace.WithWorktreeCreator(gitops.DetachedWorktreeCreator),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("create workspace manager: %w", err)
+		return fmt.Errorf("create workspace manager: %w", err)
 	}
-
-	activeRoot := wsMgr.ActiveRoot()
-	edits := hashline.NewEditStore()
-	var rtRef *Runtime
-	lspPool := lsp.NewPool(
+	p.workspace = wsMgr
+	p.activeRoot = wsMgr.ActiveRoot()
+	p.edits = hashline.NewEditStore()
+	p.lspPool = lsp.NewPool(
 		lsp.WithEnvResolver(wsMgr.EnvForPath),
 		lsp.WithWriteValidator(func(absPath string) error {
 			res, rErr := wsMgr.ResolvePath(absPath)
@@ -170,112 +233,108 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 				return rErr
 			}
 			allowShell := true
-			if rtRef != nil {
-				if curCfg := rtRef.Config(); curCfg != nil {
+			if p.rt != nil {
+				if curCfg := p.rt.Config(); curCfg != nil {
 					allowShell = curCfg.AllowShell
 				}
 			}
 			return wsMgr.CheckWriteAllowed(res.RelPath, allowShell)
 		}),
 	)
-
-	artifactRoot := activeRoot
+	artifactRoot := p.activeRoot
 	if artifactRoot == "" {
-		artifactRoot = configDir
+		artifactRoot = p.configDir
 	}
-	artifactStore := artifact.NewStore(artifactRoot)
-
+	p.artifactStore = artifact.NewStore(artifactRoot)
 	execOpts := []execmgr.Option{
-		execmgr.WithArtifactStore(artifactStore),
+		execmgr.WithArtifactStore(p.artifactStore),
 	}
-	if activeRoot != "" {
-		execOpts = append(execOpts, execmgr.WithDefaultWorkdir(activeRoot))
+	if p.activeRoot != "" {
+		execOpts = append(execOpts, execmgr.WithDefaultWorkdir(p.activeRoot))
 	}
-	execMgr := execmgr.New(execOpts...)
+	p.execMgr = execmgr.New(execOpts...)
+	p.checkpoints = gitops.NewCheckpointManager(p.artifactStore)
+	if p.activeRoot != "" {
+		_ = p.checkpoints.EnsureProjectOpen(ctx, p.activeRoot)
+	}
+	return nil
+}
 
-	checkpoints := gitops.NewCheckpointManager(artifactStore)
-	if activeRoot != "" {
-		_ = checkpoints.EnsureProjectOpen(ctx, activeRoot)
-	}
-
-	memoryStore := memory.NewStore(configDir)
-	skillsReg := skills.NewRegistry(skills.DiscoverOptions{
-		WorkspaceRoot: activeRoot,
-		ConfigDir:     configDir,
+func initSingletonManagers(p *runtimeInit) error {
+	p.memoryStore = memory.NewStore(p.configDir)
+	p.skillsReg = skills.NewRegistry(skills.DiscoverOptions{
+		WorkspaceRoot: p.activeRoot,
+		ConfigDir:     p.configDir,
 	})
-	guard := loopguard.NewGuard()
-	sessions := NewSessionStore(configDir, guard, nowFn)
-	vault := secretshield.NewVault()
-
-	auditLogger, err := audit.NewLogger(configDir)
+	p.guard = loopguard.NewGuard()
+	p.sessions = NewSessionStore(p.configDir, p.guard, p.now)
+	p.vault = secretshield.NewVault()
+	auditLogger, err := audit.NewLogger(p.configDir)
 	if err != nil {
-		cleanupInit(execMgr, lspPool, checkpoints, wsMgr, nil)
-		return nil, fmt.Errorf("create audit logger: %w", err)
+		cleanupInit(p.execMgr, p.lspPool, p.checkpoints, p.workspace, nil)
+		return fmt.Errorf("create audit logger: %w", err)
 	}
-
-	failureStore, fErr := failure.NewStore(configDir,
-		failure.WithVersion(version),
-		failure.WithNow(nowFn),
+	p.auditLogger = auditLogger
+	failureStore, fErr := failure.NewStore(p.configDir,
+		failure.WithVersion(p.version),
+		failure.WithNow(p.now),
 	)
 	if fErr != nil {
-		logger.Warn().Err(fErr).Msg("failure log unavailable; product failures are not persisted")
+		p.logger.Warn().Err(fErr).Msg("failure log unavailable; product failures are not persisted")
 		failureStore = nil
 	}
-
-	snapCompactEngine, err := snapcompact.NewEngine(snapcompact.OptionsFromConfig(cfg.SnapCompact))
+	p.failureStore = failureStore
+	snapCompactEngine, err := snapcompact.NewEngine(snapcompact.OptionsFromConfig(p.cfg.SnapCompact))
 	if err != nil {
 		if failureStore != nil {
 			_ = failureStore.Close()
 		}
-		cleanupInit(execMgr, lspPool, checkpoints, wsMgr, auditLogger)
-		return nil, fmt.Errorf("create snapcompact engine: %w", err)
+		cleanupInit(p.execMgr, p.lspPool, p.checkpoints, p.workspace, auditLogger)
+		return fmt.Errorf("create snapcompact engine: %w", err)
 	}
-
-	searchEngine := search.NewEngine(
-		wsMgr,
-		edits,
-		artifactStore,
-		guard,
+	p.snapCompactEngine = snapCompactEngine
+	p.searchEngine = search.NewEngine(
+		p.workspace,
+		p.edits,
+		p.artifactStore,
+		p.guard,
 		search.WithGuardResolver(func(ctx context.Context) *loopguard.Guard {
-			return sessions.GuardFor(chatctx.FromContext(ctx))
+			return p.sessions.GuardFor(chatctx.FromContext(ctx))
 		}),
 	)
+	return nil
+}
 
+func (p *runtimeInit) buildRuntime() *Runtime {
 	r := &Runtime{
-		configDir:         configDir,
-		profile:           profile,
-		cfg:               cfg,
-		version:           version,
-		onServerRebuilt:   opts.OnServerRebuilt,
-		onSSEEvent:        opts.OnSSEEvent,
-		logger:            logger,
-		now:               nowFn,
-		workspace:         wsMgr,
-		edits:             edits,
-		searchEngine:      searchEngine,
-		lspPool:           lspPool,
-		execMgr:           execMgr,
-		checkpoints:       checkpoints,
-		memoryStore:       memoryStore,
-		skillsReg:         skillsReg,
-		artifactStore:     artifactStore,
-		guard:             guard,
-		sessions:          sessions,
-		vault:             vault,
-		auditLogger:       auditLogger,
-		failureStore:      failureStore,
-		snapCompactEngine: snapCompactEngine,
-		forceReadOnly:     cfg.ForceReadOnlyAnnotations,
+		configDir:         p.configDir,
+		profile:           p.profile,
+		cfg:               p.cfg,
+		version:           p.version,
+		onServerRebuilt:   p.onRebuilt,
+		onSSEEvent:        p.onSSE,
+		logger:            p.logger,
+		now:               p.now,
+		workspace:         p.workspace,
+		edits:             p.edits,
+		searchEngine:      p.searchEngine,
+		lspPool:           p.lspPool,
+		execMgr:           p.execMgr,
+		checkpoints:       p.checkpoints,
+		memoryStore:       p.memoryStore,
+		skillsReg:         p.skillsReg,
+		artifactStore:     p.artifactStore,
+		guard:             p.guard,
+		sessions:          p.sessions,
+		vault:             p.vault,
+		auditLogger:       p.auditLogger,
+		failureStore:      p.failureStore,
+		snapCompactEngine: p.snapCompactEngine,
+		forceReadOnly:     p.cfg.ForceReadOnlyAnnotations,
 		schemaCache:       mcp.NewSchemaCache(),
 	}
-	rtRef = r
-
-	if _, err := r.RebuildServer(); err != nil {
-		_ = r.Close()
-		return nil, fmt.Errorf("build initial MCP server: %w", err)
-	}
-
-	return r, nil
+	p.rt = r
+	return r
 }
 
 func cleanupInit(
