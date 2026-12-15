@@ -1,6 +1,6 @@
 # CLI 및 릴레이 레퍼런스
 
-이 문서는 v2 CLI 서브커맨드, `config.json` 기본값, 환경 변수, 그리고 `Dockerfile.relay`를 사용한 릴레이 서버 배포 방법을 안내합니다.
+v2 CLI 서브커맨드, `config.json` 기본값, 환경 변수와 `Dockerfile.relay`를 사용한 릴레이 서버 배포를 설명합니다.
 
 ---
 
@@ -31,13 +31,13 @@
 | `webjjonku license [module]` | 내장된 프로젝트, Go, 의존 모듈의 라이선스 출력. `--list`(`-l`)로 본문 없이 구성 요소만 나열. 별칭: `licenses` |
 | `webjjonku relay` | 여러 프로필을 지원하는 WebSocket+Yamux 릴레이 서버 실행 |
 
-일반 MCP URL은 별도 인증이 필요하지만 Magic Link에는 키가 들어 있습니다. 로그나 화면을 공유할 때는 Magic Link 전체와 Bearer 키, OAuth 승인 키, 릴레이 토큰을 가리세요. JSON과 `config show` 출력도 확인하세요. `auth.staticKey`를 고정하면 세 가지 키를 모두 이 값으로 대체하며 `rotate-link`를 사용할 수 없습니다. 자동 생성 키를 다시 쓰려면 `webjjonku config set-key ""`로 고정을 해제하고 `--key`와 `WEBJJONKU_KEY` 설정을 제거한 뒤 Hub를 다시 시작하세요.
+일반 MCP URL에는 별도 인증이 필요하고, Magic Link에는 키가 들어 있습니다. 로그나 화면을 공유할 때는 Magic Link 전체와 Bearer 키, OAuth 승인 키, 릴레이 토큰을 가리세요. 여기에는 JSON과 `config show` 출력도 포함됩니다. `auth.staticKey`를 고정하면 세 가지 키가 모두 이 값으로 바뀌어 `rotate-link`를 사용할 수 없습니다. 자동 생성 키로 돌아가려면 `webjjonku config set-key ""`로 고정을 해제하고 `--key`와 `WEBJJONKU_KEY` 설정을 제거한 뒤 Hub를 다시 시작하세요.
 
 ### 진단
 
-`webjjonku doctor --json`의 `status`는 로컬 `PATH`에서 Git을 찾을 수 있고 프로필 설정을 정상적으로 읽을 수 있으면 `healthy`, 그렇지 않으면 `degraded`입니다. Hub 실행 여부는 `hub_running`에서 따로 확인하세요. Hub가 꺼져 있거나 `rg` 또는 언어 서버가 없어도 `status`는 바뀌지 않습니다.
+`webjjonku doctor --json`의 `status`는 Git을 로컬 `PATH`에서 찾고 프로필 설정을 읽을 수 있으면 `healthy`, 아니면 `degraded`입니다. Hub 실행 여부는 `hub_running`으로 따로 확인하세요. Hub가 꺼져 있거나 `rg` 또는 언어 서버가 없어도 `status`는 그대로입니다.
 
-`webjjonku failures --json`을 실행하면 최근 오류부터 표시됩니다. 상세 정보를 보려면 `fingerprint`가 아니라 32자리 16진수 `id` 전체를 복사해 `webjjonku failures <id>`에 넣으세요. 목록을 조회할 때 `--limit <n>`(기본 25건, 최대 100건)과 `--class <class>`(`panic`, `tool_internal`, `relay`, `auth`, `runtime`)를 지정할 수 있습니다.
+`webjjonku failures --json`은 최근 오류를 먼저 표시합니다. 상세 정보는 `fingerprint`가 아닌 32자리 16진수 `id` 전체를 `webjjonku failures <id>`에 넣어 확인하세요. 목록에는 `--limit <n>`(기본 25건, 최대 100건)과 `--class <class>`(`panic`, `tool_internal`, `relay`, `auth`, `runtime`)를 쓸 수 있습니다.
 
 ### Hub 시작 플래그 (`up`, `serve`)
 
@@ -72,13 +72,13 @@
 - `config watchdog-reminder <true|false>`: 계획에 미완료 항목이 있거나 명령이 아직 실행 중일 때 워치독 설정 안내를 표시할지 정합니다. 워치독을 직접 예약하지는 않습니다.
 - 그 밖의 설정은 `config <name> <true|false>` 형식으로 바꿉니다. `read-only`, `shell`, `git-push`, `secret-shield`, `keep-awake`, `force-read-only`, `trust-proxy`가 있습니다. `force-read-only`는 도구의 읽기 전용 표시만 바꾸며 쓰기 권한은 바꾸지 않습니다.
 
-Hub가 실행 중일 때 `config tunnel`이나 `config relay`로 설정을 바꿨다면 같은 프로필에서 `webjjonku down`을 실행한 뒤 `webjjonku up` 또는 `webjjonku serve`로 다시 시작하세요.
+Hub 실행 중 `config tunnel`이나 `config relay`로 설정을 바꿨다면 같은 프로필에서 `webjjonku down` 뒤 `webjjonku up` 또는 `webjjonku serve`로 다시 시작하세요.
 
 ---
 
 ## `config.json` 기본값
 
-아래는 실제 적용되는 기본값입니다. 값이 비어 있는 선택 항목은 `config show` 출력에서 생략될 수 있습니다. `tunnel.provider`를 지정하지 않으면 `relay.url`이 있을 때만 릴레이를 사용하고, 없으면 터널을 사용하지 않습니다. Portal 인증서 모니터링은 기본적으로 켜져 있습니다.
+아래는 실제 기본값입니다. 비어 있는 선택 항목은 `config show` 출력에서 생략될 수 있습니다. `tunnel.provider`를 지정하지 않으면 비어 있지 않은 `relay.url`일 때만 릴레이를 쓰고, 그 외에는 터널을 쓰지 않습니다. Portal 인증서 모니터링은 기본으로 켜져 있습니다.
 
 ```json
 {
@@ -145,4 +145,4 @@ docker run --rm -p 8080:8080 \
   webjjonku-relay:latest
 ```
 
-앞단에 HTTPS 종료 리버스 프록시(Caddy, Nginx, Fly.io, Cloud Run 등)를 연결하고 `GET <basePath>/healthz`로 상태를 확인할 수 있습니다.
+8080 포트 앞단에 HTTPS 종료 리버스 프록시(Caddy, Nginx, Fly.io, Cloud Run 등)를 연결하고 `GET <basePath>/healthz`로 상태를 확인합니다.

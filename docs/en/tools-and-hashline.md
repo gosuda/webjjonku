@@ -72,21 +72,21 @@ This reference documents the MCP wire contract, all 32 native tools (Categories 
 
 ## Hashline v2 editing reference (agent guide)
 
-`edit` applies line-anchored patches against tracked file snapshots. It is designed so an AI agent never has to copy unchanged surrounding context lines, never silently overwrites concurrent changes, and can batch multi-hunk or cross-file refactors in a single tool call.
+`edit` applies line-anchored patches against tracked file snapshots. It is designed so an AI agent does not need to copy unchanged surrounding context, does not silently overwrite concurrent changes, and can batch multi-hunk or cross-file refactors in one tool call.
 
 ### 1. Snapshot tags (`[PATH#4HEX]`)
 
 - Every `read_file` response begins with a header like `[internal/app/server.go#4A12]` where `4A12` is the 4-character uppercase hex tag computed from the lower 16 bits of `xxh32` over the file content (BOM-stripped, CRLF-normalized, trailing spaces/tabs per line ignored).
-- `grep` also seeds `EditStore` for matched lines, and every successful `edit` or `write_file` returns the updated `[PATH#NEWTAG]` so you can chain edits without re-reading the file.
+- `grep` seeds `EditStore` for matched lines, and every successful `edit` or `write_file` returns the updated `[PATH#NEWTAG]` so you can chain edits without re-reading the file.
 - Files up to `4 MiB` retain full snapshots for seen-line tracking and stale-tag recovery; files from `4 MiB` to `64 MiB` are tagged without retained snapshots; files over `64 MiB` are untagged.
 - On write, `edit` preserves the original file's UTF-8 BOM, per-line mixed LF/CRLF line endings, and trailing newline style, and rejects binary files or patches containing NUL bytes.
-- To create a brand-new file inside the same transactional `edit` call (including pasting a `CUT @name` register into the new file), start a section with `[PATH#NEW]` and use `PUT >$:`, `PUT >$ @name`, or `PUT <1:`. `[PATH#NEW]` fails closed if the file already exists (unless removed by an earlier `REM` in the same patch).
+- To create a new file inside the same transactional `edit` call (including pasting a `CUT @name` register into the new file), start a section with `[PATH#NEW]` and use `PUT >$:`, `PUT >$ @name`, or `PUT <1:`. `[PATH#NEW]` fails closed if the file already exists (unless removed by an earlier `REM` in the same patch).
 - When `shieldSecrets` is enabled, MCP tool outputs mask single-line secrets using stable reversible placeholders (`{{secret:builtin<i>:<n>}}`). `edit` and `write_file` restore known placeholders strictly at the write boundary (failing closed on unknown placeholders matching masker grammar), while `exec_command` never unmasks placeholders.
 - In multi-mount hubs, reference files outside the active root using their mount alias prefix, such as `[frontend/src/App.tsx#9C04]`.
 
 ### 2. Patch envelope and coordinate rules
 
-- Envelopes `*** Begin Patch` and `*** End Patch` are optional (blank lines outside `+` payload rows act as separators). Including `*** Abort` cancels the entire patch cleanly without writing anything.
+- Envelopes `*** Begin Patch` and `*** End Patch` are optional (blank lines outside `+` payload rows act as separators). Including `*** Abort` cancels the entire patch without writing anything.
 - Start each target file with `[PATH#4HEX]`, followed by one or more directives (`PUT`, `CUT`, `REM`, `MV`).
 - **Original snapshot coordinates**: Every line number inside a `[PATH#4HEX]` section refers to the 1-based line numbers of that snapshot, even when you put multiple hunks in the same section.
 - **No partial overlap**: Two concrete range operations (`PUT` / `CUT`) in the same section must not partially overlap. (Exact duplicate range hunks coalesce to the last hunk with a warning.)
@@ -99,7 +99,7 @@ All inline-body commands end with a colon (`:`) and read payload lines immediate
 1. **Prefix EVERY replacement or inserted line with `+`**. Everything after the single leading `+` is written verbatim (including tabs or leading spaces for indentation).
 2. **Blank lines** inside a replacement or insertion MUST be written as a bare `+` line. (A completely empty line with no `+` is treated as a separator between directives, not as a blank payload line.)
 3. **Literal `-` lines** (such as Markdown bullets `- item` or YAML list items) MUST be prefixed with `+`, written as `+- item`.
-4. **Never send unified-diff `-` deletion lines or unchanged context lines**. The anchor (`N.=M`, `<N`, `>N`, `N*`) already defines which lines are replaced or where lines are inserted.
+4. **Never send unified-diff `-` deletion lines or unchanged context lines**. The anchor (`N.=M`, `<N`, `>N`, `N*`) defines which lines are replaced or where lines are inserted.
 
 ### 4. Complete operation catalog
 
@@ -108,7 +108,7 @@ All inline-body commands end with a colon (`:`) and read payload lines immediate
 | Command | Behavior |
 | --- | --- |
 | `PUT N:` | Replace single line `N`. If no `+` lines follow, deletes line `N`. |
-| `PUT N.=M:` | Replace inclusive lines `N` through `M` (lenient separators `N..M` and `N-M` are also accepted; prefer `N.=M`). Empty body deletes `N..M`. |
+| `PUT N.=M:` | Replace inclusive lines `N` through `M` (lenient separators `N..M` and `N-M` are also accepted, as is a single ellipsis character between the numbers; prefer `N.=M`). Empty body deletes `N..M`. |
 | `PUT N*:` | Replace the syntactic block starting at line `N`. Empty body deletes the block. |
 | `PUT <N:` | Insert payload lines immediately before line `N` (requires at least one `+` line). |
 | `PUT >N:` | Insert payload lines immediately after line `N` (requires at least one `+` line). |
@@ -119,7 +119,7 @@ All inline-body commands end with a colon (`:`) and read payload lines immediate
 
 | Command | Behavior |
 | --- | --- |
-| `CUT N.=M [@name]` | Delete inclusive lines `N..M` (or single line `CUT N [@name]`) and store them in the anonymous buffer or named register `@name`. |
+| `CUT N.=M [@name]` | Delete inclusive lines `N..M` (or single line `CUT N [@name]`) and store them in the anonymous buffer or named register `@name`. A trailing colon on CUT produces a warning and is ignored. |
 | `CUT N* [@name]` | Delete the syntactic block starting at line `N` and store it in the anonymous buffer or `@name`. |
 | `PUT <N [@name]` | Paste register before line `N`. Omit `@name` only when a single unconsumed anonymous `CUT` is pending in the same call. |
 | `PUT >N [@name]` | Paste register after line `N`. |
@@ -197,6 +197,6 @@ PUT >12:
   4. Unshifted mislanding check (prevents accidental landing on identical duplicate code)
   5. Post-edit syntax regression check (`go/parser` for `.go`, balanced delimiters for other languages)
   - Bare `MV` or `REM` on a stale tag always rejects.
-  - If any guard fails, `edit` returns `TagMismatchError` containing the current `[PATH#ACTUAL]` tag and `+/-2` lines around your referenced anchors so you can retry cleanly.
-- **No-op loop protection**: Submitting the exact same no-op patch 3 times in a row triggers a hard stop to prevent infinite agent loops.
-- **Verify without re-reading**: Every successful `edit` returns `[PATH#NEWTAG]`, a compact diff preview, and inline LSP diagnostics. Use that response directly instead of calling `read_file` again.
+  - If any guard fails, `edit` returns `TagMismatchError` containing the current `[PATH#ACTUAL]` tag and `+/-2` lines around your referenced anchors so you can retry.
+- **No-op loop protection**: Submitting the same no-op patch 3 times in a row triggers a hard stop to prevent infinite agent loops.
+- **Verify without re-reading**: Every successful `edit` returns `[PATH#NEWTAG]`, a compact diff preview, and inline LSP diagnostics. Use that response instead of calling `read_file` again.

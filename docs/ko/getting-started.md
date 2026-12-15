@@ -1,6 +1,6 @@
 # WebJjonku 시작 가이드
 
-**WebJjonku**(`gosuda.org/webjjonku`)는 순수 Go(`1.27.5`, `CGO_ENABLED=0`)로 작성한 웹 MCP 서버입니다. Google Gemini Web, ChatGPT Web 및 HTTP MCP 클라이언트에 로컬 개발 디렉터리를 연결하며, 영구 URL, 프로필 격리, 디렉터리별 쉘 환경 캡처를 지원합니다.
+**WebJjonku**(`gosuda.org/webjjonku`)는 순수 Go(`1.27.5`, `CGO_ENABLED=0`) 웹 MCP 서버입니다. Google Gemini Web, ChatGPT Web 및 HTTP MCP 클라이언트에 로컬 개발 디렉터리를 연결하며, 영구 URL, 프로필 격리, 디렉터리별 쉘 환경 캡처를 지원합니다.
 
 ---
 
@@ -24,7 +24,7 @@ CGO_ENABLED=0 go build -o webjjonku ./cmd/webjjonku
 
 ## 멀티 어태치 워크플로우 (`webjjonku up`)
 
-저장소마다 웹 MCP 커넥터를 새로 등록할 필요 없이, 프로필당 하나의 로컬 Hub가 실행되고 여러 터미널 탭에서 원하는 디렉터리를 동적으로 붙였다 뗄 수 있습니다.
+저장소마다 웹 MCP 커넥터를 새로 등록할 필요 없이, 프로필당 하나의 로컬 Hub가 실행되고 여러 터미널 탭에서 디렉터리를 붙였다 뗄 수 있습니다.
 
 ```bash
 # 터미널 1
@@ -38,8 +38,8 @@ webjjonku up
 
 동작 방식:
 
-1. 첫 번째 터미널은 프로필 Hub가 실행 중이 아니면 백그라운드 `webjjonku _hub` 데몬을 자동으로 띄우고 로컬 IPC 소켓(`0600` Unix 소켓, Windows는 인증된 루프백 TCP)으로 `backend`를 어태치합니다.
-2. 각 터미널은 실행 시점의 쉘 환경(`direnv`, `mise`, `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, `AWS_PROFILE` 등)에서 내부 비밀키(`WEBJJONKU_*`)만 제거한 뒤 Hub 메모리에 디렉터리별로 등록합니다.
+1. 해당 프로필의 Hub가 없으면 첫 번째 터미널에서 `webjjonku _hub`를 백그라운드로 실행합니다. macOS와 Linux에서는 `0600` Unix 소켓으로 `backend`를 연결합니다. Windows에서는 인증된 루프백 TCP를 사용합니다. macOS와 Linux에서도 소켓 경로가 너무 길거나 소켓을 열 수 없으면 루프백 TCP를 사용합니다.
+2. 각 터미널은 실행 시점의 쉘 환경(`direnv`, `mise`, `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, `AWS_PROFILE` 등)에서 서버가 내부용으로 지정한 변수(`WEBJJONKU_*`)만 제거한 뒤 Hub 메모리에 디렉터리별로 등록합니다.
 3. 두 번째 터미널은 이미 실행 중인 같은 Hub에 `frontend`를 추가 어태치합니다.
 4. 두 디렉터리 모두 Gemini/ChatGPT에 등록해 둔 **단일 Magic Link 또는 `/mcp` 주소**로 바로 접근할 수 있습니다. 터미널 1에서 `Ctrl-C`를 누르면 `backend`만 분리되고 `frontend`는 그대로 유지됩니다. 마지막 터미널까지 종료되면 5초 뒤 Hub도 자동으로 정리됩니다(`--keep-hub` 미지정 시).
 
@@ -47,7 +47,7 @@ webjjonku up
 
 ## 회사용 / 개인용 계정 분리 (프로필)
 
-프로필을 분리하면 URL 경로(`/<profile>/...`), 인증 키, 설정, 메모리, 감사 로그, Git 커밋 이메일 허용 목록이 완전히 격리됩니다.
+프로필을 분리하면 URL 경로(`/<profile>/...`), 인증 키, 설정, 메모리, 감사 로그, Git 커밋 이메일 허용 목록이 격리됩니다.
 
 | 우선순위 | 지정 방식 | 예시 |
 |----------|-----------|------|
@@ -56,7 +56,7 @@ webjjonku up
 | 3 | 상위 디렉터리 `.webjjonku-profile` 파일 | `echo work > ~/work/.webjjonku-profile` |
 | 4 | 기본값 | `default` |
 
-프로필별 `git.allowedGitEmails`를 설정하면 회사 프로필에서 개인 이메일로 커밋하거나 반대로 섞이는 사고를 원천 차단합니다.
+프로필별로 `git.allowedGitEmails`를 설정해 Hub가 커밋에 허용할 Git 이메일 주소를 지정합니다.
 
 ```bash
 webjjonku --profile work config allowed-emails "alice@company.com,*@company.com"
@@ -90,7 +90,7 @@ webjjonku --profile personal config allowed-emails "alice@gmail.com"
 
 ### 기존 리버스 프록시 하위 경로 (Caddy, Nginx, Tailscale Serve)
 
-루트 서브도메인 없이 리버스 프록시 하위 경로만으로 바로 연결할 수 있습니다.
+루트 서브도메인 없이 리버스 프록시 하위 경로만으로 연결할 수 있습니다.
 
 ```bash
 webjjonku --profile work config set-base-path /jjonku
@@ -102,7 +102,7 @@ webjjonku up --profile work
 
 ### 내장 초경량 릴레이 (`webjjonku relay`)
 
-단일 바이너리 또는 [Dockerfile.relay](../../Dockerfile.relay)로 초경량 릴레이 서버를 직접 띄울 수 있습니다.
+단일 바이너리 또는 [Dockerfile.relay](../../Dockerfile.relay)로 릴레이 서버를 실행할 수 있습니다.
 
 ```bash
 # 공개 서버

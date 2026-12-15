@@ -1,6 +1,6 @@
 # CLI and Relay reference
 
-This reference documents every v2 CLI subcommand, `config.json` schema and defaults, environment variables, and deploying the lightweight relay server with `Dockerfile.relay`.
+This reference documents the v2 CLI subcommands, `config.json` schema and defaults, environment variables, and deploying the relay server with `Dockerfile.relay`.
 
 ---
 
@@ -41,7 +41,7 @@ Run `webjjonku failures --json` to list the newest records first. Copy the full 
 
 ### Hub startup flags (`up`, `serve`)
 
-When `up` attaches to an existing Hub, it does not restart or reconfigure it. Set the port and tunnel when starting the Hub.
+When `up` attaches to an existing Hub, it does not restart or reconfigure it. Set the port and tunnel when you start the Hub.
 
 - `--name <alias>` (`up` only): Short workspace alias (defaults to directory basename).
 - `--foreground` (`up` only): Run the Hub in the current process instead of spawning a detached background Hub.
@@ -78,7 +78,7 @@ After `config tunnel` or `config relay`, restart a running Hub for the same prof
 
 ## `config.json` defaults
 
-These are the effective defaults. `config show` may omit empty optional fields. With no `tunnel.provider`, a nonempty `relay.url` selects the relay; otherwise tunneling is off. Portal certificate monitoring defaults to enabled.
+These are the effective defaults. `config show` may omit empty optional fields. If `tunnel.provider` is unset, a nonempty `relay.url` selects the relay. Otherwise tunneling is off. Portal certificate monitoring defaults to enabled.
 
 ```json
 {
@@ -134,7 +134,7 @@ These are the effective defaults. `config show` may omit empty optional fields. 
 
 ## Deploying `webjjonku relay` with `Dockerfile.relay`
 
-Build and run the dedicated multi-stage Pure Go container image (`gcr.io/distroless/static-debian12:nonroot`):
+Build and run the multi-stage Pure Go container image (`gcr.io/distroless/static-debian12:nonroot`):
 
 ```bash
 docker build -f Dockerfile.relay -t webjjonku-relay:latest .
