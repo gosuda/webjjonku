@@ -293,8 +293,12 @@ func TestHubShutdownUnblocksIdleIPCBeforeFirstMessage(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		_ = idle.Close()
-		<-done
-		t.Fatal("shutdown waited for an idle client's first message")
+		select {
+		case <-done:
+			t.Fatal("shutdown waited for an idle client's first message")
+		case <-time.After(3 * time.Second):
+			t.Fatal("shutdown did not finish after closing the idle IPC client")
+		}
 	}
 }
 

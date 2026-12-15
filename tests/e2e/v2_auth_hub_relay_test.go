@@ -3,6 +3,7 @@
 package e2e_test
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -76,7 +78,7 @@ func TestE2E_AuthModesSubPathAndLightweightOAuth(t *testing.T) {
 
 	// 3. Lightweight scrypt-free OAuth 2.1 flow (RFC 9728 -> RFC 8414 -> DCR -> Authorize -> PKCE Token -> Revoke).
 	prmURL := st.Status.LocalBaseURL + "/.well-known/oauth-protected-resource/jjonku/work/mcp"
-	prmResp, err := http.Get(prmURL)
+	prmResp, err := mcpClient.Get(prmURL)
 	if err != nil {
 		t.Fatalf("GET PRM: %v", err)
 	}
@@ -87,7 +89,7 @@ func TestE2E_AuthModesSubPathAndLightweightOAuth(t *testing.T) {
 
 	// Dynamic Client Registration with ChatGPT/Gemini redirect URI.
 	dcrBody := `{"client_name":"ChatGPT Web","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"token_endpoint_auth_method":"none"}`
-	dcrResp, err := http.Post(st.Status.PublicBaseURL+"/oauth/register", "application/json", strings.NewReader(dcrBody))
+	dcrResp, err := mcpClient.Post(st.Status.PublicBaseURL+"/oauth/register", "application/json", strings.NewReader(dcrBody))
 	if err != nil {
 		t.Fatalf("POST /oauth/register: %v", err)
 	}
@@ -114,7 +116,7 @@ func TestE2E_AuthModesSubPathAndLightweightOAuth(t *testing.T) {
 		"resource":              {st.Status.MCPURL},
 	}.Encode()
 
-	consentResp, err := http.Get(authURL)
+	consentResp, err := mcpClient.Get(authURL)
 	if err != nil {
 		t.Fatalf("GET /oauth/authorize: %v", err)
 	}
@@ -132,6 +134,7 @@ func TestE2E_AuthModesSubPathAndLightweightOAuth(t *testing.T) {
 	csrfToken := string(m[1])
 
 	noRedirect := &http.Client{
+		Timeout:       mcpClient.Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	form := url.Values{
@@ -156,7 +159,7 @@ func TestE2E_AuthModesSubPathAndLightweightOAuth(t *testing.T) {
 		t.Fatalf("unexpected authorize redirect: %s", loc.String())
 	}
 
-	tokResp, err := http.PostForm(st.Status.PublicBaseURL+"/oauth/token", url.Values{
+	tokResp, err := mcpClient.PostForm(st.Status.PublicBaseURL+"/oauth/token", url.Values{
 		"grant_type":    {"authorization_code"},
 		"client_id":     {clientRec.ClientID},
 		"code":          {code},
@@ -382,18 +385,7 @@ func TestE2E_EmbeddedRelayServerAndHub(t *testing.T) {
 	st := waitHubRunning(t, cfgBase, "work")
 
 	// Wait until relay reports "work" connected in /healthz.
-	deadline := time.Now().Add(readyTimeout)
-	for time.Now().Before(deadline) {
-		resp, err := readyClient.Get(relayBaseURL + "/healthz")
-		if err == nil {
-			raw, readErr := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if readErr == nil && strings.Contains(string(raw), `"work"`) {
-				break
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitRelayProfile(t, relayBaseURL, "work")
 
 	if !strings.HasPrefix(st.Status.MagicURL, relayBaseURL+"/work/m/") {
 		t.Fatalf("unexpected relayed MagicURL: %q", st.Status.MagicURL)
@@ -406,4 +398,32 @@ func TestE2E_EmbeddedRelayServerAndHub(t *testing.T) {
 	}
 
 	_, _, _ = runCLI(t, "", nil, "--config-dir", cfgBase, "--profile", "work", "down")
+}
+
+func waitRelayProfile(t *testing.T, relayBaseURL, profile string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), readyTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, relayBaseURL+"/healthz", nil)
+	if err != nil {
+		t.Fatal("could not create relay health request")
+	}
+	for {
+		resp, err := readyClient.Do(req)
+		if err == nil {
+			var health struct {
+				ConnectedProfiles []string `json:"connectedProfiles"`
+			}
+			decodeErr := json.NewDecoder(resp.Body).Decode(&health)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && decodeErr == nil && slices.Contains(health.ConnectedProfiles, profile) {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for relay /healthz to report profile %q", profile)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
