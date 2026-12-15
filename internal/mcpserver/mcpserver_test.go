@@ -25,8 +25,6 @@ import (
 	"gosuda.org/webjjonku/internal/tools"
 )
 
-func boolPtr(b bool) *bool { return &b }
-
 func connectInMemoryClient(t *testing.T, ctx context.Context, srv *mcp.Server) (*mcp.ClientSession, func()) {
 	t.Helper()
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
@@ -590,8 +588,8 @@ func TestValidateToolRegistryRejectsViolations(t *testing.T) {
 			Annotations: &mcp.ToolAnnotations{
 				Title:           "Valid Tool",
 				ReadOnlyHint:    true,
-				DestructiveHint: boolPtr(false),
-				OpenWorldHint:   boolPtr(false),
+				DestructiveHint: new(false),
+				OpenWorldHint:   new(false),
 			},
 		}
 	}
@@ -722,7 +720,7 @@ func TestValidateToolRegistryRejectsViolations(t *testing.T) {
 			name: "true_destructiveHint",
 			tools: func() []*mcp.Tool {
 				tl := validTool()
-				tl.Annotations.DestructiveHint = boolPtr(true)
+				tl.Annotations.DestructiveHint = new(true)
 				return []*mcp.Tool{tl}
 			},
 		},
@@ -738,7 +736,7 @@ func TestValidateToolRegistryRejectsViolations(t *testing.T) {
 			name: "true_openWorldHint",
 			tools: func() []*mcp.Tool {
 				tl := validTool()
-				tl.Annotations.OpenWorldHint = boolPtr(true)
+				tl.Annotations.OpenWorldHint = new(true)
 				return []*mcp.Tool{tl}
 			},
 		},
