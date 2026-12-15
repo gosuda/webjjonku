@@ -129,10 +129,6 @@ type ToolDef struct {
 	Handler          func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome `json:"-"`
 }
 
-func ptrBool(b bool) *bool {
-	return &b
-}
-
 // BuildMCPTool converts a ToolDef into an mcp.Tool wire definition,
 // injecting the optional chat_id parameter for multi-chat context isolation.
 func BuildMCPTool(def ToolDef, forceReadOnly bool) *mcp.Tool {
@@ -145,8 +141,8 @@ func BuildMCPTool(def ToolDef, forceReadOnly bool) *mcp.Tool {
 			Title:           def.Title,
 			ReadOnlyHint:    ro,
 			IdempotentHint:  def.Idempotent,
-			DestructiveHint: ptrBool(false),
-			OpenWorldHint:   ptrBool(false),
+			DestructiveHint: new(false),
+			OpenWorldHint:   new(false),
 		},
 	}
 }

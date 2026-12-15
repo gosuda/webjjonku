@@ -337,7 +337,6 @@ func TestWorkspaceToolsEndToEnd(t *testing.T) {
 		t.Fatalf("write go.mod: %v", err)
 	}
 
-	// get_environment
 	envOut := h.call("get_environment", nil)
 	if envOut.IsError {
 		t.Fatalf("get_environment failed: %s", envOut.Text)
@@ -348,13 +347,11 @@ func TestWorkspaceToolsEndToEnd(t *testing.T) {
 		}
 	}
 
-	// get_project_doc
 	docOut := h.call("get_project_doc", nil)
 	if docOut.IsError || !strings.Contains(docOut.Text, "Rule 1: Always verify tests.") || !strings.Contains(docOut.Text, "--- project-doc ---") {
 		t.Fatalf("unexpected get_project_doc output: isErr=%v text=%s", docOut.IsError, docOut.Text)
 	}
 
-	// list_projects with query
 	listOut := h.call("list_projects", map[string]any{"query": "subapp", "limit": 10})
 	if listOut.IsError || !strings.Contains(listOut.Text, "subapp") || !strings.Contains(listOut.Text, "example.com/subapp") {
 		t.Fatalf("unexpected list_projects output: isErr=%v text=%s", listOut.IsError, listOut.Text)
@@ -478,7 +475,7 @@ func TestFSToolsConfinementAndHashlineEdit(t *testing.T) {
 		t.Fatalf("expected write_file to .git/config to fail when allowShell=false")
 	}
 	// Verify confinedFileIO also enforces CheckWriteAllowed on WriteFileAtomic/RemoveFile/RenameFile
-	fio := newConfinedFileIO(h.ws, false)
+	fio := newConfinedFileIOFor(h.ws, chatctx.DefaultID, false)
 	if err := fio.WriteFileAtomic(".git/hooks/pre-commit", []byte("#!/bin/sh\n")); err == nil {
 		t.Errorf("confinedFileIO.WriteFileAtomic should block .git/hooks under allowShell=false")
 	}
@@ -763,7 +760,6 @@ func TestGitToolsEndToEnd(t *testing.T) {
 		t.Fatalf("show_diff (advance=true, include_patch=false) failed: isErr=%v text=%s", diff2.IsError, diff2.Text)
 	}
 
-	// git_commit
 	commitOut := h.call("git_commit", map[string]any{
 		"message": "add notes",
 		"paths":   []string{"notes.txt"},

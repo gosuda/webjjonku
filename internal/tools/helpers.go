@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/loopguard"
 	"gosuda.org/webjjonku/internal/snapcompact"
@@ -81,12 +80,6 @@ func randomHex(nBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// readFileConfined reads a regular file strictly inside the workspace manager's pooled *os.Root.
-// If maxBytes > 0 and the file exceeds maxBytes, an error is returned without reading unbounded data.
-func readFileConfined(m *workspace.Manager, target string, maxBytes int64) (workspace.ResolvedPath, []byte, error) {
-	return readFileConfinedFor(m, chatctx.DefaultID, target, maxBytes)
-}
-
 func readFileConfinedFor(m *workspace.Manager, chatID, target string, maxBytes int64) (workspace.ResolvedPath, []byte, error) {
 	if m == nil {
 		return workspace.ResolvedPath{}, nil, errors.New("workspace manager not initialized")
@@ -139,23 +132,38 @@ func readFileConfinedFor(m *workspace.Manager, chatID, target string, maxBytes i
 		return resolved, nil, fmt.Errorf("file %q exceeds maximum size limit of %d bytes", resolved.RelPath, maxBytes)
 	}
 
-	var data []byte
+	var reader io.Reader = f
 	if maxBytes > 0 {
-		data, err = io.ReadAll(io.LimitReader(f, maxBytes+1))
-		if err != nil {
-			return resolved, nil, err
-		}
-		if int64(len(data)) > maxBytes {
-			return resolved, nil, fmt.Errorf("file %q exceeds maximum size limit of %d bytes", resolved.RelPath, maxBytes)
-		}
-	} else {
-		data, err = io.ReadAll(f)
-		if err != nil {
-			return resolved, nil, err
-		}
+		reader = io.LimitReader(f, maxBytes+1)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return resolved, nil, err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return resolved, nil, fmt.Errorf("file %q exceeds maximum size limit of %d bytes", resolved.RelPath, maxBytes)
 	}
 
 	return resolved, data, nil
+}
+
+func openUniqueTempFile(root *os.Root, dir string, perm os.FileMode) (*os.File, string, error) {
+	for range 8 {
+		suffix, err := randomHex(8)
+		if err != nil {
+			return nil, "", fmt.Errorf("generate temp filename: %w", err)
+		}
+		tmpRel := filepath.Join(dir, ".webjjonku-tmp-"+suffix)
+		tmpFile, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		return tmpFile, tmpRel, nil
+	}
+	return nil, "", errors.New("failed to allocate unique temporary file")
 }
 
 // writeFileAtomicInRoot atomically writes data to relPath inside root using a same-directory temp file,
@@ -195,57 +203,23 @@ func writeFileAtomicInRoot(root *os.Root, relPath string, data []byte, defaultPe
 		return err
 	}
 
-	var (
-		tmpFile *os.File
-		tmpRel  string
-	)
-	for range 8 {
-		suffix, randErr := randomHex(8)
-		if randErr != nil {
-			return fmt.Errorf("generate temp filename: %w", randErr)
-		}
-		tmpName := ".webjjonku-tmp-" + suffix
-		if dir != "." && dir != "" {
-			tmpRel = filepath.Join(dir, tmpName)
-		} else {
-			tmpRel = tmpName
-		}
-		f, openErr := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
-		if openErr == nil {
-			tmpFile = f
-			break
-		}
-		if !errors.Is(openErr, os.ErrExist) {
-			return openErr
-		}
+	tmpFile, tmpRel, err := openUniqueTempFile(root, dir, perm)
+	if err != nil {
+		return err
 	}
-	if tmpFile == nil {
-		return errors.New("failed to allocate unique temporary file")
+	if _, err = tmpFile.Write(data); err == nil {
+		err = tmpFile.Sync()
 	}
-
-	cleanup := func() {
-		_ = tmpFile.Close()
+	if closeErr := tmpFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = root.Rename(tmpRel, relPath)
+	}
+	if err != nil {
 		_ = root.Remove(tmpRel)
 	}
-
-	if _, err := tmpFile.Write(data); err != nil {
-		cleanup()
-		return err
-	}
-	if err := tmpFile.Sync(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = root.Remove(tmpRel)
-		return err
-	}
-
-	if err := root.Rename(tmpRel, relPath); err != nil {
-		_ = root.Remove(tmpRel)
-		return err
-	}
-	return nil
+	return err
 }
 
 // saveSnapFramesAtomic writes PNG frames atomically (0600) into snapDir using a local *os.Root.
