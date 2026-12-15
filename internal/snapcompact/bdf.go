@@ -82,14 +82,18 @@ func ParseBDF(data []byte) (*BDFFont, error) {
 	// Allow long comment/property lines safely.
 	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 
+	const (
+		fontHeader = iota
+		glyphHeader
+		bitmapRows
+	)
+	phase := fontHeader
 	var (
-		inChar   bool
-		inBitmap bool
-		cur      BDFGlyph
-		hasEnc   bool
-		hasBBX   bool
-		rowIdx   int
-		lineNum  int
+		cur     BDFGlyph
+		encoded bool
+		hasBBX  bool
+		rowIdx  int
+		lineNum int
 	)
 
 	for scanner.Scan() {
@@ -99,19 +103,35 @@ func ParseBDF(data []byte) (*BDFFont, error) {
 			continue
 		}
 
-		if inBitmap {
-			if line == "ENDCHAR" {
-				if rowIdx != cur.Height {
-					return nil, fmt.Errorf("bdf line %d: glyph U+%04X bitmap truncated (got %d rows, want %d)", lineNum, cur.Encoding, rowIdx, cur.Height)
+		if phase == fontHeader {
+			if strings.HasPrefix(line, "STARTCHAR") {
+				phase = glyphHeader
+				encoded = false
+				hasBBX = false
+				cur = BDFGlyph{
+					Width:  font.BBoxWidth,
+					Height: font.BBoxHeight,
+					XOff:   font.BBoxXOff,
+					YOff:   font.BBoxYOff,
 				}
-				if hasEnc && cur.Encoding >= 0 {
-					font.Glyphs[cur.Encoding] = cur
-				}
-				inChar = false
-				inBitmap = false
-				continue
+			} else if err := parseBDFHeaderLine(font, line, lineNum); err != nil {
+				return nil, err
 			}
+			continue
+		}
 
+		if line == "ENDCHAR" {
+			if phase == bitmapRows && rowIdx != cur.Height {
+				return nil, fmt.Errorf("bdf line %d: glyph U+%04X bitmap truncated (got %d rows, want %d)", lineNum, cur.Encoding, rowIdx, cur.Height)
+			}
+			if phase == bitmapRows && encoded {
+				font.Glyphs[cur.Encoding] = cur
+			}
+			phase = fontHeader
+			continue
+		}
+
+		if phase == bitmapRows {
 			if rowIdx >= cur.Height {
 				return nil, fmt.Errorf("bdf line %d: glyph U+%04X has excess bitmap rows", lineNum, cur.Encoding)
 			}
@@ -124,52 +144,6 @@ func ParseBDF(data []byte) (*BDFFont, error) {
 			continue
 		}
 
-		if !inChar {
-			switch {
-			case strings.HasPrefix(line, "FONTBOUNDINGBOX "):
-				vals, err := parseInts(line[len("FONTBOUNDINGBOX "):], 4)
-				if err != nil {
-					return nil, fmt.Errorf("bdf line %d: parse FONTBOUNDINGBOX: %w", lineNum, err)
-				}
-				font.BBoxWidth, font.BBoxHeight, font.BBoxXOff, font.BBoxYOff = vals[0], vals[1], vals[2], vals[3]
-			case strings.HasPrefix(line, "FONT_ASCENT "):
-				v, err := strconv.Atoi(strings.TrimSpace(line[len("FONT_ASCENT "):]))
-				if err != nil {
-					return nil, fmt.Errorf("bdf line %d: parse FONT_ASCENT: %w", lineNum, err)
-				}
-				font.Ascent = v
-			case strings.HasPrefix(line, "FONT_DESCENT "):
-				v, err := strconv.Atoi(strings.TrimSpace(line[len("FONT_DESCENT "):]))
-				if err != nil {
-					return nil, fmt.Errorf("bdf line %d: parse FONT_DESCENT: %w", lineNum, err)
-				}
-				font.Descent = v
-			case strings.HasPrefix(line, "CHARS "):
-				v, err := strconv.Atoi(strings.TrimSpace(line[len("CHARS "):]))
-				if err != nil || v < 0 {
-					return nil, fmt.Errorf("bdf line %d: invalid CHARS header %q", lineNum, line)
-				}
-				font.DeclaredChars = v
-				if v > len(font.Glyphs) {
-					font.Glyphs = make(map[rune]BDFGlyph, v)
-				}
-			case strings.HasPrefix(line, "STARTCHAR"):
-				inChar = true
-				inBitmap = false
-				hasEnc = false
-				hasBBX = false
-				rowIdx = 0
-				cur = BDFGlyph{
-					Width:  font.BBoxWidth,
-					Height: font.BBoxHeight,
-					XOff:   font.BBoxXOff,
-					YOff:   font.BBoxYOff,
-				}
-			}
-			continue
-		}
-
-		// Inside STARTCHAR..ENDCHAR before BITMAP.
 		switch {
 		case strings.HasPrefix(line, "ENCODING "):
 			fields := strings.Fields(line[len("ENCODING "):])
@@ -181,7 +155,7 @@ func ParseBDF(data []byte) (*BDFFont, error) {
 				return nil, fmt.Errorf("bdf line %d: parse ENCODING: %w", lineNum, err)
 			}
 			cur.Encoding = rune(enc)
-			hasEnc = true
+			encoded = cur.Encoding >= 0
 		case strings.HasPrefix(line, "BBX "):
 			vals, err := parseInts(line[len("BBX "):], 4)
 			if err != nil {
@@ -199,16 +173,14 @@ func ParseBDF(data []byte) (*BDFFont, error) {
 			cur.RowBytes = (cur.Width + 7) / 8
 			cur.Bitmap = make([]byte, cur.Height*cur.RowBytes)
 			rowIdx = 0
-			inBitmap = true
-		case line == "ENDCHAR":
-			inChar = false
+			phase = bitmapRows
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan bdf: %w", err)
 	}
-	if inChar {
+	if phase != fontHeader {
 		return nil, errors.New("bdf ended inside unterminated STARTCHAR block")
 	}
 	if len(font.Glyphs) == 0 {
@@ -221,6 +193,39 @@ func ParseBDF(data []byte) (*BDFFont, error) {
 		font.Descent = -font.BBoxYOff
 	}
 	return font, nil
+}
+
+func parseBDFHeaderLine(font *BDFFont, line string, lineNum int) error {
+	switch {
+	case strings.HasPrefix(line, "FONTBOUNDINGBOX "):
+		vals, err := parseInts(line[len("FONTBOUNDINGBOX "):], 4)
+		if err != nil {
+			return fmt.Errorf("bdf line %d: parse FONTBOUNDINGBOX: %w", lineNum, err)
+		}
+		font.BBoxWidth, font.BBoxHeight, font.BBoxXOff, font.BBoxYOff = vals[0], vals[1], vals[2], vals[3]
+	case strings.HasPrefix(line, "FONT_ASCENT "):
+		v, err := strconv.Atoi(strings.TrimSpace(line[len("FONT_ASCENT "):]))
+		if err != nil {
+			return fmt.Errorf("bdf line %d: parse FONT_ASCENT: %w", lineNum, err)
+		}
+		font.Ascent = v
+	case strings.HasPrefix(line, "FONT_DESCENT "):
+		v, err := strconv.Atoi(strings.TrimSpace(line[len("FONT_DESCENT "):]))
+		if err != nil {
+			return fmt.Errorf("bdf line %d: parse FONT_DESCENT: %w", lineNum, err)
+		}
+		font.Descent = v
+	case strings.HasPrefix(line, "CHARS "):
+		v, err := strconv.Atoi(strings.TrimSpace(line[len("CHARS "):]))
+		if err != nil || v < 0 {
+			return fmt.Errorf("bdf line %d: invalid CHARS header %q", lineNum, line)
+		}
+		font.DeclaredChars = v
+		if v > len(font.Glyphs) {
+			font.Glyphs = make(map[rune]BDFGlyph, v)
+		}
+	}
+	return nil
 }
 
 func parseInts(s string, want int) ([]int, error) {

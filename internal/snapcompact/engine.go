@@ -319,10 +319,9 @@ type placedGlyph struct {
 }
 
 type framePlan struct {
-	glyphs    []placedGlyph
-	usedCells int
-	usedRows  int
-	height    int
+	glyphs   []placedGlyph
+	usedRows int
+	height   int
 }
 
 func paginateRunes(normalized string, cols, maxRows int) []framePlan {
@@ -339,16 +338,14 @@ func paginateRunes(normalized string, cols, maxRows int) []framePlan {
 	)
 
 	flush := func() {
-		if cell == 0 && len(cur) == 0 {
+		if len(cur) == 0 {
 			return
 		}
-		usedRows := min(max((cell+cols-1)/cols, 1), maxRows)
-		height := max(usedRows*CellHeight, MinCanvasHeight)
+		usedRows := min(1+(cell-1)/cols, maxRows)
 		plans = append(plans, framePlan{
-			glyphs:    cur,
-			usedCells: cell,
-			usedRows:  usedRows,
-			height:    height,
+			glyphs:   cur,
+			usedRows: usedRows,
+			height:   max(usedRows*CellHeight, MinCanvasHeight),
 		})
 		cur = nil
 		cell = 0
