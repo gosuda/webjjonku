@@ -514,6 +514,12 @@ func TestFSToolsConfinementAndHashlineEdit(t *testing.T) {
 	if grepOut.IsError || !strings.Contains(grepOut.Text, "hello.go") {
 		t.Fatalf("grep failed: %s", grepOut.Text)
 	}
+	for _, extra := range []string{"max_bytes", "undocumented"} {
+		res := h.call("grep", map[string]any{"pattern": "webjjonku", extra: 1})
+		if !res.IsError || !strings.Contains(res.Text, extra) {
+			t.Errorf("grep accepted an unsupported argument %q: %s", extra, res.Text)
+		}
+	}
 
 	batchOut := h.call("batch_read", map[string]any{
 		"requests": []map[string]any{

@@ -17,6 +17,27 @@ import (
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
+func TestBatchGrepRespectsPerRequestBudgets(t *testing.T) {
+	t.Parallel()
+	root, eng, _, _, _ := setupTestEngine(t, WithForceGoGrep(true))
+	writeTestFile(t, root, "sample.txt", "match "+strings.Repeat("x", 120)+"\n")
+	small := GrepRequest{Pattern: "match", Path: "sample.txt", MaxBytes: 32}
+	full := small
+	full.MaxBytes = 512
+	repeat := full
+	got, err := eng.BatchRead(t.Context(), BatchReadRequest{Requests: []BatchItem{
+		{Kind: "grep", Grep: &small},
+		{Kind: "grep", Grep: &full},
+		{Kind: "grep", Grep: &repeat},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Items[0].Truncated || !strings.Contains(got.Items[1].Output, "match xxx") || got.Items[2].DuplicateOf != 2 {
+		t.Fatalf("only requests with the same budget should share results: %s", got.Output)
+	}
+}
+
 func TestGrepBothEnginesFeaturesAndEditStoreSeeding(t *testing.T) {
 	t.Parallel()
 

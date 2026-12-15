@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -78,7 +77,6 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 	}
 
 	type uniqueWork struct {
-		key       string
 		firstIdx  int
 		item      BatchItem
 		label     string
@@ -91,9 +89,9 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 		globMeta  *GlobResult
 	}
 
-	keys := make([]string, n)
+	keys := make([]any, n)
 	labels := make([]string, n)
-	workByKey := make(map[string]*uniqueWork, n)
+	workByKey := make(map[any]*uniqueWork, n)
 	uniqueList := make([]*uniqueWork, 0, n)
 
 	for i, item := range req.Requests {
@@ -106,7 +104,6 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 		labels[i] = label
 		if _, exists := workByKey[key]; !exists {
 			w := &uniqueWork{
-				key:      key,
 				firstIdx: i,
 				item:     item,
 				label:    label,
@@ -402,10 +399,17 @@ func validateBatchItem(idx int, item BatchItem) (string, error) {
 	}
 }
 
-func batchItemDedupKey(item BatchItem) string {
-	b, err := json.Marshal(item)
-	if err != nil {
-		return fmt.Sprintf("%+v", item)
+func batchItemDedupKey(item BatchItem) any {
+	switch item.Kind {
+	case "read":
+		req := *item.Read
+		req.DeferCommit = true
+		return req
+	case "grep":
+		return *item.Grep
+	case "glob":
+		return *item.Glob
+	default:
+		panic("unvalidated batch request")
 	}
-	return string(b)
 }

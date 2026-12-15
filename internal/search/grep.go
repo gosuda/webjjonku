@@ -35,7 +35,7 @@ type GrepRequest struct {
 	FilesOnly   bool   `json:"files_only,omitempty"`
 	Skip        int    `json:"skip,omitempty"`
 	MaxResults  int    `json:"max_results,omitempty"`
-	MaxBytes    int    `json:"max_bytes,omitempty"`
+	MaxBytes    int    `json:"-"`
 }
 
 // GrepMatchPreview captures a single matched line for live terminal logging.
@@ -1517,32 +1517,34 @@ func (e *Engine) formatAndSeedGrepFor(
 		}
 	}()
 
-	entries := make([]PathEntry[*grepRenderFile], 0, len(files))
+	entries := make([]PathEntry[*grepFileHits], 0, len(files))
 	for _, fh := range files {
+		entries = append(entries, PathEntry[*grepFileHits]{Path: fh.displayPath, Value: fh})
+	}
+	seed := func(fh *grepFileHits) *grepRenderFile {
 		rf := &grepRenderFile{hits: fh}
-		if !fh.isArtifact && fh.absPath != "" {
-			rootAbs := fh.rootAbs
-			if rootAbs == "" && e != nil && e.workspace != nil {
-				rootAbs = e.workspace.ActiveRootFor(chatID)
-			}
-			if rootAbs != "" {
-				rootHandle, ok := rootsByAbs[rootAbs]
-				if !ok {
-					if rh, cleanup, err := e.openRootHandle(rootAbs); err == nil {
-						rootHandle = rh
-						rootsByAbs[rootAbs] = rh
-						rootClosers = append(rootClosers, cleanup)
-					}
-				}
-				if rootHandle != nil {
-					rf.tag, rf.canSnapshot, rf.fullText = readFileForGrepSeed(rootHandle, rootAbs, fh.displayPath, fh.absPath)
-				}
-			}
+		if fh.isArtifact || fh.absPath == "" {
+			return rf
 		}
-		entries = append(entries, PathEntry[*grepRenderFile]{
-			Path:  fh.displayPath,
-			Value: rf,
-		})
+		rootAbs := fh.rootAbs
+		if rootAbs == "" && e.workspace != nil {
+			rootAbs = e.workspace.ActiveRootFor(chatID)
+		}
+		if rootAbs == "" {
+			return rf
+		}
+		root := rootsByAbs[rootAbs]
+		if root == nil {
+			rh, cleanup, err := e.openRootHandle(rootAbs)
+			if err != nil {
+				return rf
+			}
+			root = rh
+			rootsByAbs[rootAbs] = root
+			rootClosers = append(rootClosers, cleanup)
+		}
+		rf.tag, rf.canSnapshot, rf.fullText = readFileForGrepSeed(root, rootAbs, fh.displayPath, fh.absPath)
+		return rf
 	}
 
 	tree := BuildPathTree(entries)
@@ -1587,16 +1589,16 @@ func (e *Engine) formatAndSeedGrepFor(
 			}
 			appendLine(fmt.Sprintf("%s %s/", strings.Repeat("#", headerDepth), chainName))
 		},
-		func(enclosingDepth int, file PathTreeFile[*grepRenderFile]) {
+		func(enclosingDepth int, file PathTreeFile[*grepFileHits]) {
 			if byteTruncated {
 				return
 			}
-			rf := file.Value
 			if enclosingDepth == 0 && b.Len() > 0 {
 				if !appendLine("") {
 					return
 				}
 			}
+			rf := seed(file.Value)
 			fileHeader := fmt.Sprintf("%s %s", strings.Repeat("#", enclosingDepth+1), file.Name)
 			if rf.tag != "" {
 				fileHeader += "#" + rf.tag

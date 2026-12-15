@@ -808,16 +808,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				"additionalProperties": false,
 			},
 			Handler: func(ctx context.Context, rawArgs json.RawMessage) ToolOutcome {
-				args, err := DecodeArgs[struct {
-					Pattern     string `json:"pattern"`
-					Path        string `json:"path"`
-					IncludeGlob string `json:"include_glob"`
-					Context     int    `json:"context"`
-					IgnoreCase  bool   `json:"ignore_case"`
-					FilesOnly   bool   `json:"files_only"`
-					Skip        int    `json:"skip"`
-					MaxResults  int    `json:"max_results"`
-				}](rawArgs)
+				args, err := DecodeArgs[search.GrepRequest](rawArgs)
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
@@ -832,16 +823,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "search engine not initialized"}
 				}
 
-				res, err := engine.Grep(ctx, search.GrepRequest{
-					Pattern:     args.Pattern,
-					Path:        args.Path,
-					IncludeGlob: args.IncludeGlob,
-					Context:     args.Context,
-					IgnoreCase:  args.IgnoreCase,
-					FilesOnly:   args.FilesOnly,
-					Skip:        args.Skip,
-					MaxResults:  args.MaxResults,
-				})
+				res, err := engine.Grep(ctx, args)
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
