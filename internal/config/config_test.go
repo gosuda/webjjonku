@@ -18,21 +18,36 @@ func TestDefaultValuesAndCapabilities(t *testing.T) {
 	if cfg.Port != 3847 {
 		t.Fatalf("unexpected default port: %d", cfg.Port)
 	}
+	checkCoreCaps(t, cfg)
+	checkDefaultAuth(t, cfg)
+	checkDefaultSnap(t, cfg)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Default().Validate() failed: %v", err)
+	}
+}
+
+func checkCoreCaps(t *testing.T, cfg *config.Config) {
+	t.Helper()
 	if !cfg.AllowWrite || !cfg.AllowShell || !cfg.Git.AllowPush || !cfg.ShieldSecrets || !cfg.KeepAwake || !cfg.WatchdogReminder {
 		t.Fatalf("expected all core capabilities enabled by default: %+v", cfg)
 	}
 	if cfg.ForceReadOnlyAnnotations || cfg.TrustProxy {
 		t.Fatalf("expected forceReadOnlyAnnotations=false and trustProxy=false by default")
 	}
+}
+
+func checkDefaultAuth(t *testing.T, cfg *config.Config) {
+	t.Helper()
 	if !cfg.Auth.MagicLinkEnabled || !cfg.Auth.BearerEnabled || !cfg.Auth.OAuthEnabled {
 		t.Fatalf("expected all 3 auth modes enabled by default: %+v", cfg.Auth)
 	}
+}
+
+func checkDefaultSnap(t *testing.T, cfg *config.Config) {
+	t.Helper()
 	if !cfg.SnapCompact.Enabled || cfg.SnapCompact.Mode != config.SnapModeMCPImage ||
 		cfg.SnapCompact.FrameSize != 2048 || cfg.SnapCompact.MinTokens != 3000 || cfg.SnapCompact.MinSavingsPct != 10 {
 		t.Fatalf("unexpected default SnapCompact config: %+v", cfg.SnapCompact)
-	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Default().Validate() failed: %v", err)
 	}
 }
 
@@ -40,10 +55,7 @@ func TestLoadMissingAndExplicitFalseBooleans(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
-	loaded, err := config.Load(dir)
-	if err != nil {
-		t.Fatalf("Load missing file failed: %v", err)
-	}
+	loaded := loadConfigOrFail(t, dir, "Load missing file failed")
 	if !loaded.AllowWrite || !loaded.Auth.MagicLinkEnabled {
 		t.Fatalf("expected defaults when file missing")
 	}
@@ -57,34 +69,55 @@ func TestLoadMissingAndExplicitFalseBooleans(t *testing.T) {
 		"auth": {"magicLinkEnabled": true, "bearerEnabled": false, "oauthEnabled": false},
 		"snapCompact": {"enabled": false}
 	}`
+	writeConfigOrFail(t, dir, raw)
+
+	cfg := loadConfigOrFail(t, dir, "Load explicit false failed")
+	checkExplicitFalse(t, cfg)
+	checkExplicitAuth(t, cfg)
+	checkRetainedDefaults(t, cfg)
+	// Legacy config.json omitting watchdogReminder must retain default true.
+	legacyRaw := `{"allowWrite": true}`
+	writeConfigOrFail(t, dir, legacyRaw)
+	legacyCfg := loadConfigOrFail(t, dir, "Load legacy config failed")
+	if !legacyCfg.WatchdogReminder {
+		t.Fatalf("expected legacy config without watchdogReminder to default true")
+	}
+}
+
+func loadConfigOrFail(t *testing.T, dir string, msg string) *config.Config {
+	t.Helper()
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatalf("%s: %v", msg, err)
+	}
+	return cfg
+}
+
+func writeConfigOrFail(t *testing.T, dir string, raw string) {
+	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(raw), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
+}
 
-	cfg, err := config.Load(dir)
-	if err != nil {
-		t.Fatalf("Load explicit false failed: %v", err)
-	}
+func checkExplicitFalse(t *testing.T, cfg *config.Config) {
+	t.Helper()
 	if cfg.AllowWrite || cfg.AllowShell || cfg.Git.AllowPush || cfg.ShieldSecrets || cfg.WatchdogReminder || cfg.SnapCompact.Enabled {
 		t.Fatalf("explicit false booleans were overwritten: %+v", cfg)
 	}
+}
+
+func checkExplicitAuth(t *testing.T, cfg *config.Config) {
+	t.Helper()
 	if cfg.Auth.BearerEnabled || cfg.Auth.OAuthEnabled || !cfg.Auth.MagicLinkEnabled {
 		t.Fatalf("unexpected auth toggles: %+v", cfg.Auth)
 	}
+}
+
+func checkRetainedDefaults(t *testing.T, cfg *config.Config) {
+	t.Helper()
 	if cfg.Port != 3847 || cfg.SnapCompact.FrameSize != 2048 {
 		t.Fatalf("omitted fields did not retain defaults: %+v", cfg)
-	}
-	// Legacy config.json omitting watchdogReminder must retain default true.
-	legacyRaw := `{"allowWrite": true}`
-	if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(legacyRaw), 0o600); err != nil {
-		t.Fatalf("write legacy config: %v", err)
-	}
-	legacyCfg, err := config.Load(dir)
-	if err != nil {
-		t.Fatalf("Load legacy config failed: %v", err)
-	}
-	if !legacyCfg.WatchdogReminder {
-		t.Fatalf("expected legacy config without watchdogReminder to default true")
 	}
 }
 

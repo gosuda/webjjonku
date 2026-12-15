@@ -73,13 +73,13 @@ type PortalTunnelConfig struct {
 	ServiceName string              `json:"serviceName,omitempty"`
 	TLSCertFile string              `json:"tlsCertFile,omitempty"`
 	TLSKeyFile  string              `json:"tlsKeyFile,omitempty"`
-	Monitor     PortalMonitorConfig `json:"monitor,omitempty"`
+	Monitor     PortalMonitorConfig `json:"monitor"`
 }
 
 // TunnelConfig unifies outbound tunnel providers (relay, portal, future tailscale, etc.).
 type TunnelConfig struct {
 	Provider string             `json:"provider,omitempty"`
-	Portal   PortalTunnelConfig `json:"portal,omitempty"`
+	Portal   PortalTunnelConfig `json:"portal"`
 }
 
 // SnapCompactConfig configures Pure Go SnapCompact visual frame packing.
@@ -109,7 +109,7 @@ type Config struct {
 	WatchdogReminder         bool              `json:"watchdogReminder"`
 	Auth                     AuthConfig        `json:"auth"`
 	Relay                    RelayConfig       `json:"relay"`
-	Tunnel                   TunnelConfig      `json:"tunnel,omitempty"`
+	Tunnel                   TunnelConfig      `json:"tunnel"`
 	SnapCompact              SnapCompactConfig `json:"snapCompact"`
 }
 
