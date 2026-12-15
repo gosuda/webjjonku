@@ -1,7 +1,9 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,7 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gofrs/flock"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/rs/zerolog"
 
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/workspace"
@@ -452,6 +456,48 @@ func (f *chatIsoFixture) checkHandoff() {
 	}
 }
 
+func saveChatSelection(t *testing.T, store *SessionStore, chatID, root string) {
+	t.Helper()
+	if err := store.SaveActiveRoot(t.Context(), chatID, root, func(commit func() error) error { return commit() }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProjectRootCommitsDespiteUnlockFailure(t *testing.T) {
+	t.Parallel()
+	const chat = "c_000000000103"
+	dir := t.TempDir()
+	var warnings bytes.Buffer
+	logger := zerolog.New(&warnings).Level(zerolog.WarnLevel)
+	rt, err := NewRuntime(t.Context(), RuntimeOptions{
+		ConfigDir: dir,
+		Config:    chatIsoConfig(t.TempDir(), t.TempDir())(),
+		Logger:    &logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	failure := errors.New("injected session unlock failure")
+	rt.Sessions().unlock = func(fl *flock.Flock) error {
+		return errors.Join(fl.Unlock(), failure)
+	}
+	cs, cleanup := connectInMemoryClient(t, t.Context(), rt.Server())
+	defer cleanup()
+	roots := rt.Workspace().Roots()
+	result := callMCPTool(t, t.Context(), cs, "set_project_root", map[string]any{"chat_id": chat, "path": roots[1]})
+	if result.IsError {
+		t.Errorf("reported failure after commit: %s", firstTextContent(t, result))
+	}
+	if got := rt.ActiveRootFor(chat); got != roots[1] || !rt.Workspace().WorkspaceChangedFor(chat) {
+		t.Errorf("live root = %q, want committed root %q and change notification", got, roots[1])
+	}
+	assertReopenedChatRoot(t, dir, chat, roots, roots[1])
+	if !strings.Contains(warnings.String(), failure.Error()) {
+		t.Errorf("missing unlock warning: %s", warnings.String())
+	}
+}
+
 func TestSessionStoreRestoresChatWhenMountReturns(t *testing.T) {
 	t.Parallel()
 	ws, err := workspace.NewManager(nil, "")
@@ -482,7 +528,7 @@ func TestSessionStoreRestoresChatWhenMountReturns(t *testing.T) {
 		ws.AckWorkspaceChangedFor(chat)
 	}
 	for _, chat := range []string{selected, cold, switched} {
-		store.SaveActiveRoot(chat, b.Root)
+		saveChatSelection(t, store, chat, b.Root)
 	}
 	check := func(chat, want string, changed bool) {
 		t.Helper()
@@ -528,7 +574,7 @@ func TestSessionStoreCachesAbsentButNotUnreadableSelection(t *testing.T) {
 		t.Fatal("missing session record should cache the default")
 	}
 	roots := ws.Roots()
-	store.SaveActiveRoot(broken, roots[1])
+	saveChatSelection(t, store, broken, roots[1])
 	_, file, _ := store.sessionPaths(broken)
 	if err := os.WriteFile(file, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
@@ -537,7 +583,7 @@ func TestSessionStoreCachesAbsentButNotUnreadableSelection(t *testing.T) {
 	if got := ws.ActiveRootFor(broken); got != roots[0] || ws.RefreshCachedChatRoot(broken) {
 		t.Fatalf("unreadable record was cached as a selection: root = %q", got)
 	}
-	store.SaveActiveRoot(broken, roots[1])
+	saveChatSelection(t, store, broken, roots[1])
 	store.TouchAndHydrate(broken, ws)
 	if got := ws.ActiveRootFor(broken); got != roots[1] {
 		t.Fatalf("root after record repair = %q, want %q", got, roots[1])
@@ -554,7 +600,7 @@ func TestSessionStoreRetriesMissingChatDirectory(t *testing.T) {
 	store := NewSessionStore(t.TempDir(), nil, nil)
 	const chat = "c_000000000001"
 	root := filepath.Join(ws.ActiveRoot(), "project")
-	store.SaveActiveRoot(chat, root)
+	saveChatSelection(t, store, chat, root)
 	store.TouchAndHydrate(chat, ws)
 	if got := ws.ActiveRootFor(chat); got != ws.ActiveRoot() || ws.RefreshCachedChatRoot(chat) {
 		t.Fatalf("missing directory was cached as a selection: root = %q", got)
@@ -581,7 +627,7 @@ func TestSessionStoreRehydratesAfterWorkspaceOnlyEviction(t *testing.T) {
 	if _, err := ws.SetActiveRootFor(t.Context(), chat, roots[1], false); err != nil {
 		t.Fatal(err)
 	}
-	store.SaveActiveRoot(chat, roots[1])
+	saveChatSelection(t, store, chat, roots[1])
 	ws.AckWorkspaceChangedFor(chat)
 	guard := store.GuardFor(chat)
 	for i := range workspace.MaxChatSessions {
@@ -639,7 +685,7 @@ func TestSessionStoreHighCapacityLRURehydration(t *testing.T) {
 	// Persist activeRoot=repoB for chat-0, then touch MaxInMemorySessions+10 other chats
 	// to evict chat-0 from the hot in-memory LRU, and verify chat-0 rehydrates from disk.
 	const targetChat = "c_000000000000"
-	rt.Sessions().SaveActiveRoot(targetChat, repoB)
+	saveChatSelection(t, rt.Sessions(), targetChat, repoB)
 	for i := 1; i <= MaxInMemorySessions+10; i++ {
 		cid := "c_" + strconv.Itoa(100000000000+i)
 		rt.Sessions().GuardFor(cid)

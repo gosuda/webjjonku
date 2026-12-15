@@ -179,6 +179,12 @@ func (m *Manager) SetActiveRoot(ctx context.Context, targetPath string, createWo
 	return m.SetActiveRootFor(ctx, chatctx.DefaultID, targetPath, createWorktree)
 }
 
+type rootSelection struct {
+	chatID string
+	source string
+	info   RootInfo
+}
+
 // SetActiveRootFor switches the active workspace root strictly for chatID (without
 // affecting other chats or the default root when chatID is explicit).
 func (m *Manager) SetActiveRootFor(ctx context.Context, chatID, targetPath string, createWorktree bool) (RootInfo, error) {
@@ -188,45 +194,86 @@ func (m *Manager) SetActiveRootFor(ctx context.Context, chatID, targetPath strin
 	if err := checkBasicPath(targetPath); err != nil {
 		return RootInfo{}, err
 	}
-	canon, creator, err := m.canonicalRoot(chatID, targetPath)
+	source, err := m.canonicalRoot(chatID, targetPath)
 	if err != nil {
 		return RootInfo{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return RootInfo{}, err
+	}
+	selection := rootSelection{chatID: chatID, source: source, info: RootInfo{Path: source, Worktree: createWorktree}}
+	var abort func() error
 	if createWorktree {
-		canon, err = m.createWorktreeRoot(ctx, canon, creator)
-		if err != nil {
-			return RootInfo{}, err
+		selection.info.Path, abort, err = m.createWorktreeRoot(ctx, source)
+	}
+	if err == nil {
+		err = m.publishRoot(ctx, selection)
+	}
+	if err != nil {
+		if abort != nil {
+			err = errors.Join(err, abort())
 		}
+		return RootInfo{}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return RootInfo{}, ErrClosed
-	}
-	if createWorktree {
-		if !m.hasRootLocked(canon) {
-			m.roots = append(m.roots, canon)
-		}
-	} else if _, _, allowed := m.matchAllowedRootLocked(canon); !allowed {
-		return RootInfo{}, fmt.Errorf("%q: %w", canon, ErrOutsideWorkspace)
-	}
-	if chatctx.IsExplicitID(chatID) {
-		m.switchChatRootLocked(chatID, canon)
-	} else if !samePath(m.activeRoot, canon, m.env.goos) {
-		m.activeRoot = canon
-		m.workspaceChanged = true
-	}
-	return RootInfo{Path: canon, Worktree: createWorktree}, nil
+	return selection.info, nil
 }
 
-func (m *Manager) canonicalRoot(chatID, targetPath string) (string, WorktreeCreator, error) {
+func (m *Manager) publishRoot(ctx context.Context, selection rootSelection) error {
+	publish := func(commit func() error) error {
+		if commit != nil {
+			canon, err := m.validateExistingDir(selection.info.Path)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrRootNotFound, err)
+			}
+			if !samePath(canon, selection.info.Path, m.env.goos) {
+				return fmt.Errorf("workspace %q changed during selection: %w", selection.info.Path, ErrRootNotFound)
+			}
+		}
+		return m.bindRoot(ctx, selection, commit)
+	}
+	if !chatctx.IsExplicitID(selection.chatID) || m.saveChatRoot == nil {
+		return publish(nil)
+	}
+	return m.saveChatRoot(ctx, selection.chatID, selection.info.Path, publish)
+}
+
+func (m *Manager) bindRoot(ctx context.Context, selection rootSelection, commit func() error) error {
+	chatID, source, info := selection.chatID, selection.source, selection.info
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.closed {
+		return ErrClosed
+	}
+	if _, _, allowed := m.matchAllowedRootLocked(source); !allowed {
+		return fmt.Errorf("%q: %w", source, ErrOutsideWorkspace)
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			return fmt.Errorf("commit active workspace %q: %w", info.Path, err)
+		}
+	}
+	if info.Worktree && !m.hasRootLocked(info.Path) {
+		m.roots = append(m.roots, info.Path)
+	}
+	if chatctx.IsExplicitID(chatID) {
+		m.switchChatRootLocked(chatID, info.Path)
+	} else if !samePath(m.activeRoot, info.Path, m.env.goos) {
+		m.activeRoot = info.Path
+		m.workspaceChanged = true
+	}
+	return nil
+}
+
+func (m *Manager) canonicalRoot(chatID, targetPath string) (string, error) {
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
-		return "", nil, ErrClosed
+		return "", ErrClosed
 	}
 	curActive := m.activeRootForLocked(chatID)
-	creator := m.worktreeCreator
 	m.mu.RUnlock()
 
 	candidate := targetPath
@@ -235,35 +282,33 @@ func (m *Manager) canonicalRoot(chatID, targetPath string) (string, WorktreeCrea
 	}
 	canon, err := m.validateExistingDir(candidate)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 
 	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if m.closed {
-		m.mu.RUnlock()
-		return "", nil, ErrClosed
+		return "", ErrClosed
 	}
-	_, _, allowed := m.matchAllowedRootLocked(canon)
-	m.mu.RUnlock()
-	if !allowed {
-		return "", nil, fmt.Errorf("%q: %w", canon, ErrOutsideWorkspace)
+	if _, _, allowed := m.matchAllowedRootLocked(canon); !allowed {
+		return "", fmt.Errorf("%q: %w", canon, ErrOutsideWorkspace)
 	}
-	return canon, creator, nil
+	return canon, nil
 }
 
-func (m *Manager) createWorktreeRoot(ctx context.Context, canon string, creator WorktreeCreator) (string, error) {
-	if creator == nil {
-		return "", errors.New("worktree creation is not configured")
+func (m *Manager) createWorktreeRoot(ctx context.Context, canon string) (string, func() error, error) {
+	if m.prepareWorktree == nil {
+		return "", nil, errors.New("worktree creation is not configured")
 	}
-	wtRaw, err := creator(ctx, canon)
+	wtRaw, abort, err := m.prepareWorktree(ctx, canon)
 	if err != nil {
-		return "", fmt.Errorf("create worktree for %q: %w", canon, err)
+		return "", abort, fmt.Errorf("create worktree for %q: %w", canon, err)
 	}
 	wtCanon, err := m.validateExistingDir(wtRaw)
 	if err != nil {
-		return "", fmt.Errorf("validate worktree %q: %w", wtRaw, err)
+		return "", abort, fmt.Errorf("validate worktree %q: %w", wtRaw, err)
 	}
-	return wtCanon, nil
+	return wtCanon, abort, nil
 }
 
 // WorkspaceChanged reports whether the default active workspace root has changed since the last ack.

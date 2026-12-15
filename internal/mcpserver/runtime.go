@@ -213,11 +213,15 @@ func runtimeDefaults(opts RuntimeOptions) (string, zerolog.Logger, func() time.T
 }
 
 func initWorkspaceManagers(p *runtimeInit, ctx context.Context) error {
+	p.guard = loopguard.NewGuard()
+	p.sessions = NewSessionStore(p.configDir, p.guard, p.now)
+	p.sessions.logger = p.logger
 	wsMgr, err := workspace.NewManager(
 		p.cfg.Roots,
 		p.cfg.ActiveRoot,
 		workspace.WithConfigDir(p.configDir),
-		workspace.WithWorktreeCreator(gitops.DetachedWorktreeCreator),
+		workspace.WithWorktreePreparer(gitops.NewWorktreePreparer("")),
+		workspace.WithChatRootSaver(p.sessions.SaveActiveRoot),
 	)
 	if err != nil {
 		return fmt.Errorf("create workspace manager: %w", err)
@@ -266,8 +270,6 @@ func initSingletonManagers(p *runtimeInit) error {
 		WorkspaceRoot: p.activeRoot,
 		ConfigDir:     p.configDir,
 	})
-	p.guard = loopguard.NewGuard()
-	p.sessions = NewSessionStore(p.configDir, p.guard, p.now)
 	p.vault = secretshield.NewVault()
 	auditLogger, err := audit.NewLogger(p.configDir)
 	if err != nil {
@@ -613,20 +615,6 @@ func (r *Runtime) OnWorkspaceSwitch(ctx context.Context, newRoot string) {
 	}
 }
 
-// OnChatWorkspaceSwitch persists an explicit chat's active root and ensures its
-// git checkpoint baseline exists without mutating global default workspace state.
-func (r *Runtime) OnChatWorkspaceSwitch(ctx context.Context, chatID, newRoot string) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if r.sessions != nil {
-		r.sessions.SaveActiveRoot(chatID, newRoot)
-	}
-	if r.checkpoints != nil && newRoot != "" {
-		_ = r.checkpoints.EnsureProjectOpen(ctx, newRoot)
-	}
-}
-
 func (r *Runtime) Server() *mcp.Server {
 	return r.server.Load()
 }
@@ -641,26 +629,25 @@ func (r *Runtime) RebuildServer() (*mcp.Server, error) {
 	r.mu.RUnlock()
 
 	deps := &tools.Deps{
-		Config:                r.Config,
-		Workspace:             r.workspace,
-		Edits:                 r.edits,
-		Search:                r.Search,
-		LSP:                   r.lspPool,
-		Exec:                  r.execMgr,
-		Checkpoints:           r.checkpoints,
-		Memory:                r.memoryStore,
-		Skills:                r.skillsReg,
-		Artifacts:             r.Artifacts,
-		Guard:                 r.guard,
-		GuardFor:              r.GuardFor,
-		InvalidateReadCache:   r.sessions.InvalidatePathAll,
-		Vault:                 r.vault,
-		SnapCompact:           r.snapCompactEngine,
-		SnapDir:               r.SnapDir,
-		OnWorkspaceSwitch:     r.OnWorkspaceSwitch,
-		OnChatWorkspaceSwitch: r.OnChatWorkspaceSwitch,
-		DeferLSPToMiddleware:  true,
-		Now:                   r.now,
+		Config:               r.Config,
+		Workspace:            r.workspace,
+		Edits:                r.edits,
+		Search:               r.Search,
+		LSP:                  r.lspPool,
+		Exec:                 r.execMgr,
+		Checkpoints:          r.checkpoints,
+		Memory:               r.memoryStore,
+		Skills:               r.skillsReg,
+		Artifacts:            r.Artifacts,
+		Guard:                r.guard,
+		GuardFor:             r.GuardFor,
+		InvalidateReadCache:  r.sessions.InvalidatePathAll,
+		Vault:                r.vault,
+		SnapCompact:          r.snapCompactEngine,
+		SnapDir:              r.SnapDir,
+		OnWorkspaceSwitch:    r.OnWorkspaceSwitch,
+		DeferLSPToMiddleware: true,
+		Now:                  r.now,
 	}
 
 	toolDefs := tools.All(deps)

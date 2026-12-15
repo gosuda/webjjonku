@@ -244,11 +244,7 @@ func setProjectRoot(deps *Deps, ctx context.Context, rawArgs json.RawMessage) To
 	if deps.Checkpoints != nil {
 		_ = deps.Checkpoints.EnsureProjectOpen(ctx, info.Path)
 	}
-	if chatctx.IsExplicitID(chatID) {
-		if deps.OnChatWorkspaceSwitch != nil {
-			deps.OnChatWorkspaceSwitch(ctx, chatID, info.Path)
-		}
-	} else if deps.OnWorkspaceSwitch != nil {
+	if !chatctx.IsExplicitID(chatID) && deps.OnWorkspaceSwitch != nil {
 		deps.OnWorkspaceSwitch(ctx, info.Path)
 	}
 	return ToolOutcome{
