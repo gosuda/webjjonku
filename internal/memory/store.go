@@ -72,7 +72,7 @@ type ChatPlanData struct {
 	WorkspaceRoot   string     `json:"workspaceRoot"`
 	Plan            []PlanStep `json:"plan"`
 	PlanExplanation string     `json:"planExplanation,omitempty"`
-	UpdatedAt       time.Time  `json:"updatedAt,omitempty"`
+	UpdatedAt       time.Time  `json:"updatedAt"`
 }
 
 // MemoryData holds the persisted plan and working memory notes for a workspace.
@@ -81,7 +81,7 @@ type MemoryData struct {
 	Plan            []PlanStep        `json:"plan"`
 	PlanExplanation string            `json:"planExplanation,omitempty"`
 	Notes           map[string]string `json:"notes"`
-	UpdatedAt       time.Time         `json:"updatedAt,omitempty"`
+	UpdatedAt       time.Time         `json:"updatedAt"`
 }
 
 // Store persists workspace plans and working memory notes under configDir
@@ -514,7 +514,7 @@ func (s *Store) withLock(workspaceRoot string, createDir bool, fn func(memPath, 
 
 	fl := flock.New(lockPath)
 	if err := fl.Lock(); err != nil {
-		return fmt.Errorf("acquire memory lock %s: %v", lockPath, err)
+		return fmt.Errorf("acquire memory lock %s: %w", lockPath, err)
 	}
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(lockPath, 0o600)
@@ -523,7 +523,7 @@ func (s *Store) withLock(workspaceRoot string, createDir bool, fn func(memPath, 
 	fnErr := fn(memPath, canonical)
 	unlockErr := fl.Unlock()
 	if unlockErr != nil {
-		unlockErr = fmt.Errorf("release memory lock %s: %v", lockPath, unlockErr)
+		unlockErr = fmt.Errorf("release memory lock %s: %w", lockPath, unlockErr)
 	}
 	return errors.Join(fnErr, unlockErr)
 }
@@ -561,7 +561,7 @@ func (s *Store) withChatPlanLock(workspaceRoot, chatID string, createDir bool, f
 
 	fl := flock.New(lockPath)
 	if err := fl.Lock(); err != nil {
-		return fmt.Errorf("acquire chat plan lock %s: %v", lockPath, err)
+		return fmt.Errorf("acquire chat plan lock %s: %w", lockPath, err)
 	}
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(lockPath, 0o600)
@@ -570,7 +570,7 @@ func (s *Store) withChatPlanLock(workspaceRoot, chatID string, createDir bool, f
 	fnErr := fn(planPath, canonical)
 	unlockErr := fl.Unlock()
 	if unlockErr != nil {
-		unlockErr = fmt.Errorf("release chat plan lock %s: %v", lockPath, unlockErr)
+		unlockErr = fmt.Errorf("release chat plan lock %s: %w", lockPath, unlockErr)
 	}
 	return errors.Join(fnErr, unlockErr)
 }

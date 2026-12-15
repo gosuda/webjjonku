@@ -49,59 +49,72 @@ func TestExternalPathIsolationAndSlugDerivation(t *testing.T) {
 		"fallback": {ws: wsFallback, memPath: pathFallback, wantSlug: "project"},
 		"long":     {ws: wsLong, memPath: pathLong},
 	} {
-		relToConfig, err := filepath.Rel(configDir, tc.memPath)
-		if err != nil || strings.HasPrefix(relToConfig, "..") {
-			t.Fatalf("%s: MemoryPath %q is not inside configDir %q", name, tc.memPath, configDir)
-		}
-		relToWS, err := filepath.Rel(tc.ws, tc.memPath)
-		if err == nil && !strings.HasPrefix(relToWS, "..") {
-			t.Fatalf("%s: MemoryPath %q leaked inside workspace %q", name, tc.memPath, tc.ws)
-		}
-		if filepath.Base(tc.memPath) != "memory.json" {
-			t.Fatalf("%s: expected basename memory.json, got %q", name, filepath.Base(tc.memPath))
-		}
-		projDir := filepath.Base(filepath.Dir(tc.memPath))
-		if !projectDirPattern.MatchString(projDir) {
-			t.Fatalf("%s: project dir %q does not match <slug>-<sha256_12>", name, projDir)
-		}
-		if filepath.Base(filepath.Dir(filepath.Dir(tc.memPath))) != "projects" {
-			t.Fatalf("%s: expected parent dir 'projects', got %q", name, tc.memPath)
-		}
-		if tc.wantSlug != "" && !strings.HasPrefix(projDir, tc.wantSlug+"-") {
-			t.Fatalf("%s: expected slug prefix %q, got %q", name, tc.wantSlug+"-", projDir)
-		}
+		checkMemoryPathCase(t, pathCase{name: name, configDir: configDir, ws: tc.ws, memPath: tc.memPath, wantSlug: tc.wantSlug})
 	}
 
 	if pathA == pathB {
 		t.Fatalf("distinct workspaces with same basename collided at %q", pathA)
 	}
 
-	// Saving a note in wsA must not create any file inside wsA.
-	if err := os.MkdirAll(wsA, 0o700); err != nil {
-		t.Fatalf("mkdir wsA: %v", err)
+	checkWorkspaceUntouched(t, store, wsA, pathA)
+}
+
+type pathCase struct{ name, configDir, ws, memPath, wantSlug string }
+
+func checkMemoryPathCase(t *testing.T, tc pathCase) {
+	t.Helper()
+	name, configDir, ws, memPath, wantSlug := tc.name, tc.configDir, tc.ws, tc.memPath, tc.wantSlug
+	relToConfig, err := filepath.Rel(configDir, memPath)
+	if err != nil || strings.HasPrefix(relToConfig, "..") {
+		t.Fatalf("%s: MemoryPath %q is not inside configDir %q", name, memPath, configDir)
 	}
-	if err := store.Remember(wsA, "arch", "pure-go"); err != nil {
+	relToWS, err := filepath.Rel(ws, memPath)
+	if err == nil && !strings.HasPrefix(relToWS, "..") {
+		t.Fatalf("%s: MemoryPath %q leaked inside workspace %q", name, memPath, ws)
+	}
+	if filepath.Base(memPath) != "memory.json" {
+		t.Fatalf("%s: expected basename memory.json, got %q", name, filepath.Base(memPath))
+	}
+	projDir := filepath.Base(filepath.Dir(memPath))
+	if !projectDirPattern.MatchString(projDir) {
+		t.Fatalf("%s: project dir %q does not match <slug>-<sha256_12>", name, projDir)
+	}
+	if filepath.Base(filepath.Dir(filepath.Dir(memPath))) != "projects" {
+		t.Fatalf("%s: expected parent dir 'projects', got %q", name, memPath)
+	}
+	if wantSlug != "" && !strings.HasPrefix(projDir, wantSlug+"-") {
+		t.Fatalf("%s: expected slug prefix %q, got %q", name, wantSlug+"-", projDir)
+	}
+}
+
+func checkWorkspaceUntouched(t *testing.T, store *Store, ws, memPath string) {
+	t.Helper()
+	// Saving a note in ws must not create any file inside ws.
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	if err := store.Remember(ws, "arch", "pure-go"); err != nil {
 		t.Fatalf("Remember failed: %v", err)
 	}
-	entries, err := os.ReadDir(wsA)
+	entries, err := os.ReadDir(ws)
 	if err != nil {
-		t.Fatalf("readdir wsA: %v", err)
+		t.Fatalf("readdir ws: %v", err)
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected workspace root to stay untouched, found %d entries", len(entries))
 	}
-	if _, err := os.Stat(pathA); err != nil {
-		t.Fatalf("expected memory.json at %q: %v", pathA, err)
+	if _, err := os.Stat(memPath); err != nil {
+		t.Fatalf("expected memory.json at %q: %v", memPath, err)
 	}
 	if runtime.GOOS != "windows" {
-		info, err := os.Stat(pathA)
+		info, err := os.Stat(memPath)
 		if err != nil {
 			t.Fatalf("stat memory.json: %v", err)
 		}
 		if perm := info.Mode().Perm(); perm != 0o600 {
 			t.Fatalf("expected memory.json mode 0600, got %#o", perm)
 		}
-		dirInfo, err := os.Stat(filepath.Dir(pathA))
+		dirInfo, err := os.Stat(filepath.Dir(memPath))
 		if err != nil {
 			t.Fatalf("stat project dir: %v", err)
 		}
@@ -123,6 +136,25 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 	ws := t.TempDir()
 	store := NewStore(configDir)
 
+	checkInitialLoad(t, store, ws)
+
+	checkEmptyNotes(t, store, ws)
+
+	checkMissingNotes(t, store, ws)
+
+	seedZetaNote(t, store, ws)
+
+	seedRecallNotes(t, store, ws)
+	checkRecallSorted(t, store, ws)
+
+	checkForgetNotes(t, store, ws)
+
+	checkNotesBudget(t, store, ws)
+	checkUTF8Budget(t, store, ws)
+}
+
+func checkInitialLoad(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Load on fresh workspace returns initialized empty state.
 	initial, err := store.Load(ws)
 	if err != nil {
@@ -134,7 +166,10 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 	if len(initial.Notes) != 0 || len(initial.Plan) != 0 {
 		t.Fatalf("expected empty initial state, got notes=%d plan=%d", len(initial.Notes), len(initial.Plan))
 	}
+}
 
+func checkEmptyNotes(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Empty key/value rejections.
 	for _, tc := range []struct {
 		name string
@@ -150,7 +185,10 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 			t.Fatalf("%s: expected ErrInvalidNote, got %v", tc.name, err)
 		}
 	}
+}
 
+func checkMissingNotes(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Update and Forget on absent key must fail with ErrNoteNotFound.
 	if err := store.UpdateNote(ws, "missing", "v"); !errors.Is(err, ErrNoteNotFound) {
 		t.Fatalf("UpdateNote missing key: expected ErrNoteNotFound, got %v", err)
@@ -158,7 +196,10 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 	if err := store.ForgetNote(ws, "missing"); !errors.Is(err, ErrNoteNotFound) {
 		t.Fatalf("ForgetNote missing key: expected ErrNoteNotFound, got %v", err)
 	}
+}
 
+func seedZetaNote(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Remember creates note; duplicate key rejected without mutating stored value.
 	if err := store.Remember(ws, "zeta", "first"); err != nil {
 		t.Fatalf("Remember zeta: %v", err)
@@ -173,7 +214,10 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 	if data.Notes["zeta"] != "first" {
 		t.Fatalf("duplicate Remember mutated note: got %q, want %q", data.Notes["zeta"], "first")
 	}
+}
 
+func seedRecallNotes(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// UpdateNote replaces existing value.
 	if err := store.UpdateNote(ws, "zeta", "updated"); err != nil {
 		t.Fatalf("UpdateNote zeta: %v", err)
@@ -181,7 +225,10 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 	if err := store.Remember(ws, "alpha", "value-a"); err != nil {
 		t.Fatalf("Remember alpha: %v", err)
 	}
+}
 
+func checkRecallSorted(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Recall renders notes sorted alphabetically and includes handover disclaimer.
 	rendered, recalled, err := store.Recall(ws)
 	if err != nil {
@@ -201,7 +248,10 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 	if strings.Contains(rendered, "\u2014") {
 		t.Fatalf("Recall contains forbidden em-dash:\n%s", rendered)
 	}
+}
 
+func checkForgetNotes(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// ForgetNote removes existing key; second Forget fails with ErrNoteNotFound.
 	if err := store.ForgetNote(ws, "alpha"); err != nil {
 		t.Fatalf("ForgetNote alpha: %v", err)
@@ -212,7 +262,10 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 	if err := store.ForgetNote(ws, "zeta"); err != nil {
 		t.Fatalf("ForgetNote zeta: %v", err)
 	}
+}
 
+func checkNotesBudget(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Exact 16 KiB boundary test: 16384 bytes succeeds, 16385 bytes fails.
 	key := "k"
 	exactVal := strings.Repeat("x", MaxNotesBytes-len(key))
@@ -220,7 +273,7 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 		t.Fatalf("Remember at exact 16 KiB boundary failed: %v", err)
 	}
 	// Adding even 1 more byte via Remember must fail with ErrNotesBudgetExceeded and show byte counts.
-	err = store.Remember(ws, "a", "b")
+	err := store.Remember(ws, "a", "b")
 	if !errors.Is(err, ErrNotesBudgetExceeded) {
 		t.Fatalf("Remember over 16 KiB: expected ErrNotesBudgetExceeded, got %v", err)
 	}
@@ -245,8 +298,13 @@ func TestNotesCRUDAndBudgetBoundaries(t *testing.T) {
 	if err := store.UpdateNote(ws, key, "small"); err != nil {
 		t.Fatalf("UpdateNote shrinking at full budget failed: %v", err)
 	}
+}
+
+func checkUTF8Budget(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Multi-byte UTF-8 runes are counted by UTF-8 byte length, not rune count.
 	// Each Hangul syllable is 3 UTF-8 bytes; 5460 * 3 = 16380 bytes.
+	key := "k"
 	if err := store.ForgetNote(ws, key); err != nil {
 		t.Fatalf("ForgetNote key: %v", err)
 	}
@@ -285,6 +343,18 @@ func TestUpdatePlanInvariantsAndHasIncompletePlan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdatePlan valid: %v", err)
 	}
+	checkRenderedPlan(t, rendered)
+	if !store.HasIncompletePlan(ws) {
+		t.Fatalf("HasIncompletePlan must be true with pending/in_progress steps")
+	}
+
+	checkRejectedPlans(t, store, ws)
+
+	checkAllDonePlan(t, store, ws)
+}
+
+func checkRenderedPlan(t *testing.T, rendered string) {
+	t.Helper()
 	for _, want := range []string{
 		"Core milestone progress",
 		"[x] Audit spec",
@@ -299,10 +369,10 @@ func TestUpdatePlanInvariantsAndHasIncompletePlan(t *testing.T) {
 	if strings.Contains(rendered, "\u2014") {
 		t.Fatalf("rendered plan contains em-dash:\n%s", rendered)
 	}
-	if !store.HasIncompletePlan(ws) {
-		t.Fatalf("HasIncompletePlan must be true with pending/in_progress steps")
-	}
+}
 
+func checkRejectedPlans(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Rejections must leave previous valid plan and notes intact.
 	invalidCases := []struct {
 		name    string
@@ -348,7 +418,10 @@ func TestUpdatePlanInvariantsAndHasIncompletePlan(t *testing.T) {
 	if data.Notes["keep"] != "note-preserved" {
 		t.Fatalf("UpdatePlan clobbered saved notes: %+v", data.Notes)
 	}
+}
 
+func checkAllDonePlan(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Completing all steps transitions HasIncompletePlan to false.
 	allDone := []PlanStep{
 		{Step: "Audit spec", Status: StatusCompleted},
@@ -448,6 +521,17 @@ func TestBuildSessionHandoffSixSectionsAndAtomicPersistence(t *testing.T) {
 		t.Fatalf("unexpected FilePath: got %q, want %q", res1.FilePath, wantAbs)
 	}
 
+	checkHandoffSections(t, res1)
+
+	checkHandoffMarkdown(t, res1)
+
+	checkHandoffFile(t, res1)
+
+	checkSecondHandoff(t, store, req, res1)
+}
+
+func checkHandoffSections(t *testing.T, res HandoffResult) {
+	t.Helper()
 	// Verify exact 6 top-level section headings appear in strict order.
 	sections := []string{
 		"## Goal",
@@ -459,13 +543,16 @@ func TestBuildSessionHandoffSixSectionsAndAtomicPersistence(t *testing.T) {
 	}
 	lastIdx := -1
 	for _, sec := range sections {
-		idx := strings.Index(res1.Markdown, sec)
+		idx := strings.Index(res.Markdown, sec)
 		if idx <= lastIdx {
-			t.Fatalf("section %q missing or out of order in markdown:\n%s", sec, res1.Markdown)
+			t.Fatalf("section %q missing or out of order in markdown:\n%s", sec, res.Markdown)
 		}
 		lastIdx = idx
 	}
+}
 
+func checkHandoffMarkdown(t *testing.T, res HandoffResult) {
+	t.Helper()
 	// Verify Progress subheadings and plan items.
 	for _, want := range []string{
 		"### Done",
@@ -489,44 +576,47 @@ func TestBuildSessionHandoffSixSectionsAndAtomicPersistence(t *testing.T) {
 		"18432 bytes",
 		"Connect internal/memory into M5 MCP tool handlers",
 	} {
-		if !strings.Contains(res1.Markdown, want) {
-			t.Fatalf("handoff markdown missing %q:\n%s", want, res1.Markdown)
+		if !strings.Contains(res.Markdown, want) {
+			t.Fatalf("handoff markdown missing %q:\n%s", want, res.Markdown)
 		}
 	}
 
 	// Saved notes inside handoff must be alphabetically sorted.
-	if strings.Index(res1.Markdown, "- auth: pkce-s256") >= strings.Index(res1.Markdown, "- db: sqlite-wal") {
-		t.Fatalf("notes inside handoff not sorted alphabetically:\n%s", res1.Markdown)
+	if strings.Index(res.Markdown, "- auth: pkce-s256") >= strings.Index(res.Markdown, "- db: sqlite-wal") {
+		t.Fatalf("notes inside handoff not sorted alphabetically:\n%s", res.Markdown)
 	}
 
 	// Strictly zero em-dashes in Markdown and ResumePrompt.
-	if strings.Contains(res1.Markdown, "\u2014") {
+	if strings.Contains(res.Markdown, "\u2014") {
 		t.Fatalf("handoff Markdown contains em-dash")
 	}
-	if strings.Contains(res1.ResumePrompt, "\u2014") {
+	if strings.Contains(res.ResumePrompt, "\u2014") {
 		t.Fatalf("handoff ResumePrompt contains em-dash")
 	}
-	if !strings.Contains(res1.ResumePrompt, res1.RelPath) {
-		t.Fatalf("ResumePrompt must reference %q, got:\n%s", res1.RelPath, res1.ResumePrompt)
+	if !strings.Contains(res.ResumePrompt, res.RelPath) {
+		t.Fatalf("ResumePrompt must reference %q, got:\n%s", res.RelPath, res.ResumePrompt)
 	}
+}
 
+func checkHandoffFile(t *testing.T, res HandoffResult) {
+	t.Helper()
 	// Verify disk content and permissions.
-	onDisk, err := os.ReadFile(res1.FilePath)
+	onDisk, err := os.ReadFile(res.FilePath)
 	if err != nil {
 		t.Fatalf("read saved handoff: %v", err)
 	}
-	if string(onDisk) != res1.Markdown {
+	if string(onDisk) != res.Markdown {
 		t.Fatalf("saved file contents differ from returned Markdown")
 	}
 	if runtime.GOOS != "windows" {
-		info, err := os.Stat(res1.FilePath)
+		info, err := os.Stat(res.FilePath)
 		if err != nil {
 			t.Fatalf("stat handoff file: %v", err)
 		}
 		if perm := info.Mode().Perm(); perm != 0o600 {
 			t.Fatalf("expected handoff file mode 0600, got %#o", perm)
 		}
-		dirInfo, err := os.Stat(filepath.Dir(res1.FilePath))
+		dirInfo, err := os.Stat(filepath.Dir(res.FilePath))
 		if err != nil {
 			t.Fatalf("stat handoffs dir: %v", err)
 		}
@@ -534,7 +624,10 @@ func TestBuildSessionHandoffSixSectionsAndAtomicPersistence(t *testing.T) {
 			t.Fatalf("expected handoffs dir mode 0700, got %#o", perm)
 		}
 	}
+}
 
+func checkSecondHandoff(t *testing.T, store *Store, req HandoffRequest, res1 HandoffResult) {
+	t.Helper()
 	// Second handoff at the exact same timestamp must pick a unique suffix without overwriting #1.
 	req2 := req
 	req2.Goal = "Second handoff in same second"
@@ -646,6 +739,21 @@ func TestEdgeCasesErrorGuardsCorruptJSONAndMinimalHandoff(t *testing.T) {
 	// all 6 sections with zero em-dashes.
 	// Fault detected: nil pointer dereference, silent clobber of corrupt JSON, or
 	// missing sections when optional handoff fields are empty.
+	checkNilStore(t)
+
+	configDir := t.TempDir()
+	ws := t.TempDir()
+	store := NewStore(configDir)
+
+	checkGuardInputs(t, store, ws)
+
+	checkMinimalHandoff(t, store, ws)
+
+	checkCorruptJSON(t, store, ws)
+}
+
+func checkNilStore(t *testing.T) {
+	t.Helper()
 	var nilStore *Store
 	if got := nilStore.MemoryPath("/tmp/ws"); got != "" {
 		t.Fatalf("nil Store.MemoryPath expected empty, got %q", got)
@@ -661,11 +769,10 @@ func TestEdgeCasesErrorGuardsCorruptJSONAndMinimalHandoff(t *testing.T) {
 	if _, err := emptyStore.Load("/tmp/ws"); !errors.Is(err, ErrEmptyConfigDir) {
 		t.Fatalf("empty configDir Load expected ErrEmptyConfigDir, got %v", err)
 	}
+}
 
-	configDir := t.TempDir()
-	ws := t.TempDir()
-	store := NewStore(configDir)
-
+func checkGuardInputs(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	if _, err := store.Load("   "); !errors.Is(err, ErrEmptyWorkspace) {
 		t.Fatalf("empty workspace Load expected ErrEmptyWorkspace, got %v", err)
 	}
@@ -681,7 +788,10 @@ func TestEdgeCasesErrorGuardsCorruptJSONAndMinimalHandoff(t *testing.T) {
 	if emptyRecall == "" || strings.Contains(emptyRecall, "\u2014") {
 		t.Fatalf("unexpected empty Recall output: %q", emptyRecall)
 	}
+}
 
+func checkMinimalHandoff(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Minimal BuildSessionHandoff with no plan, no notes, and no optional context still emits all 6 sections.
 	minRes, err := store.BuildSessionHandoff(HandoffRequest{
 		WorkspaceRoot: ws,
@@ -708,7 +818,10 @@ func TestEdgeCasesErrorGuardsCorruptJSONAndMinimalHandoff(t *testing.T) {
 	if strings.Contains(minRes.Markdown, "\u2014") || strings.Contains(minRes.ResumePrompt, "\u2014") {
 		t.Fatalf("minimal handoff contains forbidden em-dash")
 	}
+}
 
+func checkCorruptJSON(t *testing.T, store *Store, ws string) {
+	t.Helper()
 	// Corrupt memory.json must return an error on Load and Remember rather than wiping the file.
 	memPath := store.MemoryPath(ws)
 	if err := os.MkdirAll(filepath.Dir(memPath), 0o700); err != nil {
