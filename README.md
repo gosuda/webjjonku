@@ -1,204 +1,149 @@
-# webjjonku
+# WebJjonku
 
-Local Web MCP server in pure Go that attaches your working directories to Gemini Web, ChatGPT Web, and HTTP MCP clients over one persistent endpoint.
+Connect several local repositories to one Model Context Protocol (MCP) endpoint.
 
-`webjjonku` runs one background Hub per profile (`work`, `personal`, or `default`). Register the endpoint once. In each terminal, attach the current directory and its shell environment to the same Hub.
+Register the local server (the Hub) once in your HTTP MCP client. Run `webjjonku up` in each project. The client can then read `api/README.md` and `web/README.md` through the same endpoint.
 
-- **One endpoint, multiple repos**: Run `webjjonku up` in any terminal to attach a directory with its live shell environment (`direnv`, `mise`, `GH_CONFIG_DIR`, `AWS_PROFILE`). Press `Ctrl-C` to detach that folder.
-- **Profile isolation**: Separate profiles keep ports, URL prefixes, auth keys, memory notes, audit logs, and allowed Git commit emails separate for work and personal profiles.
-- **Three ways to expose HTTPS**: Connect through a zero-server Portal tunnel (`--tunnel portal`), a self-hosted WebSocket+Yamux relay (`webjjonku relay`), or an existing reverse proxy (Caddy, Nginx, Tailscale Serve).
-- **Single pure-Go binary**: Built with `CGO_ENABLED=0` and zero browser automation. Ships 32 native coding tools with atomic multi-file patching, inline LSP diagnostics, secret redaction, and Git diff checkpoints.
+- **Workspaces:** Each attached directory has an alias and a snapshot of its terminal's environment. Detach one directory without disconnecting the others.
+- **Profiles:** Run separate Hubs for work and personal projects, each with its own settings, access keys, and Git email rules.
+- **Tools:** The [32 built-in tools](docs/en/tools-and-hashline.md) cover files, search, edits, shell commands, Git, and project context.
+
+Run this in a project directory after installation. The example shows only the first two output lines:
 
 ```bash
-# Terminal 1: attach backend/ under the "work" profile
-cd ~/work/backend && WEBJJONKU_RELAY_TOKEN="your-shared-secret" webjjonku up --profile work --relay https://relay.example.com/jjonku
+webjjonku up --profile work --name api --port 0 --read-only --no-shell --no-push
 # webjjonku attached!
 #   - Profile:     work (flag)
-#   - Workspace:   [backend] /Users/you/work/backend
-#   - Relay:       https://relay.example.com/jjonku
-#   - Magic Link:  https://relay.example.com/jjonku/work/m/wjm_.../mcp
-#   - MCP URL:     https://relay.example.com/jjonku/work/mcp
-
-# Terminal 2: attach frontend/ to the same Hub without changing your MCP URL
-cd ~/work/frontend && webjjonku up --profile work
+# Press Ctrl+C here to detach this directory.
 ```
+
+[Install](#install) · [Quick start](#quick-start) · [Features](#features) · [Usage](#usage) · [Commands and options](#commands-and-options) · [Configuration](#configuration) · [Guides](#guides) · [Development](#development) · [License](#license)
 
 ## Install
 
-Requires Go 1.27+ when building from source:
+[GitHub Releases](https://github.com/gosuda/webjjonku/releases) provides Linux, macOS, and Windows archives with SHA-256 checksums and build attestations. Extract the archive for your system and put the executable on your `PATH`.
+
+For a source build, install Git and Go 1.27.5 or newer. Open Bash in the [source checkout](https://github.com/gosuda/webjjonku) beside `go.mod`:
 
 ```bash
-CGO_ENABLED=0 go install gosuda.org/webjjonku/cmd/webjjonku@latest
+mkdir -p "$HOME/.local/bin"
+CGO_ENABLED=0 go build -o "$HOME/.local/bin/webjjonku" ./cmd/webjjonku
+export PATH="$HOME/.local/bin:$PATH"
+webjjonku --version
 ```
 
-Or build from a local checkout:
-
-```bash
-git clone https://github.com/gosuda/webjjonku.git
-cd webjjonku
-CGO_ENABLED=0 go build -o webjjonku ./cmd/webjjonku
-```
-
-Prebuilt binaries for Linux, macOS, and Windows are on GitHub Releases with SHA-256 checksums and SLSA provenance attestations.
+Use the same `PATH` in each new terminal. Git is required for repository operations. Search uses ripgrep (`rg`) when available and falls back to Go. Install a language server for the languages you want to navigate.
 
 ## Quick start
 
-1. Attach a project directory:
-
-   ```bash
-   cd /path/to/your-project
-   webjjonku up
-   ```
-
-   This attaches to the running profile Hub, or starts it in the background. A new Hub listens on loopback on its saved port (default `3847`). To let the OS pick a free port, run `webjjonku up --port=0`, then run `webjjonku status` for the address.
-
-2. Open a second terminal in another repository and run `webjjonku up` again. Both folders are served under the same endpoint through their directory aliases (for example `backend/main.go` and `frontend/src/app.ts`). Closing a terminal detaches only that folder. Closing the last terminal stops the Hub after a short idle grace period, unless `--keep-hub` is set.
-
-3. To connect from Gemini Web or ChatGPT Web, expose the Hub over HTTPS using one of the three options below.
-
-## Exposing over HTTPS
-
-1. **Portal (zero-server setup)**:
-
-   ```bash
-   webjjonku config tunnel portal
-   webjjonku up
-   ```
-
-   Portal provisions a dedicated HTTPS origin per profile using Local TLS and serves OAuth 2.1 and Bearer auth at `/mcp` (Magic Link is disabled in Portal mode). It picks a relay automatically, keeps the same relay across restarts for a stable hostname, and fails over if the relay drops.
-
-2. **Self-hosted relay (recommended for your own domain)**:
-
-   Run `webjjonku relay` (or [Dockerfile.relay](Dockerfile.relay)) behind HTTPS on a public host. Then save the relay URL once per profile:
-
-   ```bash
-   # On your public server (behind Caddy, Nginx, Fly.io, Cloud Run, etc.)
-   WEBJJONKU_RELAY_TOKEN="your-shared-secret" webjjonku relay --listen :8080 --base-path /jjonku
-
-   # On your local machine (saved to profile config)
-   webjjonku --profile work config relay https://relay.example.com/jjonku "your-shared-secret"
-   webjjonku --profile work up
-   ```
-
-   `webjjonku up` prints two endpoints:
-   - **Magic Link URL** (`.../m/wjm_.../mcp`): paste into Gemini Web or ChatGPT Web Custom MCP Connector with No Auth.
-   - **MCP URL** (`.../mcp`): use with OAuth 2.1 (enter the printed approval key on the consent page) or `Authorization: Bearer wjb_...`.
-
-   Keep the Magic Link, Bearer key, OAuth approval key, and relay token private. Redact these items before sharing terminal or JSON output. The plain MCP URL contains no key.
-
-3. **Existing reverse proxy (Caddy, Nginx, or Tailscale Serve)**:
-
-   Forward `/jjonku/work/*` to the Hub (by default `http://127.0.0.1:3847`) and save the public URL. Enable `--trust-proxy` only if all traffic passes through a trusted proxy. That proxy must strip or overwrite client-supplied forwarding headers.
-
-   ```bash
-   webjjonku --profile work config set-base-path /jjonku
-   webjjonku --profile work config set-public-url https://my.domain/jjonku/work
-   ```
-
-## Work and personal profiles
-
-Put a `.webjjonku-profile` file in a parent directory. Repositories below it use that profile unless you override it:
+Start a local Hub in the directory you want to share. This example uses a free port and disables writes, shell commands, and Git pushes. If `demo` is already running, replace `demo` in every command below with the same unused profile name.
 
 ```bash
-echo work > ~/work/.webjjonku-profile
-webjjonku --profile work config allowed-emails "alice@company.com,*@company.com"
-webjjonku --profile personal config allowed-emails "alice@gmail.com"
+webjjonku up --profile demo --name api --port 0 --read-only --no-shell --no-push
 ```
 
-Profiles resolve in order: `--profile` flag, `WEBJJONKU_PROFILE`, nearest ancestor `.webjjonku-profile`, and finally `default`. Any `git_commit` with an effective Git email outside `git.allowedGitEmails` is rejected before committing.
+Leave that terminal open. In a second terminal, check the same profile:
 
-## Built-in tools
+```bash
+webjjonku status --profile demo
+```
 
-`webjjonku` exposes 32 coding tools over MCP with workspace confinement (`*os.Root`), reversible secret redaction, line-hash atomic patching, inline LSP diagnostics, and live terminal logs in every `webjjonku up` tab. See [Tools and Hashline v2](docs/en/tools-and-hashline.md) for the full wire contract.
+Check for `Status:     running` and `[api]` under `Mounts (1)`. Connect a local MCP client using the printed MCP URL with OAuth or Bearer authentication, or use the Magic Link with no separate authentication. Call `list_projects` to check the connection.
 
-<details>
-<summary>All 32 tools across 8 groups</summary>
+**Keep connection details private.** The Magic Link contains a key. The banner, `status`, and JSON output can include credentials. Do not paste them into a chat, issue, or screenshot.
 
-| Group | Count | Tools |
-|-------|-------|-------|
-| Workspace and context | 5 | `get_agent_brief`, `list_projects`, `set_project_root`, `get_environment`, `get_project_doc` |
-| Filesystem, edit, and search | 8 | `read_file`, `batch_read`, `write_file`, `edit`, `list_directory`, `tree`, `glob`, `grep` |
-| Semantic code intelligence | 1 | `lsp` |
-| Shell execution | 2 | `exec_command`, `write_stdin` |
-| Git and diff checkpoints | 5 | `git_status`, `git_log`, `show_diff`, `git_commit`, `git_push` |
-| Memory, plan, and handoff | 6 | `recall`, `remember`, `update_memory_note`, `forget_memory_note`, `update_plan`, `session_handoff` |
-| Progressive skills | 2 | `skills_list`, `skills_read` |
-| Media, visual compaction, and time | 3 | `view_image`, `pack_to_frames`, `clock_curr_time` |
+Press `Ctrl+C` to detach `api`. After the last terminal disconnects, the Hub stops unless you used `--keep-hub`. To stop the Hub and detach all projects immediately, run `webjjonku down --profile demo`.
 
-</details>
+## Features
 
-## Commands
+- Search across repositories with `grep`. Results distinguish identical filenames on different mounts. `files_only` counts each displayed file once.
+- Edit by line number and content tag. `edit` checks all sections before writing. If a later write fails, it attempts to restore earlier files and reports conflicts. Read any affected paths again before retrying.
+- Compare a project against `HEAD` or a checkpoint with `show_diff`. The live diff card names the repository and file that produced the patch.
+- Select a project per chat with `set_project_root`. A failed save leaves the previous selection in place. A chat can also request a detached Git worktree when writes are enabled.
 
-Global flags are `--config-dir <dir>`, `--profile <name>`, and `--json`. `up` and `serve` both accept `--verbose` (`-v`) for HTTP access logs and `--tunnel` to select a tunnel at startup.
+## Usage
 
-| Subcommand | Purpose |
-|------------|---------|
-| `up [dir]` | Attach a directory and its shell environment to the profile Hub, starting the Hub if needed |
-| `serve` | Run a persistent headless profile Hub in the foreground (`--root`, `--port`, `--tunnel`, `--relay`) |
-| `status` | Show live Hub status, mounts, tunnel state, and endpoints (or persisted offline URLs) |
-| `down` | Stop the profile's running Hub cleanly |
-| `rotate-link` | Replace the Magic Link, Bearer, and OAuth approval keys unless a static key is pinned. Issued OAuth tokens stay valid |
-| `revoke` | Revoke the profile's OAuth access and refresh tokens without changing its keys |
-| `config` | View or edit profile settings, including `config tunnel <portal\|relay\|off> [url]` and `config watchdog-reminder <true\|false>` |
-| `doctor` | Report dependencies, profile settings, and Hub state. In `doctor --json`, `status` is `healthy` if Git is on `PATH` and the config loads, otherwise `degraded`. Check `hub_running` separately |
-| `failures [id]` | List recent failures with `webjjonku failures --json`, then pass a full 32-character `id` to `webjjonku failures <id>` for details |
-| `license [module]` | Print embedded project, Go, and dependency licenses. Use `license --list` to list components |
-| `relay` | Run the self-hosted multi-profile WebSocket+Yamux relay server |
+### Attach a second project
+
+While `api` is attached, open another terminal in a different project and run:
+
+```bash
+webjjonku up --profile demo --name web
+```
+
+Both terminals now use the same Hub. Use `api/README.md` or `web/README.md` with `read_file`. If another mount's alias matches a file or directory inside the active project, the local entry takes precedence. Use the absolute path to disambiguate it. For `git_status`, `show_diff`, and `exec_command`, you can select a mount with the `workspace` argument.
+
+### Connect a web client
+
+Gemini Web and ChatGPT Web need an HTTPS endpoint they can reach. A loopback URL on your machine is not reachable from a hosted client. Choose a connection method before starting the Hub:
+
+| Method | When to use it |
+| --- | --- |
+| Portal | Start with `--tunnel portal` for a dedicated HTTPS origin. Use OAuth or Bearer authentication. Portal disables Magic Links. |
+| Self-hosted relay | Run `webjjonku relay` behind HTTPS on your domain. See the [relay reference](docs/en/cli-and-relay.md) and [relay image](Dockerfile.relay). |
+| Existing reverse proxy | Forward the configured path to the local Hub. Follow the [subpath setup](docs/en/getting-started.md), including the OAuth discovery route. |
+
+Only enable `--trust-proxy` when every request passes through a trusted proxy that replaces or removes forwarding headers supplied by clients.
+
+## Commands and options
+
+| Command | What it does |
+| --- | --- |
+| `up [dir]` | Attach a directory, starting a background Hub if needed. Use `--name` to choose its alias. |
+| `serve --root .` | Run a foreground Hub until you press `Ctrl+C`. |
+| `status` / `doctor` | Show endpoints and mounts, or check local dependencies and Hub state. A healthy `doctor` result alone does not mean the Hub is running. |
+| `down` | Stop the selected profile's Hub and detach its workspaces. |
+| `config` | Inspect or change profile settings. Restart the Hub after changing its tunnel or relay. |
+| `rotate-link` / `revoke` | Replace generated keys, or revoke issued OAuth tokens. Rotating keys does not revoke issued tokens. A pinned key blocks rotation. |
+| `failures [id]` | List recent failures or inspect one by its full ID. |
+| `relay` | Run the relay server for one or more profiles. |
+| `license [module]` | Read bundled licenses. Use `license --list` to list components. |
+
+Run `webjjonku up --help` for startup options. The default port is `3847`; `--port 0` requests a free one. A new Hub honors explicit overrides such as `--read-only=false`. Attaching to a running Hub does not change its settings.
 
 ## Configuration
 
-The default profile stores `config.json` (mode `0600`) in the base configuration directory. Named profiles use `profiles/<name>/config.json` under it. Run `webjjonku doctor --json` to see the resolved `config_dir`. After you change the tunnel or relay, restart that profile's Hub.
+WebJjonku chooses the profile in this order: `--profile`, `WEBJJONKU_PROFILE`, the nearest `.webjjonku-profile` file in the directory or its parents, then `default`. Use `--config-dir` to choose a base directory. The default profile uses `config.json` there. Named profiles use `profiles/<name>/config.json`.
+
+A new profile permits writes, shell commands, and Git pushes by default. To save a restricted profile before attaching a project:
 
 ```bash
-webjjonku config show
-webjjonku config read-only true
-webjjonku config shell false
-webjjonku config secret-shield true
-webjjonku config relay https://relay.example.com/jjonku
+webjjonku --profile review config read-only true
+webjjonku --profile review config shell false
+webjjonku --profile review config git-push false
+webjjonku --profile review doctor
 ```
 
-Use `--read-only`, `--no-shell`, and `--no-push` to restrict tool capabilities. `--no-secret-shield` disables secret masking in tool output. It does not restrict access.
+`up` captures the terminal environment at attachment time. It removes WebJjonku's internal keys, but other developer credentials can remain available to tools. Output masking is not an access control. Attach only directories and environments you intend to share.
 
-Environment variables:
+## Guides
 
-- `WEBJJONKU_CONFIG_DIR`: base directory when `--config-dir` is omitted. If neither is set, the platform default applies (typically `~/.config/webjjonku` on Linux and macOS, `%APPDATA%\webjjonku` on Windows).
-- `WEBJJONKU_PROFILE`: profile name when `--profile` is omitted, ahead of `.webjjonku-profile`.
-- `WEBJJONKU_KEY`: fallback for an unset `auth.staticKey` at Hub startup (at least 24 bytes). A pinned key is used as the Magic Link, Bearer, and OAuth approval key.
-- `WEBJJONKU_RELAY_TOKEN`: fallback for an unset Hub `relay.token` and for the relay server's `--token`.
-- `WEBJJONKU_RELAY_BASE_PATH` and `PORT`: relay server defaults when `--base-path` and `--listen` are omitted, respectively.
-- `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN`: optional CertSpotter API token for Portal certificate monitoring.
-
-`webjjonku up` captures the terminal environment in Hub memory. It removes internal variables such as `WEBJJONKU_KEY` and `WEBJJONKU_RELAY_TOKEN` before passing the environment to tools. Other developer credentials can remain available to tools. Detaching the mount discards the captured environment.
-
-## Docs
-
-Guides in English and Korean are under `docs/`:
-
-| Topic | English | Korean |
-|-------|---------|--------|
-| Installation, multi-attach, profiles, and Web MCP setup | [Getting started](docs/en/getting-started.md) | [시작하기](docs/ko/getting-started.md) |
-| Gemini Web and ChatGPT Web system prompts | [System prompt guide](docs/en/system-prompt.md) | [시스템 프롬프트 가이드](docs/ko/system-prompt.md) |
-| Hub architecture, auth, tunnels, and security | [Architecture and security](docs/en/architecture-and-security.md) | [아키텍처 및 보안](docs/ko/architecture-and-security.md) |
-| 32 native tools, multi-mount routing, and Hashline v2 | [Tools and Hashline v2](docs/en/tools-and-hashline.md) | [도구 및 Hashline v2 레퍼런스](docs/ko/tools-and-hashline.md) |
-| CLI subcommands, `config.json`, and relay server | [CLI and relay reference](docs/en/cli-and-relay.md) | [CLI 및 릴레이 레퍼런스](docs/ko/cli-and-relay.md) |
+| Topic | English | 한국어 |
+| --- | --- | --- |
+| Installation, profiles, and web clients | [Getting started](docs/en/getting-started.md) | [시작하기](docs/ko/getting-started.md) |
+| Instructions for a connected assistant | [System prompts](docs/en/system-prompt.md) | [시스템 프롬프트](docs/ko/system-prompt.md) |
+| Hub, authentication, and tunnels | [Architecture and security](docs/en/architecture-and-security.md) | [아키텍처 및 보안](docs/ko/architecture-and-security.md) |
+| Tool arguments, file tags, and patch syntax | [Tools and Hashline v2](docs/en/tools-and-hashline.md) | [도구 및 Hashline v2](docs/ko/tools-and-hashline.md) |
+| Flags, environment variables, and relay setup | [CLI and relay](docs/en/cli-and-relay.md) | [CLI 및 릴레이](docs/ko/cli-and-relay.md) |
 
 ## Development
 
+From the source checkout, use the Go version in [go.mod](go.mod). The race detector requires cgo and a C compiler on a supported platform.
+
 ```bash
-# Pure Go build and static analysis
 CGO_ENABLED=0 go build ./...
 CGO_ENABLED=0 go vet ./...
-
-# Unit tests, race detector, and black-box E2E tests
 CGO_ENABLED=0 go test -count=1 ./...
-go test -race -count=1 ./...
+CGO_ENABLED=1 go test -race -count=1 ./...
 CGO_ENABLED=0 go test -tags e2e -count=1 ./tests/e2e
 ```
 
-Build and verify reproducible release artifacts locally with [scripts/repro-build.sh](scripts/repro-build.sh) and [scripts/verify-repro.sh](scripts/verify-repro.sh). After changing Go module dependencies, run `go generate ./internal/licenses` so the embedded license bundle stays in sync.
+For reproducible release builds, see [repro-build.sh](scripts/repro-build.sh) and [verify-repro.sh](scripts/verify-repro.sh).
 
-Pull requests are welcome. Run the test suite above and include targeted tests for behavioral changes.
+### Contributing
+
+Create a branch, add a regression test for any behavior change, and run the checks above. If you change Go dependencies, run `go generate ./internal/licenses` to refresh the license bundle. Open a pull request describing the change and how you tested it.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Embedded Go standard library and third-party licenses are available via `webjjonku license` or [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
+[MIT](LICENSE). See [third-party notices](THIRD_PARTY_LICENSES.txt) or run `webjjonku license` for the bundled licenses.
