@@ -355,6 +355,42 @@ func (h *cardHeader) writeLocked() {
 	fmt.Fprintf(h.r.out, "%s%s %s\n", h.r.paint(ansiDim, start), h.styled.String(), h.r.paint(ansiDim, strings.Repeat("─", pad)))
 }
 
+func (h *cardHeader) addDiffTagAndCounts(fd hashline.FileDiff) {
+	switch {
+	case fd.Removed:
+		tagPart := " [deleted]"
+		if fd.OldTag != "" {
+			tagPart = fmt.Sprintf(" [deleted #%s]", fd.OldTag)
+		}
+		h.add(ansiRed, tagPart)
+	case fd.Created:
+		tagPart := " [new]"
+		if fd.NewTag != "" {
+			tagPart = fmt.Sprintf(" [new #%s]", fd.NewTag)
+		}
+		h.add(ansiGreen, tagPart)
+	case fd.OldTag != "" && fd.NewTag != "" && fd.OldTag != fd.NewTag:
+		h.add(ansiYellow, fmt.Sprintf(" [#%s -> #%s]", fd.OldTag, fd.NewTag))
+	case fd.NewTag != "":
+		h.add(ansiYellow, fmt.Sprintf(" [#%s]", fd.NewTag))
+	}
+
+	if fd.Added > 0 || fd.Deleted > 0 {
+		h.add("", " ")
+		h.add(ansiDim, "(")
+		if fd.Added > 0 {
+			h.add(ansiGreen, "+"+strconv.Itoa(fd.Added))
+		}
+		if fd.Added > 0 && fd.Deleted > 0 {
+			h.add("", " ")
+		}
+		if fd.Deleted > 0 {
+			h.add(ansiRed, "-"+strconv.Itoa(fd.Deleted))
+		}
+		h.add(ansiDim, ")")
+	}
+}
+
 func (r *liveRenderer) writeCardRowLocked(bar, gutter, tone, text string) {
 	styled := r.paint(tone, text)
 	if gutter != "" {
@@ -362,6 +398,75 @@ func (r *liveRenderer) writeCardRowLocked(bar, gutter, tone, text string) {
 		return
 	}
 	fmt.Fprintln(r.out, bar, styled)
+}
+
+func hasAnyPrefix(s string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *liveRenderer) styledBodyLine(kind, raw string) (tone, text string) {
+	text = raw
+	if !r.color {
+		return "", text
+	}
+	switch kind {
+	case "code":
+		if m := numberedCodeRowRE.FindStringSubmatch(raw); m != nil {
+			text = r.paint(ansiDim, m[1]) + m[2]
+		}
+	case "diff":
+		switch {
+		case hasAnyPrefix(raw, "diff --git ", "+++ ", "--- "):
+			tone = ansiBold + ansiCyan
+		case strings.HasPrefix(raw, "@@"):
+			tone = ansiMagenta
+		case strings.HasPrefix(raw, "+"):
+			tone = ansiGreen
+		case strings.HasPrefix(raw, "-"):
+			tone = ansiRed
+		default:
+			tone = ansiDim
+		}
+	case "tree":
+		if strings.HasSuffix(raw, "/") {
+			tone = ansiCyan
+		}
+	default:
+		tone = r.textBodyLineTone(kind, raw)
+	}
+	return tone, text
+}
+
+func (r *liveRenderer) textBodyLineTone(kind, raw string) string {
+	switch kind {
+	case "exec":
+		switch raw {
+		case "(no output)", "(no new output)", "---":
+			return ansiDim
+		}
+		if strings.HasPrefix(raw, "$ ") {
+			return ansiBold + ansiCyan
+		}
+	case "error":
+		switch {
+		case strings.Contains(raw, "REJECTED") || hasAnyPrefix(raw, "tag mismatch", "unseen ", "Syntax error"):
+			return ansiRed
+		case strings.HasPrefix(raw, "Hint:"):
+			return ansiYellow
+		case raw == "...":
+			return ansiDim
+		}
+	default:
+		if strings.HasPrefix(raw, "#") {
+			return ansiBold + ansiCyan
+		}
+	}
+	return ""
 }
 
 func (r *liveRenderer) renderLiveBodyLocked(body *hub.LiveBody) {
@@ -404,53 +509,8 @@ func (r *liveRenderer) renderLiveBodyLocked(body *hub.LiveBody) {
 	bar := r.paint(ansiDim, "│")
 	for _, line := range lines[:showCount] {
 		raw := sanitizeTerminalText(line)
-		tone := ""
-		switch body.Kind {
-		case "code":
-			if r.color {
-				if m := numberedCodeRowRE.FindStringSubmatch(raw); m != nil {
-					raw = r.paint(ansiDim, m[1]) + m[2]
-				}
-			}
-		case "diff":
-			switch {
-			case strings.HasPrefix(raw, "diff --git "), strings.HasPrefix(raw, "+++ "), strings.HasPrefix(raw, "--- "):
-				tone = ansiBold + ansiCyan
-			case strings.HasPrefix(raw, "@@"):
-				tone = ansiMagenta
-			case strings.HasPrefix(raw, "+"):
-				tone = ansiGreen
-			case strings.HasPrefix(raw, "-"):
-				tone = ansiRed
-			default:
-				tone = ansiDim
-			}
-		case "tree":
-			if strings.HasSuffix(raw, "/") {
-				tone = ansiCyan
-			}
-		case "exec":
-			switch {
-			case raw == "(no output)" || raw == "(no new output)" || raw == "---":
-				tone = ansiDim
-			case strings.HasPrefix(raw, "$ "):
-				tone = ansiBold + ansiCyan
-			}
-		case "error":
-			switch {
-			case strings.Contains(raw, "REJECTED") || strings.HasPrefix(raw, "tag mismatch") || strings.HasPrefix(raw, "unseen ") || strings.HasPrefix(raw, "Syntax error"):
-				tone = ansiRed
-			case strings.HasPrefix(raw, "Hint:"):
-				tone = ansiYellow
-			case raw == "...":
-				tone = ansiDim
-			}
-		default:
-			if strings.HasPrefix(raw, "#") {
-				tone = ansiBold + ansiCyan
-			}
-		}
-		r.writeCardRowLocked(bar, "", tone, raw)
+		tone, text := r.styledBodyLine(body.Kind, raw)
+		r.writeCardRowLocked(bar, "", tone, text)
 	}
 
 	if omitted := total - showCount; omitted > 0 {
@@ -496,39 +556,7 @@ func (r *liveRenderer) renderFileDiffLocked(fd hashline.FileDiff, diagnostics []
 		header.add(ansiBold+ansiCyan, formatRelativePath(r.baseDir, fd.MoveAbsPath))
 	}
 
-	switch {
-	case fd.Removed:
-		tagPart := " [deleted]"
-		if fd.OldTag != "" {
-			tagPart = fmt.Sprintf(" [deleted #%s]", fd.OldTag)
-		}
-		header.add(ansiRed, tagPart)
-	case fd.Created:
-		tagPart := " [new]"
-		if fd.NewTag != "" {
-			tagPart = fmt.Sprintf(" [new #%s]", fd.NewTag)
-		}
-		header.add(ansiGreen, tagPart)
-	case fd.OldTag != "" && fd.NewTag != "" && fd.OldTag != fd.NewTag:
-		header.add(ansiYellow, fmt.Sprintf(" [#%s -> #%s]", fd.OldTag, fd.NewTag))
-	case fd.NewTag != "":
-		header.add(ansiYellow, fmt.Sprintf(" [#%s]", fd.NewTag))
-	}
-
-	if fd.Added > 0 || fd.Deleted > 0 {
-		header.add("", " ")
-		header.add(ansiDim, "(")
-		if fd.Added > 0 {
-			header.add(ansiGreen, "+"+strconv.Itoa(fd.Added))
-		}
-		if fd.Added > 0 && fd.Deleted > 0 {
-			header.add("", " ")
-		}
-		if fd.Deleted > 0 {
-			header.add(ansiRed, "-"+strconv.Itoa(fd.Deleted))
-		}
-		header.add(ansiDim, ")")
-	}
+	header.addDiffTagAndCounts(fd)
 	header.writeLocked()
 
 	gutterWidth := max(maxDiffLineDigits(fd.Hunks), 4)
