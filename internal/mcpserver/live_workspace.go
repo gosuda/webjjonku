@@ -108,22 +108,19 @@ func (ev *liveEventBuilder) populateLSP() {
 		ev.Action = strings.TrimSpace(act)
 	}
 	ev.setTargetPath("")
-	if lm, ok := ev.outcome.LiveMeta.(tools.LSPLiveMeta); ok && lm.AbsPath != "" {
+	lm, _ := ev.outcome.LiveMeta.(tools.LSPLiveMeta)
+	if lm.AbsPath != "" {
 		ev.TargetPath = lm.AbsPath
 	}
-	if lineNum, ok := numericArg(ev.args["line"]); ok && lineNum > 0 {
+	if lineNum, _ := numericArg(ev.args["line"]); lineNum > 0 {
 		ev.TargetExtra = fmt.Sprintf(":%d", lineNum)
 	}
-	if sym, ok := ev.args["symbol"].(string); ok && strings.TrimSpace(sym) != "" {
-		ev.addMeta("symbol", ev.maskText(strings.TrimSpace(sym)))
+	for _, key := range []string{"symbol", "new_name", "query"} {
+		if v, ok := ev.args[key].(string); ok && strings.TrimSpace(v) != "" {
+			ev.addMeta(key, ev.maskText(strings.TrimSpace(v)))
+		}
 	}
-	if nn, ok := ev.args["new_name"].(string); ok && strings.TrimSpace(nn) != "" {
-		ev.addMeta("new_name", ev.maskText(strings.TrimSpace(nn)))
-	}
-	if q, ok := ev.args["query"].(string); ok && strings.TrimSpace(q) != "" {
-		ev.addMeta("query", ev.maskText(strings.TrimSpace(q)))
-	}
-	if applyFlag, ok := ev.args["apply"].(bool); ok && applyFlag {
+	if ev.args["apply"] == true {
 		ev.addMeta("apply", "true")
 	}
 	if ev.outcome.IsError {
@@ -153,23 +150,27 @@ func (ev *liveEventBuilder) populateLSP() {
 	lines := splitNonEmptyLines(raw)
 	ev.addMeta("results", strconv.Itoa(len(lines)))
 	for _, ln := range lines {
-		tone := ""
-		if ev.Action == "diagnostics" {
-			lower := strings.ToLower(ln)
-			if strings.Contains(lower, "[error]") || strings.Contains(lower, "error:") {
-				tone = "red"
-			} else if strings.Contains(lower, "[warning]") || strings.Contains(lower, "warning:") {
-				tone = "yellow"
-			}
-		}
 		ev.Entries = append(ev.Entries, LiveEntry{
-			Tone:  tone,
+			Tone:  lspDiagnosticTone(ev.Action, ln),
 			Label: truncateRunes(ln, 160),
 		})
 	}
 	if len(lines) == 0 {
 		ev.Entries = append(ev.Entries, LiveEntry{Tone: "dim", Label: "(no results)"})
 	}
+}
+
+func lspDiagnosticTone(action, line string) string {
+	if action != "diagnostics" {
+		return ""
+	}
+	lower := strings.ToLower(line)
+	if strings.Contains(lower, "[error]") || strings.Contains(lower, "error:") {
+		return "red"
+	} else if strings.Contains(lower, "[warning]") || strings.Contains(lower, "warning:") {
+		return "yellow"
+	}
+	return ""
 }
 
 func (ev *liveEventBuilder) populateWorkspaceLines() {

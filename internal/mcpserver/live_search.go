@@ -220,10 +220,7 @@ func (ev *liveEventBuilder) searchPattern() string {
 	return ev.maskText(truncateRunes(strings.TrimSpace(pat), 80))
 }
 
-func (ev *liveEventBuilder) populateGrep() {
-	ev.Pattern = ev.searchPattern()
-	ev.setTargetPath(ev.Workspace)
-
+func (ev *liveEventBuilder) grepOptions() ([]string, bool) {
 	var opts []string
 	if g, ok := ev.args["include_glob"].(string); ok && strings.TrimSpace(g) != "" {
 		opts = append(opts, "glob="+strings.TrimSpace(g))
@@ -241,42 +238,50 @@ func (ev *liveEventBuilder) populateGrep() {
 	if sk, ok := numericArg(ev.args["skip"]); ok && sk > 0 {
 		opts = append(opts, fmt.Sprintf("skip=%d", sk))
 	}
+	return opts, filesOnly
+}
 
-	if res, ok := ev.outcome.LiveMeta.(search.GrepResult); ok && !ev.outcome.IsError {
-		if res.UsedRipgrep {
-			opts = append(opts, "rg")
-		} else {
-			opts = append(opts, "go")
-		}
+func (ev *liveEventBuilder) populateGrep() {
+	ev.Pattern = ev.searchPattern()
+	ev.setTargetPath(ev.Workspace)
+
+	opts, filesOnly := ev.grepOptions()
+
+	res, ok := ev.outcome.LiveMeta.(search.GrepResult)
+	if !ok || ev.outcome.IsError {
 		ev.addMeta("opts", strings.Join(opts, " "))
-		ev.addMeta("matches", strconv.Itoa(res.MatchCount))
-		ev.addMeta("files", strconv.Itoa(res.FileCount))
-		if res.Truncated {
-			ev.addMeta("truncated", "true")
-		}
-
-		for i := range res.Files {
-			f := &res.Files[i]
-			detail := fmt.Sprintf("(%d match)", f.MatchCount)
-			if f.MatchCount != 1 {
-				detail = fmt.Sprintf("(%d matches)", f.MatchCount)
-			}
-			matches := f.Matches
-			if filesOnly {
-				matches = nil
-			}
-			ev.Entries = append(ev.Entries, ev.grepEntry(f, detail, matches))
-		}
-		if len(res.Files) == 0 {
-			ev.Entries = append(ev.Entries, LiveEntry{
-				Tone:  "dim",
-				Label: "(no matches)",
-			})
-		}
 		return
 	}
-
+	if res.UsedRipgrep {
+		opts = append(opts, "rg")
+	} else {
+		opts = append(opts, "go")
+	}
 	ev.addMeta("opts", strings.Join(opts, " "))
+	ev.addMeta("matches", strconv.Itoa(res.MatchCount))
+	ev.addMeta("files", strconv.Itoa(res.FileCount))
+	if res.Truncated {
+		ev.addMeta("truncated", "true")
+	}
+
+	for i := range res.Files {
+		f := &res.Files[i]
+		detail := fmt.Sprintf("(%d match)", f.MatchCount)
+		if f.MatchCount != 1 {
+			detail = fmt.Sprintf("(%d matches)", f.MatchCount)
+		}
+		matches := f.Matches
+		if filesOnly {
+			matches = nil
+		}
+		ev.Entries = append(ev.Entries, ev.grepEntry(f, detail, matches))
+	}
+	if len(res.Files) == 0 {
+		ev.Entries = append(ev.Entries, LiveEntry{
+			Tone:  "dim",
+			Label: "(no matches)",
+		})
+	}
 }
 
 func (ev *liveEventBuilder) populateGlob() {

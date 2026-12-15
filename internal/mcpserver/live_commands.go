@@ -141,6 +141,56 @@ func (ev *liveEventBuilder) setGitTarget() {
 	}
 }
 
+func (ev *liveEventBuilder) gitMetaTarget() (tools.GitLiveMeta, bool) {
+	ev.TargetPath = ev.Workspace
+	gm, ok := ev.outcome.LiveMeta.(tools.GitLiveMeta)
+	if ok {
+		if gm.RepoRoot != "" {
+			ev.TargetPath = gm.RepoRoot
+		}
+		return gm, true
+	}
+	if wd, wdOk := ev.args["workdir"].(string); wdOk && strings.TrimSpace(wd) != "" {
+		ev.TargetPath, _ = ev.resolvePath(wd)
+	}
+	return tools.GitLiveMeta{}, false
+}
+
+func gitStatusBranch(line string) (string, bool) {
+	after, ok := strings.CutPrefix(line, "## ")
+	if !ok {
+		return "", false
+	}
+	branch, _, _ := strings.Cut(after, "...")
+	return strings.TrimSpace(branch), true
+}
+
+func gitStatusTone(code string) string {
+	switch {
+	case code == "??" || strings.Contains(code, "A"):
+		return "green"
+	case strings.Contains(code, "D"):
+		return "red"
+	default:
+		return "yellow"
+	}
+}
+
+func (ev *liveEventBuilder) gitStatusEntry(line string) (LiveEntry, bool) {
+	if len(line) < 3 || line[2] != ' ' {
+		return LiveEntry{}, false
+	}
+	code := strings.TrimSpace(line[:2])
+	relFile := strings.TrimSpace(line[3:])
+	entry := LiveEntry{Badge: code, Tone: gitStatusTone(code)}
+	if ev.TargetPath != "" && !strings.Contains(relFile, " -> ") {
+		entry.Path = filepath.Join(ev.TargetPath, filepath.FromSlash(relFile))
+	} else {
+		entry.Label = relFile
+	}
+	return entry, true
+}
+
 func (ev *liveEventBuilder) populateGitStatus() {
 	ev.setGitTarget()
 	if ev.outcome.IsError {
@@ -154,34 +204,12 @@ func (ev *liveEventBuilder) populateGitStatus() {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if after, ok := strings.CutPrefix(line, "## "); ok {
-			b := after
-			if idx := strings.Index(b, "..."); idx >= 0 {
-				b = b[:idx]
-			}
-			branch = strings.TrimSpace(b)
+		if b, ok := gitStatusBranch(line); ok {
+			branch = b
 			continue
 		}
-		if len(line) >= 3 && line[2] == ' ' {
-			code := strings.TrimSpace(line[:2])
-			relFile := strings.TrimSpace(line[3:])
+		if entry, ok := ev.gitStatusEntry(line); ok {
 			dirty++
-			tone := "yellow"
-			switch {
-			case code == "??" || strings.Contains(code, "A"):
-				tone = "green"
-			case strings.Contains(code, "D"):
-				tone = "red"
-			}
-			entry := LiveEntry{
-				Badge: code,
-				Tone:  tone,
-			}
-			if ev.TargetPath != "" && !strings.Contains(relFile, " -> ") {
-				entry.Path = filepath.Join(ev.TargetPath, filepath.FromSlash(relFile))
-			} else {
-				entry.Label = relFile
-			}
 			ev.Entries = append(ev.Entries, entry)
 		}
 	}
@@ -282,17 +310,48 @@ func (ev *liveEventBuilder) populateShowDiff() {
 	}
 }
 
-func (ev *liveEventBuilder) populateGitCommit() {
-	ev.TargetPath = ev.Workspace
-	var committedPaths []string
-	if gm, ok := ev.outcome.LiveMeta.(tools.GitLiveMeta); ok {
-		if gm.RepoRoot != "" {
-			ev.TargetPath = gm.RepoRoot
-		}
-		committedPaths = gm.Paths
-	} else if wd, ok := ev.args["workdir"].(string); ok && strings.TrimSpace(wd) != "" {
-		ev.TargetPath, _ = ev.resolvePath(wd)
+func (ev *liveEventBuilder) addCommittedPathEntries(paths []string) {
+	if len(paths) == 0 {
+		return
 	}
+	ev.addMeta("files", strconv.Itoa(len(paths)))
+	for _, p := range paths {
+		full := p
+		if ev.TargetPath != "" && !filepath.IsAbs(p) {
+			full = filepath.Join(ev.TargetPath, filepath.FromSlash(p))
+		}
+		ev.Entries = append(ev.Entries, LiveEntry{Badge: "file", Tone: "green", Path: full})
+	}
+}
+
+func (ev *liveEventBuilder) addGitTextEntries(text, tone string) int {
+	lines := splitNonEmptyLines(ev.maskText(text))
+	for _, ln := range lines {
+		ev.Entries = append(ev.Entries, LiveEntry{Badge: "git", Tone: tone, Label: truncateRunes(ln, 140)})
+	}
+	return len(lines)
+}
+
+func (ev *liveEventBuilder) gitPushRemoteBranch(gm tools.GitLiveMeta, hasMeta bool) (string, string) {
+	remote := "origin"
+	if hasMeta {
+		if gm.Remote != "" {
+			remote = gm.Remote
+		}
+		return remote, gm.Branch
+	}
+	branch := ""
+	if rm, ok := ev.args["remote"].(string); ok && strings.TrimSpace(rm) != "" {
+		remote = strings.TrimSpace(rm)
+	}
+	if br, ok := ev.args["branch"].(string); ok && strings.TrimSpace(br) != "" {
+		branch = strings.TrimSpace(br)
+	}
+	return remote, branch
+}
+
+func (ev *liveEventBuilder) populateGitCommit() {
+	gm, hasMeta := ev.gitMetaTarget()
 	if sa, ok := ev.args["stage_all"].(bool); ok && sa {
 		ev.addMeta("stage_all", "true")
 	}
@@ -305,63 +364,27 @@ func (ev *liveEventBuilder) populateGitCommit() {
 	if m := gitCommitHashRE.FindStringSubmatch(ev.outcome.Text); len(m) == 2 {
 		ev.addMeta("commit", m[1])
 	}
-	if len(committedPaths) > 0 {
-		ev.addMeta("files", strconv.Itoa(len(committedPaths)))
-		for _, p := range committedPaths {
-			full := p
-			if ev.TargetPath != "" && !filepath.IsAbs(p) {
-				full = filepath.Join(ev.TargetPath, filepath.FromSlash(p))
-			}
-			ev.Entries = append(ev.Entries, LiveEntry{Badge: "file", Tone: "green", Path: full})
-		}
+	if hasMeta {
+		ev.addCommittedPathEntries(gm.Paths)
 	}
-	for _, ln := range splitNonEmptyLines(ev.maskText(ev.outcome.Text)) {
-		ev.Entries = append(ev.Entries, LiveEntry{
-			Badge: "git",
-			Tone:  "cyan",
-			Label: truncateRunes(ln, 140),
-		})
-	}
+	ev.addGitTextEntries(ev.outcome.Text, "cyan")
 }
 
 func (ev *liveEventBuilder) populateGitPush() {
-	ev.TargetPath = ev.Workspace
-	remote := "origin"
-	branch := ""
-	if gm, ok := ev.outcome.LiveMeta.(tools.GitLiveMeta); ok {
-		if gm.RepoRoot != "" {
-			ev.TargetPath = gm.RepoRoot
-		}
-		if gm.Remote != "" {
-			remote = gm.Remote
-		}
-		branch = gm.Branch
-	} else {
-		if wd, ok := ev.args["workdir"].(string); ok && strings.TrimSpace(wd) != "" {
-			ev.TargetPath, _ = ev.resolvePath(wd)
-		}
-		if rm, ok := ev.args["remote"].(string); ok && strings.TrimSpace(rm) != "" {
-			remote = strings.TrimSpace(rm)
-		}
-		if br, ok := ev.args["branch"].(string); ok && strings.TrimSpace(br) != "" {
-			branch = strings.TrimSpace(br)
-		}
-	}
+	gm, hasMeta := ev.gitMetaTarget()
+	remote, branch := ev.gitPushRemoteBranch(gm, hasMeta)
 	ev.addMeta("remote", remote)
 	if branch != "" {
 		ev.addMeta("branch", branch)
 	}
-	if !ev.outcome.IsError {
-		outLines := splitNonEmptyLines(ev.maskText(ev.outcome.Text))
-		for _, ln := range outLines {
-			ev.Entries = append(ev.Entries, LiveEntry{Badge: "git", Tone: "green", Label: truncateRunes(ln, 140)})
+	if ev.outcome.IsError {
+		return
+	}
+	if ev.addGitTextEntries(ev.outcome.Text, "green") == 0 {
+		target := remote
+		if branch != "" {
+			target += "/" + branch
 		}
-		if len(outLines) == 0 {
-			target := remote
-			if branch != "" {
-				target += "/" + branch
-			}
-			ev.Entries = append(ev.Entries, LiveEntry{Badge: "pushed", Tone: "green", Label: target})
-		}
+		ev.Entries = append(ev.Entries, LiveEntry{Badge: "pushed", Tone: "green", Label: target})
 	}
 }
