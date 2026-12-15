@@ -394,8 +394,8 @@ func buildSpawnHubArgs(cmd *cobra.Command, f *hubStartFlags) (args []string, ext
 		{"keep-hub", "--keep-hub", f.keepHub},
 	}
 	for _, b := range bools {
-		if changed(b.flag) && b.on {
-			args = append(args, b.name)
+		if changed(b.flag) {
+			args = append(args, b.name+"="+strconv.FormatBool(b.on))
 		}
 	}
 	// Pass secrets via env rather than argv so they stay out of process listings.
