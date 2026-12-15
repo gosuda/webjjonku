@@ -89,33 +89,26 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 		globMeta  *GlobResult
 	}
 
-	keys := make([]any, n)
-	labels := make([]string, n)
+	ordered := make([]*uniqueWork, n)
 	workByKey := make(map[any]*uniqueWork, n)
 	uniqueList := make([]*uniqueWork, 0, n)
 
 	for i, item := range req.Requests {
-		label, err := validateBatchItem(i, item)
+		key, label, err := validateBatchItem(i, item)
 		if err != nil {
 			return BatchReadResult{}, err
 		}
-		key := batchItemDedupKey(item)
-		keys[i] = key
-		labels[i] = label
-		if _, exists := workByKey[key]; !exists {
-			w := &uniqueWork{
-				firstIdx: i,
-				item:     item,
-				label:    label,
-			}
+		w := workByKey[key]
+		if w == nil {
+			w = &uniqueWork{firstIdx: i, item: item, label: label}
 			workByKey[key] = w
 			uniqueList = append(uniqueList, w)
 		}
+		ordered[i] = w
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
-	for _, work := range uniqueList {
-		w := work
+	for _, w := range uniqueList {
 		g.Go(func() error {
 			if err := gctx.Err(); err != nil {
 				return err
@@ -201,13 +194,12 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 	items := make([]BatchItemResult, n)
 	var b strings.Builder
 
-	for i := 0; i < n; i++ {
-		w := workByKey[keys[i]]
+	for i, w := range ordered {
 		isDup := w.firstIdx != i
 		itemRes := BatchItemResult{
 			Index:        i,
 			Kind:         req.Requests[i].Kind,
-			Label:        labels[i],
+			Label:        w.label,
 			Output:       w.output,
 			Error:        w.errString,
 			Deduplicated: isDup,
@@ -226,10 +218,10 @@ func (e *Engine) BatchRead(ctx context.Context, req BatchReadRequest) (BatchRead
 		}
 		if isDup {
 			fmt.Fprintf(&b, "=== [%d/%d] %s (duplicate of #%d) ===\n[See section #%d above]",
-				i+1, n, labels[i], w.firstIdx+1, w.firstIdx+1)
+				i+1, n, w.label, w.firstIdx+1, w.firstIdx+1)
 			continue
 		}
-		fmt.Fprintf(&b, "=== [%d/%d] %s ===", i+1, n, labels[i])
+		fmt.Fprintf(&b, "=== [%d/%d] %s ===", i+1, n, w.label)
 		if w.errString != "" {
 			fmt.Fprintf(&b, "\n[Error: %s]", w.errString)
 		} else if w.output != "" {
@@ -369,47 +361,34 @@ func (e *Engine) executeBatchItem(ctx context.Context, item BatchItem, maxBytes 
 	}
 }
 
-func validateBatchItem(idx int, item BatchItem) (string, error) {
+func validateBatchItem(idx int, item BatchItem) (any, string, error) {
 	switch item.Kind {
 	case "read":
 		if item.Read == nil {
-			return "", fmt.Errorf("batch item %d: kind=read requires read request", idx)
+			return nil, "", fmt.Errorf("batch item %d: kind=read requires read request", idx)
 		}
-		return fmt.Sprintf("read: %s", item.Read.Path), nil
+		req := *item.Read
+		req.DeferCommit = true
+		return req, "read: " + req.Path, nil
 	case "grep":
 		if item.Grep == nil {
-			return "", fmt.Errorf("batch item %d: kind=grep requires grep request", idx)
+			return nil, "", fmt.Errorf("batch item %d: kind=grep requires grep request", idx)
 		}
 		label := fmt.Sprintf("grep: %q", item.Grep.Pattern)
 		if item.Grep.Path != "" {
 			label += " in " + item.Grep.Path
 		}
-		return label, nil
+		return *item.Grep, label, nil
 	case "glob":
 		if item.Glob == nil {
-			return "", fmt.Errorf("batch item %d: kind=glob requires glob request", idx)
+			return nil, "", fmt.Errorf("batch item %d: kind=glob requires glob request", idx)
 		}
-		label := fmt.Sprintf("glob: %s", item.Glob.Pattern)
+		label := "glob: " + item.Glob.Pattern
 		if item.Glob.Path != "" {
 			label += " in " + item.Glob.Path
 		}
-		return label, nil
+		return *item.Glob, label, nil
 	default:
-		return "", fmt.Errorf("batch item %d: unsupported kind %q (expected read, grep, or glob)", idx, item.Kind)
-	}
-}
-
-func batchItemDedupKey(item BatchItem) any {
-	switch item.Kind {
-	case "read":
-		req := *item.Read
-		req.DeferCommit = true
-		return req
-	case "grep":
-		return *item.Grep
-	case "glob":
-		return *item.Glob
-	default:
-		panic("unvalidated batch request")
+		return nil, "", fmt.Errorf("batch item %d: unsupported kind %q (expected read, grep, or glob)", idx, item.Kind)
 	}
 }
