@@ -90,369 +90,455 @@ type Hub struct {
 	wg        sync.WaitGroup
 }
 
+type boot struct {
+	parentCtx         context.Context
+	opts              Options
+	profile           string
+	configDir         string
+	logger            zerolog.Logger
+	loggerPtr         *zerolog.Logger
+	cfg               *config.Config
+	idleTimeout       time.Duration
+	lockHandle        *lock.Handle
+	rt                *mcpserver.Runtime
+	authEngine        *auth.Engine
+	transportSrv      *transport.Server
+	ipcLn             net.Listener
+	ipcCleanup        func()
+	tunnelProvider    string
+	effectiveBase     string
+	explicitPublicURL string
+	boundPort         int
+	localBaseURL      string
+	publicBaseURL     string
+	hubCtx            context.Context
+	hubRef            atomic.Pointer[Hub]
+	h                 *Hub
+	cleanupLock       bool
+	cleanupRT         bool
+	cleanupAuth       bool
+	cleanupTransport  bool
+	cleanupIPC        bool
+	done              bool
+}
+
 // Start initializes and launches the profile Hub (singleton lock, MCP runtime,
 // auth engine, Streamable HTTP transport, optional relay tunnel, and IPC server).
 func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	profile := strings.TrimSpace(opts.Profile)
-	if profile == "" {
-		profile = DefaultProfile
-	}
-	if err := config.ValidateProfile(profile); err != nil {
+	b := &boot{parentCtx: parentCtx, opts: opts}
+	defer b.cleanup()
+	if err := b.prepare(); err != nil {
 		return nil, err
 	}
+	if err := b.startRuntime(); err != nil {
+		return nil, err
+	}
+	if err := b.startTransport(); err != nil {
+		return nil, err
+	}
+	if err := b.startIPC(); err != nil {
+		return nil, err
+	}
+	b.buildHub()
+	b.startTunnel()
+	b.startLoops()
+	b.done = true
+	return b.h, nil
+}
 
-	configDir := strings.TrimSpace(opts.ConfigDir)
-	if configDir == "" {
-		var err error
-		configDir, err = ResolveConfigDir("", profile)
+func (b *boot) cleanup() {
+	if b.done {
+		return
+	}
+	if b.cleanupIPC {
+		b.ipcCleanup()
+	}
+	if b.cleanupTransport {
+		_ = b.transportSrv.Shutdown(context.WithoutCancel(b.parentCtx))
+	}
+	if b.cleanupAuth {
+		_ = b.authEngine.Close()
+	}
+	if b.cleanupRT {
+		_ = b.rt.Close()
+	}
+	if b.cleanupLock {
+		_ = b.lockHandle.Release()
+	}
+}
+
+func (b *boot) prepare() error {
+	b.profile = strings.TrimSpace(b.opts.Profile)
+	if b.profile == "" {
+		b.profile = DefaultProfile
+	}
+	if err := config.ValidateProfile(b.profile); err != nil {
+		return err
+	}
+	b.configDir = strings.TrimSpace(b.opts.ConfigDir)
+	if b.configDir == "" {
+		configDir, err := ResolveConfigDir("", b.profile)
 		if err != nil {
-			return nil, fmt.Errorf("resolve config dir: %w", err)
+			return fmt.Errorf("resolve config dir: %w", err)
 		}
+		b.configDir = configDir
 	}
-	if err := os.MkdirAll(configDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create config dir: %w", err)
+	if err := os.MkdirAll(b.configDir, 0o700); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
 	}
-
-	var logger zerolog.Logger
-	if opts.Logger != nil {
-		logger = *opts.Logger
+	if b.opts.Logger != nil {
+		b.logger = *b.opts.Logger
 	} else {
-		logger = zerolog.New(os.Stderr).With().Timestamp().Logger()
+		b.logger = zerolog.New(os.Stderr).With().Timestamp().Logger()
 	}
-	loggerPtr := &logger
-
-	cfg := opts.Config
-	if cfg == nil {
-		var err error
-		cfg, err = config.Load(configDir)
+	b.loggerPtr = &b.logger
+	b.cfg = b.opts.Config
+	if b.cfg == nil {
+		cfg, err := config.Load(b.configDir)
 		if err != nil {
-			return nil, fmt.Errorf("load config: %w", err)
+			return fmt.Errorf("load config: %w", err)
 		}
+		b.cfg = cfg
 	}
-
-	// Allow port=0 (ephemeral) when invoked programmatically or in tests.
-	validateCfg := *cfg
+	validateCfg := *b.cfg
 	if validateCfg.Port == 0 {
 		validateCfg.Port = config.DefaultPort
 	}
 	if err := validateCfg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid config: %w", err)
+		return fmt.Errorf("invalid config: %w", err)
 	}
-
-	idleTimeout := opts.IdleTimeout
-	if idleTimeout <= 0 {
-		idleTimeout = defaultIdleTimeout
+	b.idleTimeout = b.opts.IdleTimeout
+	if b.idleTimeout <= 0 {
+		b.idleTimeout = defaultIdleTimeout
 	}
+	return nil
+}
 
-	// Acquire singleton profile flock before touching sockets or servers.
-	lockHandle, err := lock.Acquire(configDir, lock.InstanceInfo{
-		Profile: profile,
-		Port:    cfg.Port,
+func (b *boot) startRuntime() error {
+	lockHandle, err := lock.Acquire(b.configDir, lock.InstanceInfo{
+		Profile: b.profile,
+		Port:    b.cfg.Port,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	cleanupLock := true
-	defer func() {
-		if cleanupLock {
-			_ = lockHandle.Release()
-		}
-	}()
-
-	rt, err := mcpserver.NewRuntime(parentCtx, mcpserver.RuntimeOptions{
-		ConfigDir: configDir,
-		Profile:   profile,
-		Config:    cfg,
-		Version:   opts.Version,
-		Logger:    loggerPtr,
+	b.lockHandle = lockHandle
+	b.cleanupLock = true
+	rt, err := mcpserver.NewRuntime(b.parentCtx, mcpserver.RuntimeOptions{
+		ConfigDir: b.configDir,
+		Profile:   b.profile,
+		Config:    b.cfg,
+		Version:   b.opts.Version,
+		Logger:    b.loggerPtr,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create MCP runtime: %w", err)
+		return fmt.Errorf("create MCP runtime: %w", err)
 	}
-	cleanupRT := true
-	defer func() {
-		if cleanupRT {
-			_ = rt.Close()
-		}
-	}()
+	b.rt = rt
+	b.cleanupRT = true
+	return nil
+}
 
-	tunnelProvider := cfg.EffectiveTunnelProvider()
-	rawBase := cfg.BasePath
-	if rawBase == "" && tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(cfg.Relay.URL) != "" {
-		rawBase = relay.RelayBasePath(cfg.Relay.URL)
+func (b *boot) basePath() string {
+	rawBase := b.cfg.BasePath
+	if rawBase == "" && b.tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(b.cfg.Relay.URL) != "" {
+		rawBase = relay.RelayBasePath(b.cfg.Relay.URL)
 	}
-	effectiveBase := config.ProfilePathPrefix(rawBase, profile)
-	if tunnelProvider == config.TunnelProviderPortal {
-		// Portal Local TLS gives each profile its own dedicated HTTPS origin,
-		// so mount directly at root /mcp unless an explicit basePath is set.
-		effectiveBase = rawBase
+	if b.tunnelProvider == config.TunnelProviderPortal {
+		return rawBase
 	}
+	return config.ProfilePathPrefix(rawBase, b.profile)
+}
 
-	effectiveAuthCfg := cfg.Auth
-	if tunnelProvider == config.TunnelProviderPortal {
-		// Portal mode uses Local TLS + OAuth 2.1 / Bearer (/mcp) only.
+func (b *boot) authConfig() config.AuthConfig {
+	effectiveAuthCfg := b.cfg.Auth
+	if b.tunnelProvider == config.TunnelProviderPortal {
 		effectiveAuthCfg.MagicLinkEnabled = false
 		if !effectiveAuthCfg.OAuthEnabled && !effectiveAuthCfg.BearerEnabled {
 			effectiveAuthCfg.OAuthEnabled = true
 			effectiveAuthCfg.BearerEnabled = true
 		}
 	}
+	return effectiveAuthCfg
+}
+
+func (b *boot) startTransport() error {
+	b.tunnelProvider = b.cfg.EffectiveTunnelProvider()
+	b.effectiveBase = b.basePath()
 	authEngine, err := auth.NewEngine(auth.Options{
-		ConfigDir:  configDir,
-		Profile:    profile,
-		AuthConfig: effectiveAuthCfg,
-		TrustProxy: cfg.TrustProxy,
+		ConfigDir:  b.configDir,
+		Profile:    b.profile,
+		AuthConfig: b.authConfig(),
+		TrustProxy: b.cfg.TrustProxy,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create auth engine: %w", err)
+		return fmt.Errorf("create auth engine: %w", err)
 	}
-	cleanupAuth := true
-	defer func() {
-		if cleanupAuth {
-			_ = authEngine.Close()
-		}
-	}()
-
-	var hubRef atomic.Pointer[Hub]
+	b.authEngine = authEngine
+	b.cleanupAuth = true
 	transportSrv, err := transport.NewServer(transport.Config{
-		Addr:             fmt.Sprintf("127.0.0.1:%d", cfg.Port),
-		BoundPort:        cfg.Port,
-		BasePath:         effectiveBase,
-		TrustProxy:       cfg.TrustProxy,
+		Addr:             fmt.Sprintf("127.0.0.1:%d", b.cfg.Port),
+		BoundPort:        b.cfg.Port,
+		BasePath:         b.effectiveBase,
+		TrustProxy:       b.cfg.TrustProxy,
 		Auth:             authEngine,
-		InitialMCPServer: rt.Server(),
-		Logger:           loggerPtr,
-		OnHTTPRequest: func(ev transport.HTTPLogEvent) {
-			if cur := hubRef.Load(); cur != nil {
-				cur.broadcast(httpLogToHubEvent(ev))
-				if ev.Status >= 500 {
-					cls := failure.ClassRuntime
-					comp := "transport"
-					if ev.IsOAuth {
-						cls = failure.ClassAuth
-						comp = "auth"
-					}
-					errMsg := ev.Error
-					if errMsg == "" {
-						errMsg = fmt.Sprintf("HTTP %d on %s %s", ev.Status, ev.Method, ev.Path)
-					}
-					cur.runtime.RecordFailure(failure.Input{
-						Class:     cls,
-						Component: comp,
-						Error:     errMsg,
-						Detail:    fmt.Sprintf("%s %s (%dms)", ev.Method, ev.Path, ev.DurationMs),
-					})
-				}
-			}
-		},
+		InitialMCPServer: b.rt.Server(),
+		Logger:           b.loggerPtr,
+		OnHTTPRequest:    b.onHTTP,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create transport server: %w", err)
+		return fmt.Errorf("create transport server: %w", err)
 	}
-	if err := transportSrv.Start(parentCtx); err != nil {
-		return nil, fmt.Errorf("start transport server: %w", err)
+	b.transportSrv = transportSrv
+	if err := transportSrv.Start(b.parentCtx); err != nil {
+		return fmt.Errorf("start transport server: %w", err)
 	}
-	cleanupTransport := true
-	defer func() {
-		if cleanupTransport {
-			_ = transportSrv.Shutdown(context.Background())
-		}
-	}()
-
-	boundPort := cfg.Port
+	b.cleanupTransport = true
+	b.boundPort = b.cfg.Port
 	if _, pStr, err := net.SplitHostPort(transportSrv.Addr()); err == nil {
 		if p, convErr := strconv.Atoi(pStr); convErr == nil && p > 0 {
-			boundPort = p
+			b.boundPort = p
 		}
 	}
-	localBaseURL := "http://" + transportSrv.Addr()
+	b.localBaseURL = "http://" + transportSrv.Addr()
 	if transportSrv.Addr() == "" {
-		localBaseURL = fmt.Sprintf("http://127.0.0.1:%d", boundPort)
+		b.localBaseURL = fmt.Sprintf("http://127.0.0.1:%d", b.boundPort)
 	}
+	b.publicBaseURL = resolvePublicBaseURL(b.cfg.PublicURL, b.cfg.Relay.URL, b.localBaseURL, b.effectiveBase, b.profile)
+	transportSrv.SetPublicBaseURL(b.publicBaseURL)
+	return nil
+}
 
-	publicBaseURL := resolvePublicBaseURL(cfg.PublicURL, cfg.Relay.URL, localBaseURL, effectiveBase, profile)
-	transportSrv.SetPublicBaseURL(publicBaseURL)
+func (b *boot) onHTTP(ev transport.HTTPLogEvent) {
+	cur := b.hubRef.Load()
+	if cur == nil {
+		return
+	}
+	cur.broadcast(httpLogToHubEvent(ev))
+	if ev.Status >= 500 {
+		recordHTTPFailure(cur, ev)
+	}
+}
 
-	ipcLn, ipcNet, ipcAddr, ipcCleanup, err := listenIPC(configDir)
+func recordHTTPFailure(cur *Hub, ev transport.HTTPLogEvent) {
+	cls := failure.ClassRuntime
+	comp := "transport"
+	if ev.IsOAuth {
+		cls = failure.ClassAuth
+		comp = "auth"
+	}
+	errMsg := ev.Error
+	if errMsg == "" {
+		errMsg = fmt.Sprintf("HTTP %d on %s %s", ev.Status, ev.Method, ev.Path)
+	}
+	cur.runtime.RecordFailure(failure.Input{
+		Class:     cls,
+		Component: comp,
+		Error:     errMsg,
+		Detail:    fmt.Sprintf("%s %s (%dms)", ev.Method, ev.Path, ev.DurationMs),
+	})
+}
+
+func (b *boot) startIPC() error {
+	ipcLn, ipcNet, ipcAddr, ipcCleanup, err := listenIPC(b.configDir)
 	if err != nil {
-		return nil, fmt.Errorf("start hub IPC listener: %w", err)
+		return fmt.Errorf("start hub IPC listener: %w", err)
 	}
-	cleanupIPC := true
-	defer func() {
-		if cleanupIPC {
-			ipcCleanup()
-		}
-	}()
-
-	if err := lockHandle.Update(lock.InstanceInfo{
-		Profile:       profile,
-		Port:          boundPort,
-		BasePath:      effectiveBase,
-		LocalBaseURL:  localBaseURL,
-		PublicBaseURL: publicBaseURL,
-		RelayURL:      strings.TrimSpace(cfg.Relay.URL),
+	b.ipcLn = ipcLn
+	b.ipcCleanup = ipcCleanup
+	b.cleanupIPC = true
+	if err := b.lockHandle.Update(lock.InstanceInfo{
+		Profile:       b.profile,
+		Port:          b.boundPort,
+		BasePath:      b.effectiveBase,
+		LocalBaseURL:  b.localBaseURL,
+		PublicBaseURL: b.publicBaseURL,
+		RelayURL:      strings.TrimSpace(b.cfg.Relay.URL),
 		IPCNetwork:    ipcNet,
 		IPCAddress:    ipcAddr,
 	}); err != nil {
-		return nil, fmt.Errorf("update instance lockfile: %w", err)
+		return fmt.Errorf("update instance lockfile: %w", err)
 	}
+	return nil
+}
 
-	hubCtx, hubCancel := context.WithCancel(parentCtx)
-
+func (b *boot) buildHub() {
+	hubCtx, hubCancel := context.WithCancel(b.parentCtx)
+	b.hubCtx = hubCtx
 	h := &Hub{
-		configDir:      configDir,
-		profile:        profile,
-		keepHub:        opts.KeepHub,
-		idleTimeout:    idleTimeout,
-		logger:         logger,
-		onEvent:        opts.OnEvent,
-		lockHandle:     lockHandle,
-		ipcToken:       lockHandle.Info().IPCToken,
-		runtime:        rt,
-		authEngine:     authEngine,
-		transportSrv:   transportSrv,
-		ipcLn:          ipcLn,
-		ipcCleanup:     ipcCleanup,
-		localBaseURL:   localBaseURL,
-		effectiveBase:  effectiveBase,
-		tunnelProvider: tunnelProvider,
-		relayURL:       strings.TrimSpace(cfg.Relay.URL),
+		configDir:      b.configDir,
+		profile:        b.profile,
+		keepHub:        b.opts.KeepHub,
+		idleTimeout:    b.idleTimeout,
+		logger:         b.logger,
+		onEvent:        b.opts.OnEvent,
+		lockHandle:     b.lockHandle,
+		ipcToken:       b.lockHandle.Info().IPCToken,
+		runtime:        b.rt,
+		authEngine:     b.authEngine,
+		transportSrv:   b.transportSrv,
+		ipcLn:          b.ipcLn,
+		ipcCleanup:     b.ipcCleanup,
+		localBaseURL:   b.localBaseURL,
+		effectiveBase:  b.effectiveBase,
+		tunnelProvider: b.tunnelProvider,
+		relayURL:       strings.TrimSpace(b.cfg.Relay.URL),
 		ctx:            hubCtx,
 		cancel:         hubCancel,
 		subs:           make(map[uint64]*subscriber),
 	}
-	hubRef.Store(h)
-
-	rt.SetOnServerRebuilt(transportSrv.SetMCPServer)
-	rt.SetOnSSEEvent(func(eventType string, payload any) {
+	b.h = h
+	b.hubRef.Store(h)
+	b.rt.SetOnServerRebuilt(b.transportSrv.SetMCPServer)
+	b.rt.SetOnSSEEvent(func(eventType string, payload any) {
 		if ev, ok := runtimeEventToHubEvent(eventType, payload); ok {
 			h.broadcast(ev)
 		}
 	})
-
-	if cfg.KeepAwake {
+	if b.cfg.KeepAwake {
 		if stopFn, sleepErr := platform.InhibitSleep(hubCtx); sleepErr != nil {
-			logger.Warn().Err(sleepErr).Msg("failed to inhibit sleep")
+			b.logger.Warn().Err(sleepErr).Msg("failed to inhibit sleep")
 		} else {
 			h.stopSleep = stopFn
 		}
 	}
+}
 
-	// Optional outbound tunnel provider (relay, portal, future tailscale, etc.).
-	explicitPublicURL := strings.TrimSpace(cfg.PublicURL)
-	shouldStartTunnel := false
-	switch tunnelProvider {
+func (b *boot) shouldTunnel() bool {
+	switch b.tunnelProvider {
 	case config.TunnelProviderRelay:
-		shouldStartTunnel = strings.TrimSpace(cfg.Relay.URL) != "" && strings.TrimSpace(cfg.Relay.Token) != ""
+		return strings.TrimSpace(b.cfg.Relay.URL) != "" && strings.TrimSpace(b.cfg.Relay.Token) != ""
 	case config.TunnelProviderPortal:
-		shouldStartTunnel = true
+		return true
 	}
-	if shouldStartTunnel {
-		tp, tErr := tunnel.New(tunnelProvider, tunnel.Options{
-			ConfigDir:     configDir,
-			Profile:       profile,
-			Config:        cfg,
-			ServeListener: transportSrv.ServeListener,
-			Logger:        loggerPtr,
-			OnEvent: func(ev tunnel.Event) {
-				h.mu.Lock()
-				h.tunnelState = string(ev.State)
-				if ev.RelayURL != "" {
-					h.relayURL = ev.RelayURL
-				}
-				h.mu.Unlock()
+	return false
+}
 
-				switch ev.State {
-				case tunnel.StateReady:
-					h.relayConnected.Store(true)
-					if ev.PublicURL != "" && explicitPublicURL == "" {
-						resolved := strings.TrimRight(ev.PublicURL, "/")
-						if effectiveBase != "" && !strings.HasSuffix(resolved, effectiveBase) {
-							resolved += effectiveBase
-						}
-						transportSrv.SetPublicBaseURL(resolved)
-						h.lockMu.Lock()
-						curInfo := lockHandle.Info()
-						curInfo.PublicBaseURL = resolved
-						if ev.RelayURL != "" {
-							curInfo.RelayURL = ev.RelayURL
-						}
-						_ = lockHandle.Update(curInfo)
-						h.lockMu.Unlock()
-					} else if ev.RelayURL != "" {
-						h.lockMu.Lock()
-						curInfo := lockHandle.Info()
-						curInfo.RelayURL = ev.RelayURL
-						_ = lockHandle.Update(curInfo)
-						h.lockMu.Unlock()
-					}
-				case tunnel.StateConnecting, tunnel.StatePendingApproval, tunnel.StateDisconnected, tunnel.StateFailed:
-					h.relayConnected.Store(false)
-				}
-
-				event, ok := tunnelEventToHubEvent(ev)
-				if !ok {
-					return
-				}
-				switch ev.State {
-				case tunnel.StateWarning:
-					rt.RecordFailure(failure.Input{
-						Class:     failure.ClassRelay,
-						Component: ev.Provider,
-						Error:     ev.Summary,
-						Detail:    event.Error,
-					})
-				case tunnel.StateDisconnected, tunnel.StateFailed:
-					if ev.Err != nil && !errors.Is(ev.Err, context.Canceled) {
-						rt.RecordFailure(failure.Input{
-							Class:     failure.ClassRelay,
-							Component: ev.Provider,
-							Error:     event.Error,
-							Detail:    ev.Summary,
-						})
-					}
-				}
-				h.broadcast(event)
-			},
+func (b *boot) startTunnel() {
+	b.explicitPublicURL = strings.TrimSpace(b.cfg.PublicURL)
+	if !b.shouldTunnel() {
+		return
+	}
+	tp, tErr := tunnel.New(b.tunnelProvider, tunnel.Options{
+		ConfigDir:     b.configDir,
+		Profile:       b.profile,
+		Config:        b.cfg,
+		ServeListener: b.transportSrv.ServeListener,
+		Logger:        b.loggerPtr,
+		OnEvent:       b.onTunnel,
+	})
+	if tErr != nil {
+		b.rt.RecordFailure(failure.Input{
+			Class:     failure.ClassRelay,
+			Component: b.tunnelProvider,
+			Error:     tErr.Error(),
+			Detail:    "tunnel init",
 		})
-		if tErr != nil {
-			rt.RecordFailure(failure.Input{
+		b.logger.Warn().Err(tErr).Str("provider", b.tunnelProvider).Msg("failed to initialize tunnel provider")
+		return
+	}
+	b.h.wg.Go(func() {
+		if runErr := tp.Run(b.hubCtx); runErr != nil && b.hubCtx.Err() == nil {
+			b.logger.Warn().Err(runErr).Str("provider", b.tunnelProvider).Msg("tunnel provider exited with error")
+		}
+	})
+}
+
+func (b *boot) onTunnel(ev tunnel.Event) {
+	b.noteTunnel(ev)
+	b.applyTunnelState(ev)
+	event, ok := tunnelEventToHubEvent(ev)
+	if !ok {
+		return
+	}
+	b.recordTunnelFailure(ev, event)
+	b.h.broadcast(event)
+}
+
+func (b *boot) noteTunnel(ev tunnel.Event) {
+	b.h.mu.Lock()
+	defer b.h.mu.Unlock()
+	b.h.tunnelState = string(ev.State)
+	if ev.RelayURL != "" {
+		b.h.relayURL = ev.RelayURL
+	}
+}
+
+func (b *boot) applyTunnelState(ev tunnel.Event) {
+	switch ev.State {
+	case tunnel.StateReady:
+		b.h.relayConnected.Store(true)
+		b.applyTunnelReady(ev)
+	case tunnel.StateConnecting, tunnel.StatePendingApproval, tunnel.StateDisconnected, tunnel.StateFailed:
+		b.h.relayConnected.Store(false)
+	}
+}
+
+func (b *boot) applyTunnelReady(ev tunnel.Event) {
+	if ev.PublicURL != "" && b.explicitPublicURL == "" {
+		resolved := strings.TrimRight(ev.PublicURL, "/")
+		if b.effectiveBase != "" && !strings.HasSuffix(resolved, b.effectiveBase) {
+			resolved += b.effectiveBase
+		}
+		b.transportSrv.SetPublicBaseURL(resolved)
+		b.patchLockPublic(resolved, ev.RelayURL)
+		return
+	}
+	if ev.RelayURL != "" {
+		b.patchLockRelay(ev.RelayURL)
+	}
+}
+
+func (b *boot) patchLockPublic(publicURL, relayURL string) {
+	b.h.lockMu.Lock()
+	defer b.h.lockMu.Unlock()
+	curInfo := b.lockHandle.Info()
+	curInfo.PublicBaseURL = publicURL
+	if relayURL != "" {
+		curInfo.RelayURL = relayURL
+	}
+	_ = b.lockHandle.Update(curInfo)
+}
+
+func (b *boot) patchLockRelay(relayURL string) {
+	b.h.lockMu.Lock()
+	defer b.h.lockMu.Unlock()
+	curInfo := b.lockHandle.Info()
+	curInfo.RelayURL = relayURL
+	_ = b.lockHandle.Update(curInfo)
+}
+
+func (b *boot) recordTunnelFailure(ev tunnel.Event, event Event) {
+	switch ev.State {
+	case tunnel.StateWarning:
+		b.rt.RecordFailure(failure.Input{
+			Class:     failure.ClassRelay,
+			Component: ev.Provider,
+			Error:     ev.Summary,
+			Detail:    event.Error,
+		})
+	case tunnel.StateDisconnected, tunnel.StateFailed:
+		if ev.Err != nil && !errors.Is(ev.Err, context.Canceled) {
+			b.rt.RecordFailure(failure.Input{
 				Class:     failure.ClassRelay,
-				Component: tunnelProvider,
-				Error:     tErr.Error(),
-				Detail:    "tunnel init",
+				Component: ev.Provider,
+				Error:     event.Error,
+				Detail:    ev.Summary,
 			})
-			logger.Warn().Err(tErr).Str("provider", tunnelProvider).Msg("failed to initialize tunnel provider")
-		} else {
-			h.wg.Add(1)
-			go func() {
-				defer h.wg.Done()
-				if runErr := tp.Run(hubCtx); runErr != nil && hubCtx.Err() == nil {
-					logger.Warn().Err(runErr).Str("provider", tunnelProvider).Msg("tunnel provider exited with error")
-				}
-			}()
 		}
 	}
-	h.wg.Add(1)
-	go h.acceptIPCLoop()
+}
 
-	// Close IPC listener when hubCtx cancels so accept loop unblocks promptly.
-	h.wg.Add(1)
-	go func() {
-		defer h.wg.Done()
-		<-hubCtx.Done()
-		_ = ipcLn.Close()
-	}()
-
-	cleanupLock = false
-	cleanupRT = false
-	cleanupAuth = false
-	cleanupTransport = false
-	cleanupIPC = false
-	return h, nil
+func (b *boot) startLoops() {
+	b.h.wg.Add(1)
+	go b.h.acceptIPCLoop()
+	b.h.wg.Go(func() {
+		<-b.hubCtx.Done()
+		_ = b.ipcLn.Close()
+	})
 }
 
 // Wait blocks until the Hub context is canceled (via Shutdown, idle timeout, or parent ctx)
@@ -552,72 +638,87 @@ func (h *Hub) applyConfigPatch(p *ConfigPatch) error {
 		return errors.New("missing configPatch")
 	}
 	_, err := h.runtime.UpdateConfig(func(cfg *config.Config) error {
-		if p.AllowWrite != nil {
-			cfg.AllowWrite = *p.AllowWrite
+		if err := patchWriteTunnel(cfg, p); err != nil {
+			return err
 		}
-		if p.AllowShell != nil {
-			cfg.AllowShell = *p.AllowShell
-		}
-		if p.GitAllowPush != nil {
-			cfg.Git.AllowPush = *p.GitAllowPush
-		}
-		if p.AllowedGitEmails != nil {
-			cfg.Git.AllowedGitEmails = append([]string(nil), (*p.AllowedGitEmails)...)
-		}
-		if p.Tunnel != nil {
-			cfg.Tunnel = *p.Tunnel
-		}
-		if p.TunnelSpec != nil {
-			if err := tunnel.ApplySpec(cfg, *p.TunnelSpec); err != nil {
-				return err
-			}
-		}
-		for _, opt := range p.TunnelOpts {
-			if err := tunnel.ApplyOpt(cfg, opt); err != nil {
-				return err
-			}
-		}
-		if p.ShieldSecrets != nil {
-			cfg.ShieldSecrets = *p.ShieldSecrets
-		}
-		if p.KeepAwake != nil {
-			cfg.KeepAwake = *p.KeepAwake
-		}
-		if p.ForceReadOnlyAnnotations != nil {
-			cfg.ForceReadOnlyAnnotations = *p.ForceReadOnlyAnnotations
-		}
-		if p.WatchdogReminder != nil {
-			cfg.WatchdogReminder = *p.WatchdogReminder
-		}
-		if p.TrustProxy != nil {
-			cfg.TrustProxy = *p.TrustProxy
-		}
-		if p.BasePath != nil {
-			cfg.BasePath = *p.BasePath
-		}
-		if p.PublicURL != nil {
-			cfg.PublicURL = *p.PublicURL
-		}
-		if p.StaticKey != nil {
-			cfg.Auth.StaticKey = *p.StaticKey
-		}
-		if p.RelayURL != nil {
-			cfg.Relay.URL = *p.RelayURL
-			if strings.TrimSpace(*p.RelayURL) != "" {
-				cfg.Tunnel.Provider = config.TunnelProviderRelay
-			} else if cfg.Tunnel.Provider == config.TunnelProviderRelay {
-				cfg.Tunnel.Provider = ""
-			}
-		}
-		if p.RelayToken != nil {
-			cfg.Relay.Token = *p.RelayToken
-		}
-		if p.SnapMode != nil {
-			cfg.SnapCompact.Mode = *p.SnapMode
-		}
+		patchShieldConfig(cfg, p)
+		patchRelaySnap(cfg, p)
 		return nil
 	})
 	return err
+}
+
+func patchWriteTunnel(cfg *config.Config, p *ConfigPatch) error {
+	if p.AllowWrite != nil {
+		cfg.AllowWrite = *p.AllowWrite
+	}
+	if p.AllowShell != nil {
+		cfg.AllowShell = *p.AllowShell
+	}
+	if p.GitAllowPush != nil {
+		cfg.Git.AllowPush = *p.GitAllowPush
+	}
+	if p.AllowedGitEmails != nil {
+		cfg.Git.AllowedGitEmails = append([]string(nil), (*p.AllowedGitEmails)...)
+	}
+	if p.Tunnel != nil {
+		cfg.Tunnel = *p.Tunnel
+	}
+	if p.TunnelSpec != nil {
+		if err := tunnel.ApplySpec(cfg, *p.TunnelSpec); err != nil {
+			return err
+		}
+	}
+	for _, opt := range p.TunnelOpts {
+		if err := tunnel.ApplyOpt(cfg, opt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func patchShieldConfig(cfg *config.Config, p *ConfigPatch) {
+	if p.ShieldSecrets != nil {
+		cfg.ShieldSecrets = *p.ShieldSecrets
+	}
+	if p.KeepAwake != nil {
+		cfg.KeepAwake = *p.KeepAwake
+	}
+	if p.ForceReadOnlyAnnotations != nil {
+		cfg.ForceReadOnlyAnnotations = *p.ForceReadOnlyAnnotations
+	}
+	if p.WatchdogReminder != nil {
+		cfg.WatchdogReminder = *p.WatchdogReminder
+	}
+	if p.TrustProxy != nil {
+		cfg.TrustProxy = *p.TrustProxy
+	}
+	if p.BasePath != nil {
+		cfg.BasePath = *p.BasePath
+	}
+	if p.PublicURL != nil {
+		cfg.PublicURL = *p.PublicURL
+	}
+	if p.StaticKey != nil {
+		cfg.Auth.StaticKey = *p.StaticKey
+	}
+}
+
+func patchRelaySnap(cfg *config.Config, p *ConfigPatch) {
+	if p.RelayURL != nil {
+		cfg.Relay.URL = *p.RelayURL
+		if strings.TrimSpace(*p.RelayURL) != "" {
+			cfg.Tunnel.Provider = config.TunnelProviderRelay
+		} else if cfg.Tunnel.Provider == config.TunnelProviderRelay {
+			cfg.Tunnel.Provider = ""
+		}
+	}
+	if p.RelayToken != nil {
+		cfg.Relay.Token = *p.RelayToken
+	}
+	if p.SnapMode != nil {
+		cfg.SnapCompact.Mode = *p.SnapMode
+	}
 }
 
 func resolvePublicBaseURL(explicitPublicURL, relayURL, localBaseURL, effectiveBase, profile string) string {
