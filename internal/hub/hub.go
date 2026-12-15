@@ -107,6 +107,7 @@ type boot struct {
 	ipcCleanup        func()
 	tunnelProvider    string
 	effectiveBase     string
+	activeRelayURL    string
 	explicitPublicURL string
 	boundPort         int
 	localBaseURL      string
@@ -244,15 +245,18 @@ func (b *boot) startRuntime() error {
 	return nil
 }
 
-func (b *boot) basePath() string {
-	rawBase := b.cfg.BasePath
-	if rawBase == "" && b.tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(b.cfg.Relay.URL) != "" {
-		rawBase = relay.RelayBasePath(b.cfg.Relay.URL)
+func profileRoute(cfg *config.Config, profile, provider string) (prefix, relayURL string) {
+	prefix = cfg.BasePath
+	if provider == config.TunnelProviderPortal {
+		return prefix, ""
 	}
-	if b.tunnelProvider == config.TunnelProviderPortal {
-		return rawBase
+	if provider == config.TunnelProviderRelay {
+		relayURL = strings.TrimSpace(cfg.Relay.URL)
+		if prefix == "" && relayURL != "" {
+			prefix = relay.RelayBasePath(relayURL)
+		}
 	}
-	return config.ProfilePathPrefix(rawBase, b.profile)
+	return config.ProfilePathPrefix(prefix, profile), relayURL
 }
 
 func (b *boot) authConfig() config.AuthConfig {
@@ -269,7 +273,7 @@ func (b *boot) authConfig() config.AuthConfig {
 
 func (b *boot) startTransport() error {
 	b.tunnelProvider = b.cfg.EffectiveTunnelProvider()
-	b.effectiveBase = b.basePath()
+	b.effectiveBase, b.activeRelayURL = profileRoute(b.cfg, b.profile, b.tunnelProvider)
 	authEngine, err := auth.NewEngine(auth.Options{
 		ConfigDir:  b.configDir,
 		Profile:    b.profile,
@@ -309,7 +313,7 @@ func (b *boot) startTransport() error {
 	if transportSrv.Addr() == "" {
 		b.localBaseURL = fmt.Sprintf("http://127.0.0.1:%d", b.boundPort)
 	}
-	b.publicBaseURL = resolvePublicBaseURL(b.cfg.PublicURL, b.cfg.Relay.URL, b.localBaseURL, b.effectiveBase, b.profile)
+	b.publicBaseURL = resolvePublicBaseURL(b.cfg.PublicURL, b.activeRelayURL, b.localBaseURL, b.effectiveBase, b.profile)
 	transportSrv.SetPublicBaseURL(b.publicBaseURL)
 	return nil
 }
@@ -358,7 +362,7 @@ func (b *boot) startIPC() error {
 		BasePath:      b.effectiveBase,
 		LocalBaseURL:  b.localBaseURL,
 		PublicBaseURL: b.publicBaseURL,
-		RelayURL:      strings.TrimSpace(b.cfg.Relay.URL),
+		RelayURL:      b.activeRelayURL,
 		IPCNetwork:    ipcNet,
 		IPCAddress:    ipcAddr,
 	}); err != nil {
@@ -387,7 +391,7 @@ func (b *boot) buildHub() {
 		localBaseURL:   b.localBaseURL,
 		effectiveBase:  b.effectiveBase,
 		tunnelProvider: b.tunnelProvider,
-		relayURL:       strings.TrimSpace(b.cfg.Relay.URL),
+		relayURL:       b.activeRelayURL,
 		ctx:            hubCtx,
 		cancel:         hubCancel,
 		subs:           make(map[uint64]*subscriber),
@@ -412,7 +416,7 @@ func (b *boot) buildHub() {
 func (b *boot) shouldTunnel() bool {
 	switch b.tunnelProvider {
 	case config.TunnelProviderRelay:
-		return strings.TrimSpace(b.cfg.Relay.URL) != "" && strings.TrimSpace(b.cfg.Relay.Token) != ""
+		return b.activeRelayURL != "" && strings.TrimSpace(b.cfg.Relay.Token) != ""
 	case config.TunnelProviderPortal:
 		return true
 	}
@@ -721,6 +725,12 @@ func patchRelaySnap(cfg *config.Config, p *ConfigPatch) {
 	if p.SnapMode != nil {
 		cfg.SnapCompact.Mode = *p.SnapMode
 	}
+}
+
+func OfflineBaseURL(cfg *config.Config, profile, provider string) string {
+	prefix, relayURL := profileRoute(cfg, profile, provider)
+	local := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
+	return resolvePublicBaseURL(cfg.PublicURL, relayURL, local, prefix, profile)
 }
 
 func resolvePublicBaseURL(explicitPublicURL, relayURL, localBaseURL, effectiveBase, profile string) string {

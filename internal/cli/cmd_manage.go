@@ -3,14 +3,12 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/spf13/cobra"
 
 	"gosuda.org/webjjonku/internal/auth"
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/hub"
-	"gosuda.org/webjjonku/internal/relay"
 )
 
 func newStatusCmd(flags *cliFlags) *cobra.Command {
@@ -70,7 +68,7 @@ func printOfflineStatus(out *cliOutput, flags *cliFlags, profile, source, config
 		return fmt.Errorf("load config: %w", cfgErr)
 	}
 	tunnelProvider := cfg.EffectiveTunnelProvider()
-	pubBase := statusPubBase(cfg, profile, tunnelProvider)
+	pubBase := hub.OfflineBaseURL(cfg, profile, tunnelProvider)
 	authEng, authErr := auth.NewEngine(auth.Options{
 		ConfigDir:     configDir,
 		Profile:       profile,
@@ -113,29 +111,6 @@ func printOfflineStatus(out *cliOutput, flags *cliFlags, profile, source, config
 		fmt.Fprintf(out, "MCP URL:    %s\n", u)
 	}
 	return out.err
-}
-
-func statusPubBase(cfg *config.Config, profile, tunnelProvider string) string {
-	rawBase := cfg.BasePath
-	if rawBase == "" && tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(cfg.Relay.URL) != "" {
-		rawBase = relay.RelayBasePath(cfg.Relay.URL)
-	}
-	prefix := config.ProfilePathPrefix(rawBase, profile)
-	if tunnelProvider == config.TunnelProviderPortal {
-		// Portal Local TLS gives each profile its own dedicated HTTPS origin,
-		// so mount directly at root /mcp unless an explicit basePath is set.
-		prefix = rawBase
-	}
-	localBase := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
-	pubBase := localBase + prefix
-	if strings.TrimSpace(cfg.PublicURL) != "" {
-		pubBase = strings.TrimRight(cfg.PublicURL, "/")
-	} else if tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(cfg.Relay.URL) != "" {
-		if derived := relay.DerivePublicBaseURL(cfg.Relay.URL, profile); derived != "" {
-			pubBase = derived
-		}
-	}
-	return pubBase
 }
 
 func statusAuthCfg(authCfg config.AuthConfig, tunnelProvider string) config.AuthConfig {
