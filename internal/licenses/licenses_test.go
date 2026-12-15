@@ -21,6 +21,16 @@ func TestEmbeddedBundleCompletenessAndNoticeSync(t *testing.T) {
 		t.Fatal("bundle.Entries is empty")
 	}
 
+	have := indexBundleEntries(t, bundle)
+	checkRequiredEntries(t, have)
+	checkStdLicenseFile(t, have)
+	checkGoModCoverage(t, have)
+	checkNoticeSync(t, bundle)
+}
+
+func indexBundleEntries(t *testing.T, bundle Bundle) map[string]Entry {
+	t.Helper()
+
 	have := make(map[string]Entry, len(bundle.Entries))
 	for _, e := range bundle.Entries {
 		if e.Module == "" {
@@ -36,8 +46,12 @@ func TestEmbeddedBundleCompletenessAndNoticeSync(t *testing.T) {
 		}
 		have[e.Module] = e
 	}
+	return have
+}
 
-	// Project and Go standard library MUST be present.
+func checkRequiredEntries(t *testing.T, have map[string]Entry) {
+	t.Helper()
+
 	for _, required := range []string{
 		"gosuda.org/webjjonku",
 		"std",
@@ -50,8 +64,11 @@ func TestEmbeddedBundleCompletenessAndNoticeSync(t *testing.T) {
 			t.Errorf("embedded license bundle missing required component %q", required)
 		}
 	}
+}
 
-	// Verify std entry includes LICENSE and PATENTS.
+func checkStdLicenseFile(t *testing.T, have map[string]Entry) {
+	t.Helper()
+
 	stdEntry := have["std"]
 	hasStdLicense := false
 	for _, f := range stdEntry.Files {
@@ -62,18 +79,19 @@ func TestEmbeddedBundleCompletenessAndNoticeSync(t *testing.T) {
 	if !hasStdLicense {
 		t.Errorf("std entry missing LICENSE file: %+v", stdEntry.Files)
 	}
+}
 
-	// Verify every module required in go.mod is covered in the embedded bundle.
+func checkGoModCoverage(t *testing.T, have map[string]Entry) {
+	t.Helper()
+
 	repoRoot := filepath.Join("..", "..")
 	goModBytes, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
-	for _, line := range strings.Split(string(goModBytes), "\n") {
+	for line := range strings.SplitSeq(string(goModBytes), "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "//") ||
-			strings.HasPrefix(line, "module ") || strings.HasPrefix(line, "go ") ||
-			strings.HasPrefix(line, "require") || line == ")" {
+		if skipGoModLine(line) {
 			continue
 		}
 		fields := strings.Fields(line)
@@ -85,8 +103,18 @@ func TestEmbeddedBundleCompletenessAndNoticeSync(t *testing.T) {
 			t.Errorf("go.mod dependency %q is missing from embedded license bundle; run `go generate ./internal/licenses`", modPath)
 		}
 	}
+}
 
-	// Verify THIRD_PARTY_LICENSES.txt matches RenderText output.
+func skipGoModLine(line string) bool {
+	return line == "" || strings.HasPrefix(line, "//") ||
+		strings.HasPrefix(line, "module ") || strings.HasPrefix(line, "go ") ||
+		strings.HasPrefix(line, "require") || line == ")"
+}
+
+func checkNoticeSync(t *testing.T, bundle Bundle) {
+	t.Helper()
+
+	repoRoot := filepath.Join("..", "..")
 	noticeBytes, err := os.ReadFile(filepath.Join(repoRoot, "THIRD_PARTY_LICENSES.txt"))
 	if err != nil {
 		t.Fatalf("read THIRD_PARTY_LICENSES.txt: %v", err)
