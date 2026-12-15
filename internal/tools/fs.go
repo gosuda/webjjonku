@@ -778,7 +778,7 @@ func RegisterFSTools(deps *Deps) []ToolDef {
 				res, err := engine.Glob(ctx, search.GlobRequest{
 					Pattern:    args.Pattern,
 					Path:       args.Path,
-					MaxResults: limit,
+					MaxResults: min(limit, 500),
 				})
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}

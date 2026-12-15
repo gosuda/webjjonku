@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -384,6 +385,20 @@ func TestWorkspaceToolsEndToEnd(t *testing.T) {
 		if !strings.Contains(briefOut.Text, want) {
 			t.Errorf("get_agent_brief missing %q", want)
 		}
+	}
+}
+
+func TestGlobBoundsOversizedRequests(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, false)
+	for i := range 501 {
+		if err := os.WriteFile(filepath.Join(h.repo, strconv.Itoa(i)+".log"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := h.call("glob", map[string]any{"pattern": "*.log", "limit": 501})
+	if got.IsError || !strings.Contains(got.Text, "1 more matches omitted") {
+		t.Fatalf("expected one omitted match beyond the public limit: %s", got.Text)
 	}
 }
 
