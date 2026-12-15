@@ -11,6 +11,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/chatctx"
 	"gosuda.org/webjjonku/internal/execmgr"
+	"gosuda.org/webjjonku/internal/workspace"
 )
 
 // RegisterExecTools registers Category D tools (15-16): exec_command, write_stdin.
@@ -68,36 +69,9 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 				}
 
 				chatID := chatctx.FromContext(ctx)
-				rootPath := deps.Workspace.ActiveRootFor(chatID)
-				if strings.TrimSpace(args.Workspace) != "" {
-					wsRoot, rErr := deps.Workspace.RootForWorkspaceHintFor(chatID, args.Workspace, "workdir")
-					if rErr != nil {
-						return ToolOutcome{IsError: true, Text: rErr.Error()}
-					}
-					rootPath = wsRoot
-				}
-				const attachFirst = "attach a workspace before running exec_command"
-				workdir := rootPath
-				if args.Workdir != "" {
-					resolved, err := deps.Workspace.ResolvePathInWorkspaceFor(chatID, args.Workspace, args.Workdir)
-					if err != nil {
-						if rootPath == "" {
-							return ToolOutcome{IsError: true, Text: err.Error() + "; " + attachFirst}
-						}
-						return ToolOutcome{IsError: true, Text: err.Error()}
-					}
-					info, statErr := os.Stat(resolved.AbsPath)
-					if statErr != nil {
-						return ToolOutcome{IsError: true, Text: fmt.Sprintf("workdir %q: %v", args.Workdir, statErr)}
-					}
-					if !info.IsDir() {
-						return ToolOutcome{IsError: true, Text: fmt.Sprintf("workdir %q is not a directory", args.Workdir)}
-					}
-					workdir = resolved.AbsPath
-					rootPath = resolved.Root
-				}
-				if workdir == "" {
-					return ToolOutcome{IsError: true, Text: "no active workspace; " + attachFirst}
+				rootPath, workdir, err := resolveExecWorkdir(deps.Workspace, chatID, args.Workspace, args.Workdir)
+				if err != nil {
+					return ToolOutcome{IsError: true, Text: err.Error()}
 				}
 
 				if deps.Checkpoints != nil {
@@ -211,6 +185,40 @@ func RegisterExecTools(deps *Deps) []ToolDef {
 			},
 		},
 	}
+}
+
+func resolveExecWorkdir(ws *workspace.Manager, chatID, workspaceRef, requested string) (root, workdir string, err error) {
+	const attachFirst = "attach a workspace before running exec_command"
+	if strings.TrimSpace(workspaceRef) == "" {
+		root = ws.ActiveRootFor(chatID)
+	} else {
+		root, err = ws.RootForWorkspaceHintFor(chatID, workspaceRef, "workdir")
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if requested == "" {
+		if root == "" {
+			return "", "", errors.New("no active workspace; " + attachFirst)
+		}
+		return root, root, nil
+	}
+
+	resolved, err := ws.ResolvePathInWorkspaceFor(chatID, workspaceRef, requested)
+	if err != nil {
+		if root == "" {
+			err = fmt.Errorf("%w; %s", err, attachFirst)
+		}
+		return "", "", err
+	}
+	info, err := os.Stat(resolved.AbsPath)
+	if err != nil {
+		return "", "", fmt.Errorf("workdir %q: %w", requested, err)
+	}
+	if !info.IsDir() {
+		return "", "", fmt.Errorf("workdir %q is not a directory", requested)
+	}
+	return resolved.Root, resolved.AbsPath, nil
 }
 
 func formatExecResult(res execmgr.ExecResult, chatID string, watchdogReminder bool) string {

@@ -373,23 +373,7 @@ func buildToolLiveEvent(
 		}
 
 	case "set_project_root":
-		if info, ok := outcome.LiveMeta.(workspace.RootInfo); ok && !outcome.IsError {
-			ev.Workspace = info.Path
-			ev.TargetPath = info.Path
-			detail := ""
-			if info.Worktree {
-				addMeta("worktree", "true")
-				detail = "(worktree)"
-			}
-			ev.Entries = append(ev.Entries, LiveEntry{
-				Badge:  "root",
-				Tone:   "green",
-				Path:   info.Path,
-				Detail: detail,
-			})
-		} else if p, ok := parsedArgs["path"].(string); ok {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		}
+		populateProjectSelectionLive(&ev, parsedArgs, outcome, resolveArgPath, addMeta)
 
 	case "get_environment":
 		ev.TargetPath = ev.Workspace
@@ -1690,6 +1674,31 @@ func populateUpdatePlanLive(ev *ToolLiveEvent, parsedArgs map[string]any, mask f
 	if pend > 0 {
 		addMeta("pending", strconv.Itoa(pend))
 	}
+}
+
+func populateProjectSelectionLive(
+	ev *ToolLiveEvent,
+	parsedArgs map[string]any,
+	outcome tools.ToolOutcome,
+	resolveArgPath func(string) (string, string),
+	addMeta func(string, string),
+) {
+	info, ok := outcome.LiveMeta.(workspace.RootInfo)
+	if outcome.IsError || !ok {
+		if path, ok := parsedArgs["path"].(string); ok {
+			ev.TargetPath, ev.TargetExtra = resolveArgPath(path)
+		}
+		return
+	}
+
+	ev.Workspace = info.Path
+	ev.TargetPath = info.Path
+	entry := LiveEntry{Badge: "root", Tone: "green", Path: info.Path}
+	if info.Worktree {
+		addMeta("worktree", "true")
+		entry.Detail = "(worktree)"
+	}
+	ev.Entries = append(ev.Entries, entry)
 }
 
 func populateListProjectsLive(ev *ToolLiveEvent, meta tools.ProjectListLiveMeta, mask func(string) string, addMeta func(string, string)) {
