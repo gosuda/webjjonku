@@ -22,6 +22,34 @@ func randomHex(nBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+func checkRegularBounded(info os.FileInfo, relPath string, maxBytes int64, detail string) error {
+	if info.IsDir() {
+		return fmt.Errorf("%q is a directory, not a regular file", relPath)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular file%s", relPath, detail)
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return fmt.Errorf("file %q exceeds maximum size limit of %d bytes", relPath, maxBytes)
+	}
+	return nil
+}
+
+func readFileBounded(f *os.File, relPath string, maxBytes int64) ([]byte, error) {
+	var reader io.Reader = f
+	if maxBytes > 0 {
+		reader = io.LimitReader(f, maxBytes+1)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds maximum size limit of %d bytes", relPath, maxBytes)
+	}
+	return data, nil
+}
+
 func readFileConfinedFor(m *workspace.Manager, chatID, target string, maxBytes int64) (workspace.ResolvedPath, []byte, error) {
 	if m == nil {
 		return workspace.ResolvedPath{}, nil, errors.New("workspace manager not initialized")
@@ -44,14 +72,8 @@ func readFileConfinedFor(m *workspace.Manager, chatID, target string, maxBytes i
 	if err != nil {
 		return resolved, nil, err
 	}
-	if linfo.IsDir() {
-		return resolved, nil, fmt.Errorf("%q is a directory, not a regular file", resolved.RelPath)
-	}
-	if !linfo.Mode().IsRegular() {
-		return resolved, nil, fmt.Errorf("%q is not a regular file (special file or symlink rejected)", resolved.RelPath)
-	}
-	if maxBytes > 0 && linfo.Size() > maxBytes {
-		return resolved, nil, fmt.Errorf("file %q exceeds maximum size limit of %d bytes", resolved.RelPath, maxBytes)
+	if err := checkRegularBounded(linfo, resolved.RelPath, maxBytes, " (special file or symlink rejected)"); err != nil {
+		return resolved, nil, err
 	}
 
 	f, err := root.Open(resolved.RelPath)
@@ -64,26 +86,13 @@ func readFileConfinedFor(m *workspace.Manager, chatID, target string, maxBytes i
 	if err != nil {
 		return resolved, nil, err
 	}
-	if info.IsDir() {
-		return resolved, nil, fmt.Errorf("%q is a directory, not a regular file", resolved.RelPath)
-	}
-	if !info.Mode().IsRegular() {
-		return resolved, nil, fmt.Errorf("%q is not a regular file", resolved.RelPath)
-	}
-	if maxBytes > 0 && info.Size() > maxBytes {
-		return resolved, nil, fmt.Errorf("file %q exceeds maximum size limit of %d bytes", resolved.RelPath, maxBytes)
-	}
-
-	var reader io.Reader = f
-	if maxBytes > 0 {
-		reader = io.LimitReader(f, maxBytes+1)
-	}
-	data, err := io.ReadAll(reader)
-	if err != nil {
+	if err := checkRegularBounded(info, resolved.RelPath, maxBytes, ""); err != nil {
 		return resolved, nil, err
 	}
-	if maxBytes > 0 && int64(len(data)) > maxBytes {
-		return resolved, nil, fmt.Errorf("file %q exceeds maximum size limit of %d bytes", resolved.RelPath, maxBytes)
+
+	data, err := readFileBounded(f, resolved.RelPath, maxBytes)
+	if err != nil {
+		return resolved, nil, err
 	}
 
 	return resolved, data, nil
@@ -108,6 +117,33 @@ func openUniqueTempFile(root *os.Root, dir string, perm os.FileMode) (*os.File, 
 	return nil, "", errors.New("failed to allocate unique temporary file")
 }
 
+func targetPerm(root *os.Root, relPath string, defaultPerm os.FileMode, preserveExistingPerm bool) (os.FileMode, error) {
+	perm := defaultPerm
+	if perm == 0 {
+		perm = 0o644
+	}
+	linfo, err := root.Lstat(relPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return perm, nil
+		}
+		return 0, err
+	}
+	if linfo.IsDir() {
+		return 0, fmt.Errorf("cannot overwrite directory %q", relPath)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return 0, fmt.Errorf("refusing to overwrite symlink %q", relPath)
+	}
+	if !linfo.Mode().IsRegular() {
+		return 0, fmt.Errorf("cannot overwrite special file %q", relPath)
+	}
+	if preserveExistingPerm && linfo.Mode().Perm() != 0 {
+		perm = linfo.Mode().Perm()
+	}
+	return perm, nil
+}
+
 // writeFileAtomicInRoot atomically writes data to relPath inside root using a same-directory temp file,
 // Sync, Close, and Rename. Existing regular files preserve permissions unless defaultPerm is forced.
 func writeFileAtomicInRoot(root *os.Root, relPath string, data []byte, defaultPerm os.FileMode, preserveExistingPerm bool) error {
@@ -122,26 +158,8 @@ func writeFileAtomicInRoot(root *os.Root, relPath string, data []byte, defaultPe
 		}
 	}
 
-	perm := defaultPerm
-	if perm == 0 {
-		perm = 0o644
-	}
-
-	linfo, err := root.Lstat(relPath)
-	if err == nil {
-		if linfo.IsDir() {
-			return fmt.Errorf("cannot overwrite directory %q", relPath)
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to overwrite symlink %q", relPath)
-		}
-		if !linfo.Mode().IsRegular() {
-			return fmt.Errorf("cannot overwrite special file %q", relPath)
-		}
-		if preserveExistingPerm && linfo.Mode().Perm() != 0 {
-			perm = linfo.Mode().Perm()
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	perm, err := targetPerm(root, relPath, defaultPerm, preserveExistingPerm)
+	if err != nil {
 		return err
 	}
 
