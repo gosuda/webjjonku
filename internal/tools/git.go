@@ -195,8 +195,8 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				"properties": map[string]any{
 					"workspace":     map[string]any{"type": "string", "description": "Attached mount alias from list_projects (for nested git repos under the active root, omit workspace and pass path instead)."},
 					"since":         map[string]any{"type": "string", "enum": []string{"last_diff", "project_open", "git_head"}},
-					"advance":       map[string]any{"type": "boolean"},
-					"include_patch": map[string]any{"type": "boolean"},
+					"advance":       map[string]any{"type": "boolean", "description": "Update this chat's last_diff checkpoint for the whole repository (default true), even when path filters the output. Use false for a preview."},
+					"include_patch": map[string]any{"type": "boolean", "description": "Include the patch (default true). When spilled, read the full patch from the artifact."},
 					"path":          map[string]any{"type": "string", "description": "Relative path or nested git repository subdirectory inside the workspace."},
 				},
 				"additionalProperties": false,
@@ -219,19 +219,6 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 					return ToolOutcome{IsError: true, Text: "checkpoint manager not initialized"}
 				}
 
-				since := args.Since
-				if since == "" {
-					since = gitops.SinceLastDiff
-				}
-				advance := true
-				if args.Advance != nil {
-					advance = *args.Advance
-				}
-				includePatch := true
-				if args.IncludePatch != nil {
-					includePatch = *args.IncludePatch
-				}
-
 				workdir, targetPath, err := resolveGitWorkdirAndFilter(ctx, deps, args.Workspace, args.Path, "path")
 				if err != nil {
 					return ToolOutcome{IsError: true, Text: err.Error()}
@@ -243,9 +230,9 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				}
 				gitCtx := gitops.ContextWithEnv(ctx, deps.Workspace.EnvForPath(workdir))
 				diffRes, err := deps.Checkpoints.ShowDiff(gitCtx, workdir, gitops.ShowDiffRequest{
-					Since:        since,
-					Advance:      &advance,
-					IncludePatch: &includePatch,
+					Since:        args.Since,
+					Advance:      args.Advance,
+					IncludePatch: args.IncludePatch,
 					Path:         targetPath,
 					SessionID:    diffSessionID,
 				})
@@ -255,7 +242,7 @@ func RegisterGitTools(deps *Deps) []ToolDef {
 				return ToolOutcome{
 					Text:       diffRes.Text,
 					Structured: diffRes,
-					LiveMeta:   GitLiveMeta{RepoRoot: workdir, Since: since},
+					LiveMeta:   GitLiveMeta{RepoRoot: workdir, Since: diffRes.Since},
 				}
 			},
 		},
