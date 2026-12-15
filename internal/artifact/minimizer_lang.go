@@ -17,42 +17,50 @@ var (
 
 func minimizePytest(exitCode int, lines []string) string {
 	if exitCode == 0 {
-		var summary string
-		var xlines []string
-		for _, line := range lines {
-			t := strings.TrimSpace(line)
-			if t == "" {
-				continue
-			}
-			if isPytestHeaderLine(t) || rePytestDots.MatchString(t) {
-				continue
-			}
-			if strings.Contains(t, "::") && (strings.Contains(t, " PASSED") || strings.Contains(t, " SKIPPED")) {
-				continue
-			}
-			if strings.HasPrefix(t, "XFAIL ") || strings.HasPrefix(t, "XPASS ") {
-				xlines = append(xlines, t)
-				continue
-			}
-			if m := rePytestSummaryBar.FindStringSubmatch(t); m != nil {
-				lower := strings.ToLower(m[1])
-				if strings.Contains(lower, "passed") || strings.Contains(lower, "skipped") || strings.Contains(lower, "no tests ran") || strings.Contains(lower, "xfailed") {
-					summary = m[1]
-				}
-			}
-		}
-		if summary == "" && len(xlines) == 0 {
-			return ""
-		}
-		var out []string
-		if summary != "" {
-			out = append(out, "pytest: "+summary)
-		}
-		out = append(out, xlines...)
-		return strings.Join(out, "\n") + "\n"
+		return pytestSuccessOutput(lines)
 	}
-
 	return pytestFailureOutput(lines)
+}
+
+func pytestSuccessOutput(lines []string) string {
+	var summary string
+	var xlines []string
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" || isPytestPassNoise(t) {
+			continue
+		}
+		if hasAnyPrefix(t, "XFAIL ", "XPASS ") {
+			xlines = append(xlines, t)
+			continue
+		}
+		if s := pytestPassSummary(t); s != "" {
+			summary = s
+		}
+	}
+	if summary == "" && len(xlines) == 0 {
+		return ""
+	}
+	var out []string
+	if summary != "" {
+		out = append(out, "pytest: "+summary)
+	}
+	out = append(out, xlines...)
+	return strings.Join(out, "\n") + "\n"
+}
+
+func isPytestPassNoise(t string) bool {
+	return isPytestHeaderLine(t) || rePytestDots.MatchString(t) || (strings.Contains(t, "::") && hasAnySubstring(t, " PASSED", " SKIPPED"))
+}
+
+func pytestPassSummary(t string) string {
+	if m := rePytestSummaryBar.FindStringSubmatch(t); m != nil {
+		lower := strings.ToLower(m[1])
+		if hasAnySubstring(lower, "passed", "skipped", "no tests ran", "xfailed") {
+			return m[1]
+		}
+	}
+	return ""
 }
 
 const maxPytestBlocks = 10
@@ -164,26 +172,29 @@ var (
 
 func minimizeNodeTests(exitCode int, lines []string) string {
 	if exitCode == 0 {
-		var out []string
-		for _, line := range lines {
-			t := strings.TrimSpace(line)
-			if t == "" {
-				continue
-			}
-			if isNodePassChatter(t) {
-				continue
-			}
-			if isNodeSummaryLine(t) {
-				out = append(out, t)
-			}
-		}
-		if len(out) == 0 {
-			return ""
-		}
-		return strings.Join(out, "\n") + "\n"
+		return nodeSuccessOutput(lines)
 	}
+	return nodeFailureOutput(lines)
+}
 
-	// exitCode != 0: keep summary lines + failure blocks with 10-line refreshed context.
+func nodeSuccessOutput(lines []string) string {
+	var out []string
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" || isNodePassChatter(t) {
+			continue
+		}
+		if isNodeSummaryLine(t) {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+func nodeFailureOutput(lines []string) string {
 	var out []string
 	matchedFailure := false
 	trailing := 0
@@ -197,77 +208,40 @@ func minimizeNodeTests(exitCode int, lines []string) string {
 		}
 		if trailing > 0 {
 			out = append(out, line)
-			if isNodeErrorContext(t) {
-				trailing = 10
-			} else {
-				trailing--
-			}
+			trailing = nodeNextTrailing(trailing, t)
 			continue
 		}
 		if isNodeSummaryLine(t) {
 			out = append(out, line)
 		}
 	}
-
 	if !matchedFailure {
 		return headTailLines(lines, 80, 80)
 	}
 	return headTailLines(out, 140, 80)
 }
 
+func nodeNextTrailing(trailing int, t string) int {
+	if isNodeErrorContext(t) {
+		return 10
+	}
+	return trailing - 1
+}
+
 func isNodePassChatter(t string) bool {
-	return strings.HasPrefix(t, "console.") ||
-		strings.HasPrefix(t, "Ran all test suites") ||
-		strings.HasPrefix(t, "(pass)") ||
-		strings.HasPrefix(t, "PASS ") ||
-		strings.HasPrefix(t, "\u2713") ||
-		strings.HasPrefix(t, "\u2714") ||
-		strings.HasPrefix(t, "\u221a") ||
-		strings.HasPrefix(t, "\u25cb") ||
-		strings.HasPrefix(t, "RUN ") ||
-		strings.HasPrefix(t, "DEV ")
+	return hasAnyPrefix(t, "console.", "Ran all test suites", "(pass)", "PASS ", "\u2713", "\u2714", "\u221a", "\u25cb", "RUN ", "DEV ")
 }
 
 func isNodeSummaryLine(t string) bool {
-	return strings.HasPrefix(t, "Test Suites:") ||
-		strings.HasPrefix(t, "Tests:") ||
-		strings.HasPrefix(t, "Snapshots:") ||
-		strings.HasPrefix(t, "Time:") ||
-		strings.HasPrefix(t, "Test Files") ||
-		strings.HasPrefix(t, "Duration") ||
-		strings.HasPrefix(t, "Start at") ||
-		reNodePassCount.MatchString(t) ||
-		reBunRanAcross.MatchString(t) ||
-		strings.HasSuffix(t, " pass") ||
-		strings.HasSuffix(t, " fail")
+	return hasAnyPrefix(t, "Test Suites:", "Tests:", "Snapshots:", "Time:", "Test Files", "Duration", "Start at") || reNodePassCount.MatchString(t) || reBunRanAcross.MatchString(t) || strings.HasSuffix(t, " pass") || strings.HasSuffix(t, " fail")
 }
 
 func isNodeFailureTrigger(t, rawLine string) bool {
-	return strings.HasPrefix(t, "(fail)") ||
-		strings.HasPrefix(t, "FAIL ") ||
-		t == "FAILURES" ||
-		strings.Contains(t, "Failed Tests") ||
-		strings.HasPrefix(t, "\u25cf ") ||
-		strings.HasPrefix(t, "\u2715") ||
-		strings.HasPrefix(t, "\u00d7") ||
-		strings.HasPrefix(t, "\u2717") ||
-		strings.HasPrefix(t, "\u276f") ||
-		strings.Contains(t, "Error:") ||
-		strings.Contains(t, "error:") ||
-		strings.Contains(t, "AssertionError") ||
-		strings.Contains(t, "TimeoutError") ||
-		rePlaywrightFail.MatchString(rawLine) ||
-		reCodeFrameLine.MatchString(rawLine)
+	return t == "FAILURES" || strings.Contains(t, "Failed Tests") || hasAnyPrefix(t, "(fail)", "FAIL ", "\u25cf ", "\u2715", "\u00d7", "\u2717", "\u276f") || hasAnySubstring(t, "Error:", "error:", "AssertionError", "TimeoutError") || rePlaywrightFail.MatchString(rawLine) || reCodeFrameLine.MatchString(rawLine)
 }
 
 func isNodeErrorContext(t string) bool {
-	return strings.HasPrefix(t, "at ") ||
-		strings.HasPrefix(t, "Expected") ||
-		strings.HasPrefix(t, "Received") ||
-		strings.HasPrefix(t, ">") ||
-		strings.HasPrefix(t, "|") ||
-		strings.HasPrefix(t, "\u2192") ||
-		reCodeFrameLine.MatchString(t)
+	return hasAnyPrefix(t, "at ", "Expected", "Received", ">", "|", "\u2192") || reCodeFrameLine.MatchString(t)
 }
 
 var (
@@ -418,46 +392,92 @@ var (
 )
 
 func minimizeTSC(lines []string) string {
-	byFile := make(map[string][]string)
-	codeCounts := make(map[string]int)
-	var ungrouped []string
-	totalDiags := 0
-
+	collector := newTSCCollector()
 	for _, line := range lines {
 		t := strings.TrimSpace(line)
-		if t == "" || reTSGutter.MatchString(line) || reTSUnderline.MatchString(t) {
+		if isTSCNoise(line, t) {
 			continue
 		}
-		if strings.HasPrefix(t, "Found ") && strings.Contains(t, "error") {
-			continue
-		}
-
-		var file, lineNum, colNum, msg string
-		indented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
-		if !indented {
-			if m := reTSCColon.FindStringSubmatch(t); m != nil {
-				file, lineNum, colNum, msg = m[1], m[2], m[3], m[4]
-			} else if m := reTSCParen.FindStringSubmatch(t); m != nil {
-				file, lineNum, colNum, msg = m[1], m[2], m[3], m[4]
-			}
-		}
-
-		if file != "" {
-			totalDiags++
-			entry := truncateLineChars(fmt.Sprintf("%s:%s:%s: %s", file, lineNum, colNum, msg), 180)
-			byFile[file] = append(byFile[file], entry)
-			if cm := reTSCode.FindStringSubmatch(msg); cm != nil {
-				codeCounts[cm[1]]++
-			}
-		} else if len(ungrouped) < 40 {
-			ungrouped = append(ungrouped, truncateLineChars(t, 180))
-		}
+		collector.add(line, t)
 	}
-
-	if totalDiags == 0 {
+	if collector.total == 0 {
 		return ""
 	}
+	return collector.output()
+}
 
+type tscDiag struct {
+	file, entry, msg string
+}
+
+type tscCollector struct {
+	byFile     map[string][]string
+	codeCounts map[string]int
+	ungrouped  []string
+	total      int
+}
+
+func newTSCCollector() *tscCollector {
+	return &tscCollector{
+		byFile:     make(map[string][]string),
+		codeCounts: make(map[string]int),
+	}
+}
+
+func (c *tscCollector) add(line, t string) {
+	diag, ok := parseTSCDiag(line, t)
+	if !ok {
+		if len(c.ungrouped) < 40 {
+			c.ungrouped = append(c.ungrouped, truncateLineChars(t, 180))
+		}
+		return
+	}
+	c.total++
+	c.byFile[diag.file] = append(c.byFile[diag.file], diag.entry)
+	if cm := reTSCode.FindStringSubmatch(diag.msg); cm != nil {
+		c.codeCounts[cm[1]]++
+	}
+}
+
+func parseTSCDiag(line, t string) (tscDiag, bool) {
+	if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+		return tscDiag{}, false
+	}
+	var m []string
+	if found := reTSCColon.FindStringSubmatch(t); found != nil {
+		m = found
+	} else if found := reTSCParen.FindStringSubmatch(t); found != nil {
+		m = found
+	}
+	if m == nil {
+		return tscDiag{}, false
+	}
+	return tscDiag{
+		file:  m[1],
+		entry: truncateLineChars(fmt.Sprintf("%s:%s:%s: %s", m[1], m[2], m[3], m[4]), 180),
+		msg:   m[4],
+	}, true
+}
+
+func isTSCNoise(line, t string) bool {
+	return t == "" || reTSGutter.MatchString(line) || reTSUnderline.MatchString(t) || (strings.HasPrefix(t, "Found ") && strings.Contains(t, "error"))
+}
+
+func (c *tscCollector) output() string {
+	files := sortedTSCFiles(c.byFile)
+	var out []string
+	out = append(out, fmt.Sprintf("%d diagnostics in %d files", c.total, len(files)))
+	if len(c.codeCounts) > 0 {
+		out = append(out, "Top codes: "+strings.Join(sortCodeCounts(c.codeCounts), ", "))
+	}
+	for _, f := range files {
+		out = appendTSCFileDiags(out, f, c.byFile[f])
+	}
+	out = append(out, c.ungrouped...)
+	return headTailLines(out, 180, 100)
+}
+
+func sortedTSCFiles(byFile map[string][]string) []string {
 	files := make([]string, 0, len(byFile))
 	for f := range byFile {
 		files = append(files, f)
@@ -468,23 +488,16 @@ func minimizeTSC(lines []string) string {
 		}
 		return files[i] < files[j]
 	})
+	return files
+}
 
-	var out []string
-	out = append(out, fmt.Sprintf("%d diagnostics in %d files", totalDiags, len(files)))
-	if len(codeCounts) > 0 {
-		out = append(out, "Top codes: "+strings.Join(sortCodeCounts(codeCounts), ", "))
-	}
-
+func appendTSCFileDiags(out []string, file string, diags []string) []string {
 	const maxPerFile = 12
-	for _, f := range files {
-		diags := byFile[f]
-		if len(diags) > maxPerFile {
-			out = append(out, diags[:maxPerFile]...)
-			out = append(out, fmt.Sprintf("[...%d diagnostics elided in %s...]", len(diags)-maxPerFile, f))
-		} else {
-			out = append(out, diags...)
-		}
+	if len(diags) > maxPerFile {
+		out = append(out, diags[:maxPerFile]...)
+		out = append(out, fmt.Sprintf("[...%d diagnostics elided in %s...]", len(diags)-maxPerFile, file))
+	} else {
+		out = append(out, diags...)
 	}
-	out = append(out, ungrouped...)
-	return headTailLines(out, 180, 100)
+	return out
 }
