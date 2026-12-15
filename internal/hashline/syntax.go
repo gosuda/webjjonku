@@ -251,22 +251,15 @@ func resolveBraceBlock(lines []string, startLine int, rustMode bool) (int, error
 
 	for i := startLine - 1; i < len(lines); i++ {
 		line := lines[i]
-		if !opened && i == startLine {
-			// Allow Allman-style brace on the immediately following line only.
-			if strings.TrimSpace(line) != "{" && !strings.HasPrefix(strings.TrimSpace(line), "{") {
-				return 0, fmt.Errorf("no brace block opens at line %d; use concrete PUT N.=M: range", startLine)
-			}
-		} else if !opened && i > startLine {
+		// Allow Allman-style brace on the immediately following line only.
+		if !opened && (i > startLine || i == startLine && !strings.HasPrefix(strings.TrimSpace(line), "{")) {
 			return 0, fmt.Errorf("no brace block opens at line %d; use concrete PUT N.=M: range", startLine)
 		}
 
-		var d int
-		var sawOpen bool
-		d, sawOpen, inBlockComment = scanLineBraces(line, inBlockComment, rustMode)
-		if sawOpen {
-			opened = true
-		}
-		depth += d
+		var opens, closes int
+		opens, closes, inBlockComment = countLineBraces(line, inBlockComment, rustMode)
+		opened = opened || opens > 0
+		depth += opens - closes
 		if opened && depth == 0 {
 			return i + 1, nil
 		}
@@ -276,81 +269,6 @@ func resolveBraceBlock(lines []string, startLine int, rustMode bool) (int, error
 	}
 
 	return 0, fmt.Errorf("unclosed brace block starting at line %d; use concrete PUT N.=M: range", startLine)
-}
-
-func scanLineBraces(line string, inBlockComment bool, rustMode bool) (delta int, sawOpen bool, stillInBlock bool) {
-	inSingle := false
-	inDouble := false
-	inBacktick := false
-	escaped := false
-
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if inBlockComment {
-			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
-				inBlockComment = false
-				i++
-			}
-			continue
-		}
-		if inSingle {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		if inDouble {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inBacktick {
-			if c == '`' {
-				inBacktick = false
-			}
-			continue
-		}
-
-		if c == '/' && i+1 < len(line) {
-			if line[i+1] == '/' {
-				break
-			}
-			if line[i+1] == '*' {
-				inBlockComment = true
-				i++
-				continue
-			}
-		}
-		switch c {
-		case '\'':
-			if rustMode {
-				if end, ok := rustCharLiteralEnd(line, i); ok {
-					i = end
-				}
-				continue
-			}
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '`':
-			inBacktick = true
-		case '{':
-			delta++
-			sawOpen = true
-		case '}':
-			delta--
-		}
-	}
-	return delta, sawOpen, inBlockComment
 }
 
 // EnclosingConstructs returns the outermost-to-innermost chain of enclosing
