@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"sync"
@@ -29,7 +28,8 @@ type session struct {
 	pg            *platform.ProcessGroup
 	buf           *PendingBuffer
 	stdinW        stdinWriter
-	stopStdinCopy func()
+	stdinBlocking bool
+	stdinTasks    sync.WaitGroup
 	pipeR         *os.File
 	sessCancel    context.CancelFunc
 	exitedCh      chan struct{}
@@ -183,24 +183,7 @@ func (s *session) initStdinWriter() error {
 	if err := s.stdinW.SetWriteDeadline(time.Time{}); !errors.Is(err, os.ErrNoDeadline) {
 		return err
 	}
-
-	pipe := s.stdinW
-	reader, writer := net.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer func() { _ = reader.Close() }()
-		if _, err := io.Copy(pipe, reader); err != nil {
-			s.mu.Lock()
-			s.stdinErr = err
-			s.mu.Unlock()
-		}
-	}()
-	s.stdinW = writer
-	s.stopStdinCopy = func() {
-		_ = pipe.Close()
-		<-done
-	}
+	s.stdinBlocking = true
 	return nil
 }
 
@@ -226,23 +209,82 @@ func (s *session) writeStdin(ctx context.Context, data string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
+	if s.stdinBlocking {
+		return s.writeBlockingStdin(ctx, data)
+	}
 	if ctx.Done() == nil {
-		_, err := io.WriteString(s.stdinW, data)
-		return err
+		return s.deliverStdin(data)
 	}
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		_ = s.stdinW.SetWriteDeadline(time.Now())
 		close(done)
 	})
-	_, err := io.WriteString(s.stdinW, data)
+	err := s.deliverStdin(data)
 	if !stop() {
 		<-done
 		_ = s.stdinW.SetWriteDeadline(time.Time{})
 		return ctx.Err()
 	}
 	return err
+}
+
+func (s *session) deliverStdin(data string) error {
+	n, err := io.WriteString(s.stdinW, data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func (s *session) writeBlockingStdin(ctx context.Context, data string) error {
+	s.mu.Lock()
+	if s.stdinErr != nil || s.exited {
+		s.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	result := make(chan error, 1)
+	s.stdinTasks.Go(func() {
+		if err := ctx.Err(); err != nil {
+			result <- err
+			return
+		}
+		result <- s.deliverStdin(data)
+	})
+	s.mu.Unlock()
+
+	var interrupted error
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		interrupted = ctx.Err()
+	case <-s.exitedCh:
+		interrupted = io.ErrClosedPipe
+	}
+	select {
+	case err := <-result:
+		return err
+	default:
+		s.closeStdin()
+		return interrupted
+	}
+}
+
+func (s *session) closeStdin() {
+	s.stdinCloseOnce.Do(func() {
+		s.mu.Lock()
+		s.stdinErr = io.ErrClosedPipe
+		blocking := s.stdinBlocking
+		s.mu.Unlock()
+
+		closeWriter := func() { _ = s.stdinW.Close() }
+		if blocking {
+			s.stdinTasks.Go(closeWriter)
+		} else {
+			closeWriter()
+		}
+	})
 }
 
 func (s *session) startEscalationTimer(grace time.Duration) {
@@ -282,21 +324,15 @@ func (s *session) closeResources() {
 	s.escCancelOnce.Do(func() {
 		close(s.escCancel)
 	})
+	s.closeStdin()
 	s.mu.Lock()
 	escDone := s.escDone
-	s.stdinErr = io.ErrClosedPipe
 	s.mu.Unlock()
 
 	if escDone != nil {
 		<-escDone
 	}
 
-	s.stdinCloseOnce.Do(func() {
-		_ = s.stdinW.Close()
-		if s.stopStdinCopy != nil {
-			s.stopStdinCopy()
-		}
-	})
 	s.pipeCloseOnce.Do(func() {
 		_ = s.pipeR.Close()
 	})
@@ -306,6 +342,7 @@ func (s *session) closeResources() {
 	s.pgCloseOnce.Do(func() {
 		_ = s.pg.Close()
 	})
+	s.stdinTasks.Wait()
 }
 
 func waitForExitOrYield(ctx context.Context, exitedCh <-chan struct{}, yield time.Duration) (bool, error) {
