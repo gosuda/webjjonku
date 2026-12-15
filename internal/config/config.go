@@ -176,8 +176,8 @@ func ProfileDir(baseDir, profile string) (string, error) {
 // NormalizeBasePath validates and normalizes an optional reverse-proxy sub-path
 // (e.g. "jjonku/" -> "/jjonku", "" or "/" -> "").
 func NormalizeBasePath(raw string) (string, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "/" {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
 		return "", nil
 	}
 	if strings.ContainsAny(s, "?#\\ \t\r\n") {
@@ -186,7 +186,6 @@ func NormalizeBasePath(raw string) (string, error) {
 	if !strings.HasPrefix(s, "/") {
 		s = "/" + s
 	}
-	s = strings.TrimRight(s, "/")
 	for seg := range strings.SplitSeq(s[1:], "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return "", fmt.Errorf("invalid basePath %q: empty or dot path segment", raw)
