@@ -172,57 +172,16 @@ func NewLogger(configDir string, opts ...Option) (*Logger, error) {
 // needed), stores it in the recent ring buffer, and broadcasts it non-blockingly
 // to all subscribers. Disk I/O errors are recorded internally and never panic.
 func (l *Logger) Record(ev Event) {
-	if ev.Timestamp.IsZero() {
-		ev.Timestamp = time.Now().UTC()
-	}
+	ev = maskEvent(ev)
 
-	ev.Summary, _ = secretshield.MaskString(ev.Summary)
-	ev.Error, _ = secretshield.MaskString(ev.Error)
-	if ev.Metadata != nil {
-		masked, _ := secretshield.MaskJSONValue(ev.Metadata)
-		if m, ok := masked.(map[string]any); ok {
-			ev.Metadata = m
-		}
-	}
-
-	line, marshalErr := json.Marshal(ev)
-	if marshalErr == nil {
-		line = append(line, '\n')
-	}
+	line, marshalErr := encodeEvent(ev)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Append to recent ring buffer.
-	l.ring[l.ringHead] = ev
-	l.ringHead = (l.ringHead + 1) % len(l.ring)
-	if l.ringCount < len(l.ring) {
-		l.ringCount++
-	}
-
-	// Persist to rotated JSONL file if open and not closed.
-	if !l.closed && marshalErr == nil {
-		l.writeLineLocked(line)
-	} else if marshalErr != nil {
-		l.lastErr = marshalErr
-	}
-
-	// Non-blocking SSE fan-out; drop oldest event if subscriber channel is full.
-	for _, ch := range l.subs {
-		evCopy := cloneEvent(ev)
-		select {
-		case ch <- evCopy:
-		default:
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- evCopy:
-			default:
-			}
-		}
-	}
+	l.addRingLocked(ev)
+	l.persistLocked(line, marshalErr)
+	l.broadcastLocked(ev)
 }
 
 // Recent returns up to limit most recent events in chronological order
@@ -310,6 +269,66 @@ func (l *Logger) LastError() error {
 	defer l.mu.Unlock()
 
 	return l.lastErr
+}
+
+func maskEvent(ev Event) Event {
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	}
+	ev.Summary, _ = secretshield.MaskString(ev.Summary)
+	ev.Error, _ = secretshield.MaskString(ev.Error)
+	if ev.Metadata != nil {
+		masked, _ := secretshield.MaskJSONValue(ev.Metadata)
+		if m, ok := masked.(map[string]any); ok {
+			ev.Metadata = m
+		}
+	}
+	return ev
+}
+
+func encodeEvent(ev Event) ([]byte, error) {
+	line, err := json.Marshal(ev)
+	if err != nil {
+		return nil, err
+	}
+	return append(line, '\n'), nil
+}
+
+func (l *Logger) addRingLocked(ev Event) {
+	l.ring[l.ringHead] = ev
+	l.ringHead = (l.ringHead + 1) % len(l.ring)
+	if l.ringCount < len(l.ring) {
+		l.ringCount++
+	}
+}
+
+func (l *Logger) persistLocked(line []byte, marshalErr error) {
+	if !l.closed && marshalErr == nil {
+		l.writeLineLocked(line)
+	} else if marshalErr != nil {
+		l.lastErr = marshalErr
+	}
+}
+
+func (l *Logger) broadcastLocked(ev Event) {
+	for _, ch := range l.subs {
+		offerEvent(ch, cloneEvent(ev))
+	}
+}
+
+func offerEvent(ch chan Event, ev Event) {
+	select {
+	case ch <- ev:
+	default:
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
 }
 
 func (l *Logger) writeLineLocked(line []byte) {
