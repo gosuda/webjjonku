@@ -39,7 +39,7 @@ func (h *Hub) handleIPCConn(conn net.Conn) {
 	defer stop()
 
 	reader := bufio.NewReaderSize(conn, 64*1024)
-	line, err := readLineLimited(reader, maxIPCMessageBytes)
+	line, err := readLineLimited(reader)
 	if err != nil {
 		return
 	}
@@ -99,31 +99,9 @@ func (h *Hub) handleAttach(conn net.Conn, reader *bufio.Reader, req *AttachReque
 	}
 
 	sub := h.registerAttacher()
-	defer func() {
-		h.unregisterAttacher(sub.id)
-		if err := h.runtime.DetachMount(h.ctx, mt.ID); err != nil {
-			h.logger.Warn().Err(err).Msg("failed to detach workspace mount")
-		}
-		h.broadcast(Event{
-			Time:        time.Now().UTC(),
-			Level:       "info",
-			Kind:        "detach",
-			Workspace:   mt.Root,
-			TargetPath:  mt.Root,
-			TargetExtra: mt.Alias,
-			Summary:     fmt.Sprintf("detached [%s] %s", mt.Alias, mt.Root),
-		})
-	}()
+	defer h.detachAttacher(sub, mt)
 
-	h.broadcast(Event{
-		Time:        time.Now().UTC(),
-		Level:       "info",
-		Kind:        "attach",
-		Workspace:   mt.Root,
-		TargetPath:  mt.Root,
-		TargetExtra: mt.Alias,
-		Summary:     fmt.Sprintf("attached [%s] %s", mt.Alias, mt.Root),
-	})
+	h.broadcastMountLifecycle("attach", "attached", mt)
 
 	st := h.Status()
 	if err := writeIPCMessage(conn, Message{
@@ -136,6 +114,30 @@ func (h *Hub) handleAttach(conn net.Conn, reader *bufio.Reader, req *AttachReque
 		return
 	}
 
+	h.serveAttacher(conn, reader, sub)
+}
+
+func (h *Hub) detachAttacher(sub *subscriber, mt workspace.Mount) {
+	h.unregisterAttacher(sub.id)
+	if err := h.runtime.DetachMount(h.ctx, mt.ID); err != nil {
+		h.logger.Warn().Err(err).Msg("failed to detach workspace mount")
+	}
+	h.broadcastMountLifecycle("detach", "detached", mt)
+}
+
+func (h *Hub) broadcastMountLifecycle(kind, verb string, mt workspace.Mount) {
+	h.broadcast(Event{
+		Time:        time.Now().UTC(),
+		Level:       "info",
+		Kind:        kind,
+		Workspace:   mt.Root,
+		TargetPath:  mt.Root,
+		TargetExtra: mt.Alias,
+		Summary:     fmt.Sprintf("%s [%s] %s", verb, mt.Alias, mt.Root),
+	})
+}
+
+func (h *Hub) serveAttacher(conn net.Conn, reader *bufio.Reader, sub *subscriber) {
 	// Detect client disconnect (Ctrl-C / terminal closed / SIGKILL -> kernel socket EOF).
 	peerClosed := make(chan struct{})
 	go func() {
@@ -208,7 +210,7 @@ func (h *Hub) unregisterAttacher(id uint64) {
 	}
 }
 
-func readLineLimited(r *bufio.Reader, limit int) ([]byte, error) {
+func readLineLimited(r *bufio.Reader) ([]byte, error) {
 	var out []byte
 	for {
 		frag, isPrefix, err := r.ReadLine()
@@ -216,7 +218,7 @@ func readLineLimited(r *bufio.Reader, limit int) ([]byte, error) {
 			return nil, err
 		}
 		out = append(out, frag...)
-		if len(out) > limit {
+		if len(out) > maxIPCMessageBytes {
 			return nil, errors.New("ipc message exceeds size limit")
 		}
 		if !isPrefix {

@@ -100,7 +100,7 @@ func Attach(ctx context.Context, configDir string, req AttachRequest) (*AttachSe
 
 	reader := bufio.NewReaderSize(conn, 64*1024)
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	raw, err := readLineLimited(reader, maxIPCMessageBytes)
+	raw, err := readLineLimited(reader)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		_ = conn.Close()
@@ -128,7 +128,7 @@ func Attach(ctx context.Context, configDir string, req AttachRequest) (*AttachSe
 		defer close(events)
 		defer close(done)
 		for {
-			line, readErr := readLineLimited(reader, maxIPCMessageBytes)
+			line, readErr := readLineLimited(reader)
 			if readErr != nil {
 				done <- readErr
 				return
@@ -234,7 +234,7 @@ func sendOnce(ctx context.Context, configDir string, req Request) (*Status, erro
 		return nil, err
 	}
 	reader := bufio.NewReaderSize(conn, 64*1024)
-	line, err := readLineLimited(reader, maxIPCMessageBytes)
+	line, err := readLineLimited(reader)
 	if err != nil {
 		return nil, err
 	}

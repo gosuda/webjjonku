@@ -82,37 +82,7 @@ func runtimeEventToHubEvent(eventType string, payload any) (Event, bool) {
 	switch eventType {
 	case "tool_live":
 		if tl, ok := payload.(mcpserver.ToolLiveEvent); ok {
-			level := "info"
-			if tl.Status == "error" {
-				level = "warn"
-			}
-			summary := fmt.Sprintf("tool %s (%s, %dms)", tl.Tool, tl.Status, tl.DurationMs)
-			if tl.ChatID != "" {
-				summary += " chat=" + tl.ChatID
-			}
-			return Event{
-				Time:        tl.Time,
-				Level:       level,
-				Kind:        "tool",
-				Summary:     summary,
-				DurationMs:  tl.DurationMs,
-				ChatID:      tl.ChatID,
-				Tool:        tl.Tool,
-				ToolStatus:  tl.Status,
-				Workspace:   tl.Workspace,
-				TargetPath:  tl.TargetPath,
-				TargetExtra: tl.TargetExtra,
-				Command:     tl.Command,
-				Pattern:     tl.Pattern,
-				Action:      tl.Action,
-				Count:       tl.Count,
-				Error:       tl.Error,
-				Meta:        tl.Meta,
-				Entries:     tl.Entries,
-				Body:        tl.Body,
-				Diagnostics: tl.Diagnostics,
-				Diffs:       tl.Diffs,
-			}, true
+			return toolLiveToHubEvent(tl), true
 		}
 	case "audit":
 		// When tool_live is emitted alongside audit by the middleware pipeline,
@@ -120,28 +90,67 @@ func runtimeEventToHubEvent(eventType string, payload any) (Event, bool) {
 		return Event{}, false
 	case "tool_call":
 		if m, ok := payload.(map[string]any); ok {
-			tool, _ := m["tool"].(string)
-			status, _ := m["status"].(string)
-			chatID, _ := m["chatId"].(string)
-			if chatID == "" {
-				chatID, _ = m["chat_id"].(string)
-			}
-			if tool != "" {
-				summary := fmt.Sprintf("tool %s (%s)", tool, status)
-				if chatID != "" {
-					summary += " chat=" + chatID
-				}
-				return Event{
-					Time:       time.Now().UTC(),
-					Level:      "info",
-					Kind:       "tool",
-					ChatID:     chatID,
-					Tool:       tool,
-					ToolStatus: status,
-					Summary:    summary,
-				}, true
-			}
+			return toolCallToHubEvent(m)
 		}
 	}
 	return Event{}, false
+}
+
+func toolLiveToHubEvent(tl mcpserver.ToolLiveEvent) Event {
+	level := "info"
+	if tl.Status == "error" {
+		level = "warn"
+	}
+	summary := fmt.Sprintf("tool %s (%s, %dms)", tl.Tool, tl.Status, tl.DurationMs)
+	if tl.ChatID != "" {
+		summary += " chat=" + tl.ChatID
+	}
+	return Event{
+		Time:        tl.Time,
+		Level:       level,
+		Kind:        "tool",
+		Summary:     summary,
+		DurationMs:  tl.DurationMs,
+		ChatID:      tl.ChatID,
+		Tool:        tl.Tool,
+		ToolStatus:  tl.Status,
+		Workspace:   tl.Workspace,
+		TargetPath:  tl.TargetPath,
+		TargetExtra: tl.TargetExtra,
+		Command:     tl.Command,
+		Pattern:     tl.Pattern,
+		Action:      tl.Action,
+		Count:       tl.Count,
+		Error:       tl.Error,
+		Meta:        tl.Meta,
+		Entries:     tl.Entries,
+		Body:        tl.Body,
+		Diagnostics: tl.Diagnostics,
+		Diffs:       tl.Diffs,
+	}
+}
+
+func toolCallToHubEvent(m map[string]any) (Event, bool) {
+	tool, _ := m["tool"].(string)
+	status, _ := m["status"].(string)
+	chatID, _ := m["chatId"].(string)
+	if chatID == "" {
+		chatID, _ = m["chat_id"].(string)
+	}
+	if tool == "" {
+		return Event{}, false
+	}
+	summary := fmt.Sprintf("tool %s (%s)", tool, status)
+	if chatID != "" {
+		summary += " chat=" + chatID
+	}
+	return Event{
+		Time:       time.Now().UTC(),
+		Level:      "info",
+		Kind:       "tool",
+		ChatID:     chatID,
+		Tool:       tool,
+		ToolStatus: status,
+		Summary:    summary,
+	}, true
 }
