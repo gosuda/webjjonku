@@ -31,99 +31,126 @@ func (s *EditStore) attemptStaleRecovery(chatID, canonical string, sec Section, 
 	if !ok {
 		return nil, fmt.Errorf("no retained snapshot matches expected tag")
 	}
-	currentLines := tf.lines
-	currentText := tf.normalized
-
-	// Bare MV or REM on a stale tag ALWAYS rejects.
-	hasNonRemMove := false
-	hasRemOrMove := false
-	for _, op := range sec.Ops {
-		if op.Kind == OpRem || op.Kind == OpMove {
-			hasRemOrMove = true
-		} else {
-			hasNonRemMove = true
-		}
+	if err := checkStaleOperationKinds(sec); err != nil {
+		return nil, err
 	}
-	if hasRemOrMove && !hasNonRemMove {
-		return nil, fmt.Errorf("stale tag recovery rejects bare MV/REM")
-	}
-	// REM with stale tag always rejects even when combined with CUT.
-	for _, op := range sec.Ops {
-		if op.Kind == OpRem {
-			return nil, fmt.Errorf("stale tag recovery rejects REM")
-		}
-	}
-
-	// Headerless BOF/EOF-only edits (no line-anchored ops, no MV/REM) apply directly with drift warning.
 	if isHeadTailOnlySection(sec) {
-		resolved := make([]resolvedOp, len(sec.Ops))
-		for i, op := range sec.Ops {
-			resolved[i] = resolvedOp{op: op, start: op.Start, end: op.End}
-		}
-		clipFork := clip.Fork()
-		afterCells, err := executeResolvedOpsWithEOL(currentLines, tf.lineEOLs, tf.defaultEOL, resolved, clipFork)
+		resolved := headTailResolvedOps(sec)
+		afterCells, clipFork, err := applyResolvedOnFork(tf, tf.lines, resolved, clip)
 		if err != nil {
 			return nil, err
 		}
-		return &recoveryOutcome{
-			ops:        resolved,
-			afterCells: afterCells,
-			afterLines: cellsToLines(afterCells),
-			clipAfter:  clipFork,
-			warning:    headTailDriftWarning,
-		}, nil
+		return makeRecoveryOutcome(resolved, afterCells, cellsToLines(afterCells), clipFork, headTailDriftWarning), nil
 	}
-
 	resolved, err := resolveSectionOps(canonical, staleSnap.Lines, sec.Ops)
 	if err != nil {
 		return nil, fmt.Errorf("resolving stale snapshot anchors: %w", err)
 	}
-
-	anchorLines := collectAnchorLines(resolved)
-	if len(anchorLines) == 0 {
-		return nil, fmt.Errorf("no mappable anchor lines for stale recovery")
-	}
-
-	// Provenance guard: when the retained stale snapshot has restricted seen_lines,
-	// every referenced anchor line must have been observed before stale recovery.
-	if staleSnap.SeenLines != nil {
-		var unseen []int
-		for _, ln := range anchorLines {
-			if _, ok := staleSnap.SeenLines[ln]; !ok {
-				unseen = append(unseen, ln)
-			}
-		}
-		if len(unseen) > 0 {
-			return nil, fmt.Errorf("stale snapshot has unseen anchor lines %v", unseen)
-		}
-	}
-
-	// Compute lineMap from Myers diff staleSnap.Lines -> currentLines (untouched runs only).
-	lineMap := BuildLineMap(staleSnap.Lines, currentLines)
-
-	// Guard 2 (checked together with mapping presence): Uniform Section Offset.
-	offset, err := validateUniformOffset(anchorLines, lineMap)
+	offset, err := validateStaleOffset(canonical, resolved, staleSnap, tf.lines)
 	if err != nil {
 		return nil, err
 	}
-
-	// Guard 1: Adjacent Context Match.
-	if err := validateAdjacentContext(anchorLines, offset, lineMap, staleSnap.Lines, currentLines); err != nil {
+	if err := shiftResolvedAnchors(resolved, offset, len(tf.lines)); err != nil {
 		return nil, err
 	}
-
-	// Guard 3: Brace/Syntax Context Preservation.
-	if err := validateSyntaxContextPreserved(canonical, resolved, offset, staleSnap.Lines, currentLines); err != nil {
+	afterCells, clipFork, err := applyResolvedOnFork(tf, tf.lines, resolved, clip)
+	if err != nil {
+		return nil, fmt.Errorf("applying remapped ops: %w", err)
+	}
+	afterLines := cellsToLines(afterCells)
+	if err := checkSyntaxRegression(canonical, tf.normalized, afterLines, offset); err != nil {
 		return nil, err
 	}
+	warn := fmt.Sprintf("stale tag #%s auto-recovered onto current file (line offset %+d)", sec.Tag, offset)
+	return makeRecoveryOutcome(resolved, afterCells, afterLines, clipFork, warn), nil
+}
 
-	// Guard 4: Unshifted Mislanding Check (when offset != 0).
-	if offset != 0 {
-		if err := checkUnshiftedMislanding(resolved, offset, currentLines); err != nil {
-			return nil, err
+func checkStaleOperationKinds(sec Section) error {
+	var hasNonRemMove, hasRemOrMove, hasRem bool
+	for _, op := range sec.Ops {
+		switch op.Kind {
+		case OpRem:
+			hasRemOrMove, hasRem = true, true
+		case OpMove:
+			hasRemOrMove = true
+		default:
+			hasNonRemMove = true
 		}
 	}
+	if hasRemOrMove && !hasNonRemMove {
+		return fmt.Errorf("stale tag recovery rejects bare MV/REM")
+	}
+	if hasRem {
+		return fmt.Errorf("stale tag recovery rejects REM")
+	}
+	return nil
+}
 
+func headTailResolvedOps(sec Section) []resolvedOp {
+	resolved := make([]resolvedOp, len(sec.Ops))
+	for i, op := range sec.Ops {
+		resolved[i] = resolvedOp{op: op, start: op.Start, end: op.End}
+	}
+	return resolved
+}
+
+func applyResolvedOnFork(tf textFormat, currentLines []string, resolved []resolvedOp, clip *Clipboard) ([]lineCell, *Clipboard, error) {
+	clipFork := clip.Fork()
+	afterCells, err := executeResolvedOpsWithEOL(currentLines, tf.lineEOLs, tf.defaultEOL, resolved, clipFork)
+	if err != nil {
+		return nil, nil, err
+	}
+	return afterCells, clipFork, nil
+}
+
+func makeRecoveryOutcome(resolved []resolvedOp, afterCells []lineCell, afterLines []string, clipAfter *Clipboard, warning string) *recoveryOutcome {
+	return &recoveryOutcome{ops: resolved, afterCells: afterCells, afterLines: afterLines, clipAfter: clipAfter, warning: warning}
+}
+
+func checkSeenAnchors(seenLines map[int]struct{}, anchorLines []int) error {
+	if seenLines == nil {
+		return nil
+	}
+	var unseen []int
+	for _, ln := range anchorLines {
+		if _, ok := seenLines[ln]; !ok {
+			unseen = append(unseen, ln)
+		}
+	}
+	if len(unseen) > 0 {
+		return fmt.Errorf("stale snapshot has unseen anchor lines %v", unseen)
+	}
+	return nil
+}
+
+func validateStaleOffset(canonical string, resolved []resolvedOp, staleSnap Snapshot, currentLines []string) (int, error) {
+	anchorLines := collectAnchorLines(resolved)
+	if len(anchorLines) == 0 {
+		return 0, fmt.Errorf("no mappable anchor lines for stale recovery")
+	}
+	if err := checkSeenAnchors(staleSnap.SeenLines, anchorLines); err != nil {
+		return 0, err
+	}
+	lineMap := BuildLineMap(staleSnap.Lines, currentLines)
+	offset, err := validateUniformOffset(anchorLines, lineMap)
+	if err != nil {
+		return 0, err
+	}
+	if err := validateAdjacentContext(anchorLines, offset, lineMap, staleSnap.Lines, currentLines); err != nil {
+		return 0, err
+	}
+	if err := validateSyntaxContextPreserved(canonical, resolved, offset, staleSnap.Lines, currentLines); err != nil {
+		return 0, err
+	}
+	if offset != 0 {
+		if err := checkUnshiftedMislanding(resolved, offset, currentLines); err != nil {
+			return 0, err
+		}
+	}
+	return offset, nil
+}
+
+func shiftResolvedAnchors(resolved []resolvedOp, offset, currentLineCount int) error {
 	for i := range resolved {
 		r := &resolved[i]
 		if !opUsesLineAnchor(r.op) {
@@ -133,35 +160,22 @@ func (s *EditStore) attemptStaleRecovery(chatID, canonical string, sec Section, 
 		r.end += offset
 		r.op.Start = r.start
 		r.op.End = r.end
-		if r.start < 1 || r.end > len(currentLines) {
-			return nil, fmt.Errorf("remapped anchor %d..%d out of bounds for current file (%d lines)", r.start, r.end, len(currentLines))
+		if r.start < 1 || r.end > currentLineCount {
+			return fmt.Errorf("remapped anchor %d..%d out of bounds for current file (%d lines)", r.start, r.end, currentLineCount)
 		}
 	}
+	return nil
+}
 
-	// Execute on a clipboard fork before Guard 5 so clipboard never mutates on syntax regression.
-	clipFork := clip.Fork()
-	afterCells, err := executeResolvedOpsWithEOL(currentLines, tf.lineEOLs, tf.defaultEOL, resolved, clipFork)
-	if err != nil {
-		return nil, fmt.Errorf("applying remapped ops: %w", err)
+func checkSyntaxRegression(canonical, currentText string, afterLines []string, offset int) error {
+	if offset == 0 {
+		return nil
 	}
-	afterLines := cellsToLines(afterCells)
-
-	// Guard 5: Syntax Regression Check (when offset != 0).
-	if offset != 0 {
-		candidateText := formatLines(afterLines, false, false, strings.HasSuffix(currentText, "\n"))
-		if ParsesCleanly(canonical, currentText) && !ParsesCleanly(canonical, candidateText) {
-			return nil, fmt.Errorf("guard 5 (syntax regression): remapped edit broke syntax cleanliness")
-		}
+	candidateText := formatLines(afterLines, false, false, strings.HasSuffix(currentText, "\n"))
+	if ParsesCleanly(canonical, currentText) && !ParsesCleanly(canonical, candidateText) {
+		return fmt.Errorf("guard 5 (syntax regression): remapped edit broke syntax cleanliness")
 	}
-
-	warn := fmt.Sprintf("stale tag #%s auto-recovered onto current file (line offset %+d)", sec.Tag, offset)
-	return &recoveryOutcome{
-		ops:        resolved,
-		afterCells: afterCells,
-		afterLines: afterLines,
-		clipAfter:  clipFork,
-		warning:    warn,
-	}, nil
+	return nil
 }
 
 func isHeadTailOnlySection(sec Section) bool {
