@@ -19,7 +19,7 @@ import (
 
 func TestBatchSeparatesLimitsAndPreservesOrder(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 	writeTestFile(t, root, "first.txt", strings.Repeat("a line of text\n", 16)+"last row\n")
 	writeTestFile(t, root, "second.txt", "other\n")
 	got, err := eng.BatchRead(t.Context(), BatchReadRequest{Requests: []BatchItem{
@@ -42,7 +42,7 @@ func TestBatchSeparatesLimitsAndPreservesOrder(t *testing.T) {
 
 func TestBatchGrepRespectsPerRequestBudgets(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t, WithForceGoGrep(true))
+	root, eng, _, _ := setupTestEngine(t, WithForceGoGrep(true))
 	writeTestFile(t, root, "sample.txt", "match "+strings.Repeat("x", 120)+"\n")
 	small := GrepRequest{Pattern: "match", Path: "sample.txt", MaxBytes: 32}
 	full := small
@@ -82,7 +82,7 @@ func TestGrepBothEnginesFeaturesAndEditStoreSeeding(t *testing.T) {
 				}
 			}
 
-			root, eng, edits, artStore, _ := setupTestEngine(t, WithForceGoGrep(tc.forceGo))
+			root, eng, edits, artStore := setupTestEngine(t, WithForceGoGrep(tc.forceGo))
 			ctx := context.Background()
 
 			writeTestFile(t, root, ".gitignore", "ignored.log\n!keep.log\n")
@@ -272,7 +272,7 @@ func TestTruncateMatchCenteredUTF8Bounds(t *testing.T) {
 
 func TestGrepRoundRobinFairness(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t, WithForceGoGrep(true))
+	root, eng, _, _ := setupTestEngine(t, WithForceGoGrep(true))
 	ctx := context.Background()
 
 	// File A has 50 matches; files B, C, D each have 2 matches.
@@ -305,7 +305,7 @@ func TestGrepRoundRobinFairness(t *testing.T) {
 
 func TestGlobMtimeSortPrefixFoldAndPartialTimeout(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 	ctx := context.Background()
 
 	writeTestFile(t, root, ".gitignore", "ignored.go\n")
@@ -359,7 +359,7 @@ func TestGlobMtimeSortPrefixFoldAndPartialTimeout(t *testing.T) {
 
 func TestListDirectorySliceAndGitignoreEscapeHatchAndTreeBudget(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 	ctx := context.Background()
 
 	writeTestFile(t, root, ".gitignore", "build/\n")
@@ -421,7 +421,7 @@ func TestListDirectorySliceAndGitignoreEscapeHatchAndTreeBudget(t *testing.T) {
 
 func TestBatchReadConcurrentDedupOrderAndLimits(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t, WithForceGoGrep(true))
+	root, eng, _, _ := setupTestEngine(t, WithForceGoGrep(true))
 	ctx := context.Background()
 
 	writeTestFile(t, root, "a.go", "package main\nconst A = 1\n")
@@ -502,7 +502,7 @@ func TestBatchReadConcurrentDedupOrderAndLimits(t *testing.T) {
 // Fault: Ignoring ListDirRequest.ShowHidden and returning dotfiles by default.
 func TestListDirectoryShowHiddenInvariant(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 	ctx := context.Background()
 
 	writeTestFile(t, root, ".env", "SECRET=1\n")
@@ -566,7 +566,7 @@ func TestListDirectoryShowHiddenInvariant(t *testing.T) {
 // Fault: Unbounded os.ReadFile before Stat/Lstat causing OOM on >64 MiB files or reading non-regular entries.
 func TestFormatAndSeedGrepOversizedAndNonRegularGuard(t *testing.T) {
 	t.Parallel()
-	root, eng, edits, _, _ := setupTestEngine(t, WithForceGoGrep(true))
+	root, eng, edits, _ := setupTestEngine(t, WithForceGoGrep(true))
 
 	// Create a >64 MiB sparse file so Stat.Size() > hashline.MaxTaggedFileBytes.
 	hugePath := filepath.Join(root, "huge.txt")
@@ -1070,7 +1070,7 @@ func TestGrepRipgrepTempIgnoreCleanup(t *testing.T) {
 	t.Setenv("TEMP", isolatedTmp)
 	t.Setenv("TMP", isolatedTmp)
 
-	root, eng, _, _, _ := setupTestEngine(t, WithForceGoGrep(false))
+	root, eng, _, _ := setupTestEngine(t, WithForceGoGrep(false))
 	writeTestFile(t, root, ".gitignore", "*.log\n")
 	writeTestFile(t, root, "dirA/.gitignore", "sub/drop.txt\n!sub/keep.log\n")
 	writeTestFile(t, root, "dirA/sub/drop.txt", "CLEANUP_TOKEN\n")

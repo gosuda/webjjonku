@@ -17,7 +17,7 @@ import (
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
-func setupTestEngine(t *testing.T, opts ...Option) (string, *Engine, *hashline.EditStore, *artifact.Store, *loopguard.Guard) {
+func setupTestEngine(t *testing.T, opts ...Option) (string, *Engine, *hashline.EditStore, *artifact.Store) {
 	t.Helper()
 	root := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
@@ -33,7 +33,7 @@ func setupTestEngine(t *testing.T, opts ...Option) (string, *Engine, *hashline.E
 	artStore := artifact.NewStore(root)
 	guard := loopguard.NewGuard()
 	eng := NewEngine(ws, edits, artStore, guard, opts...)
-	return root, eng, edits, artStore, guard
+	return root, eng, edits, artStore
 }
 
 func writeTestFile(t *testing.T, root, rel, content string) string {
@@ -50,7 +50,7 @@ func writeTestFile(t *testing.T, root, rel, content string) string {
 
 func TestReadFilePaddingAndRawMode(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 
 	var lines []string
 	for i := 1; i <= 20; i++ {
@@ -89,7 +89,7 @@ func TestReadFilePaddingAndRawMode(t *testing.T) {
 
 func TestReadFileRetryWithoutLeadingContextWhenBudgetExhausted(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 
 	hugeLine1 := strings.Repeat("A", 400)
 	content := strings.Join([]string{
@@ -118,7 +118,7 @@ func TestReadFileRetryWithoutLeadingContextWhenBudgetExhausted(t *testing.T) {
 }
 
 func TestReadLargeUntaggedFileSelectors(t *testing.T) {
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 	handle, err := eng.workspace.OpenRoot(root)
 	if err != nil {
 		t.Fatal(err)
@@ -215,7 +215,7 @@ func TestReadLargeUntaggedFileSelectors(t *testing.T) {
 
 func TestReadFileFoldingGoJSAndPythonAndNoProseFold(t *testing.T) {
 	t.Parallel()
-	root, eng, edits, _, _ := setupTestEngine(t)
+	root, eng, edits, _ := setupTestEngine(t)
 	ctx := context.Background()
 
 	// 1. Build a 130-line Go file with 4 functions of ~25 lines each.
@@ -344,7 +344,7 @@ func TestReadFileFoldingGoJSAndPythonAndNoProseFold(t *testing.T) {
 
 func TestReadFileUniqueSuffixRecovery(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 	ctx := context.Background()
 
 	writeTestFile(t, root, ".gitignore", "ignored_dir/\n")
@@ -383,7 +383,7 @@ func TestReadFileUniqueSuffixRecovery(t *testing.T) {
 
 func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
 	t.Parallel()
-	root, eng, _, artStore, _ := setupTestEngine(t)
+	root, eng, _, artStore := setupTestEngine(t)
 	ctx := context.Background()
 
 	writeTestFile(t, root, "hello.go", "package main\nfunc main() {}\n")
@@ -477,7 +477,7 @@ func TestReadFileDuplicateCacheAndBinaryAndArtifact(t *testing.T) {
 // and emits the entire file with Truncated=false.
 func TestReadFileTightByteBudgetNeverDumpsWholeFile(t *testing.T) {
 	t.Parallel()
-	root, eng, edits, artStore, _ := setupTestEngine(t)
+	root, eng, edits, artStore := setupTestEngine(t)
 	ctx := context.Background()
 
 	// Create a >600-byte plain file.
@@ -563,7 +563,7 @@ func TestReadFileTightByteBudgetNeverDumpsWholeFile(t *testing.T) {
 
 func TestReadFileRawModeEnforcesLayer1ColumnCap(t *testing.T) {
 	t.Parallel()
-	root, eng, _, _, _ := setupTestEngine(t)
+	root, eng, _, _ := setupTestEngine(t)
 
 	// 560 Hangul runes = 1680 bytes on a single line (> 768B Layer-1 column cap).
 	longHangul := strings.Repeat("가", 560)
