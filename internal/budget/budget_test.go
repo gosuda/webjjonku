@@ -135,6 +135,54 @@ func TestTruncateTokensMiddleElisionAndNoEmDash(t *testing.T) {
 	}
 }
 
+func checkTruncateLineFuzz(t *testing.T, s string, maxLineBytes int, validIn bool) {
+	t.Helper()
+
+	if maxLineBytes >= 0 && maxLineBytes <= 1<<20 {
+		out, _ := budget.TruncateLine(s, maxLineBytes)
+		if len(out) > maxLineBytes {
+			t.Fatalf("TruncateLine len=%d > maxBytes=%d", len(out), maxLineBytes)
+		}
+		if validIn && !utf8.ValidString(out) {
+			t.Fatalf("TruncateLine produced invalid UTF-8")
+		}
+	}
+}
+
+func checkWindowLinesFuzz(t *testing.T, s string, maxLines, maxLineBytes int, validIn bool) {
+	t.Helper()
+
+	if maxLines >= 0 && maxLines <= 10000 && maxLineBytes >= 0 && maxLineBytes <= 1<<20 {
+		win, st := budget.WindowLines(s, maxLines, maxLineBytes)
+		if maxLineBytes > 0 && len(win) > maxLineBytes {
+			t.Fatalf("WindowLines len=%d > maxBytes=%d", len(win), maxLineBytes)
+		}
+		if maxLines > 0 && st.KeptLines > maxLines {
+			t.Fatalf("WindowLines kept=%d > maxLines=%d", st.KeptLines, maxLines)
+		}
+		if validIn && !utf8.ValidString(win) {
+			t.Fatalf("WindowLines produced invalid UTF-8")
+		}
+	}
+}
+
+func checkTruncateTokensFuzz(t *testing.T, s string, maxTokens int, validIn bool) {
+	t.Helper()
+
+	if maxTokens >= 0 && maxTokens <= 1<<18 {
+		tokOut, _ := budget.TruncateTokens(s, maxTokens)
+		if len(tokOut) > maxTokens*budget.ApproxBytesPerToken {
+			t.Fatalf("TruncateTokens len=%d > budget=%d", len(tokOut), maxTokens*budget.ApproxBytesPerToken)
+		}
+		if validIn && !utf8.ValidString(tokOut) {
+			t.Fatalf("TruncateTokens produced invalid UTF-8")
+		}
+		if !strings.ContainsRune(s, '\u2014') && strings.ContainsRune(tokOut, '\u2014') {
+			t.Fatalf("TruncateTokens introduced em-dash U+2014")
+		}
+	}
+}
+
 func FuzzTruncate(f *testing.F) {
 	f.Add("hello world", 10, 5, 50)
 	f.Add(strings.Repeat("한글🚀", 200), 25, 3, 80)
@@ -144,40 +192,8 @@ func FuzzTruncate(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string, maxLineBytes, maxLines, maxTokens int) {
 		validIn := utf8.ValidString(s)
 
-		if maxLineBytes >= 0 && maxLineBytes <= 1<<20 {
-			out, _ := budget.TruncateLine(s, maxLineBytes)
-			if len(out) > maxLineBytes {
-				t.Fatalf("TruncateLine len=%d > maxBytes=%d", len(out), maxLineBytes)
-			}
-			if validIn && !utf8.ValidString(out) {
-				t.Fatalf("TruncateLine produced invalid UTF-8")
-			}
-		}
-
-		if maxLines >= 0 && maxLines <= 10000 && maxLineBytes >= 0 && maxLineBytes <= 1<<20 {
-			win, st := budget.WindowLines(s, maxLines, maxLineBytes)
-			if maxLineBytes > 0 && len(win) > maxLineBytes {
-				t.Fatalf("WindowLines len=%d > maxBytes=%d", len(win), maxLineBytes)
-			}
-			if maxLines > 0 && st.KeptLines > maxLines {
-				t.Fatalf("WindowLines kept=%d > maxLines=%d", st.KeptLines, maxLines)
-			}
-			if validIn && !utf8.ValidString(win) {
-				t.Fatalf("WindowLines produced invalid UTF-8")
-			}
-		}
-
-		if maxTokens >= 0 && maxTokens <= 1<<18 {
-			tokOut, _ := budget.TruncateTokens(s, maxTokens)
-			if len(tokOut) > maxTokens*budget.ApproxBytesPerToken {
-				t.Fatalf("TruncateTokens len=%d > budget=%d", len(tokOut), maxTokens*budget.ApproxBytesPerToken)
-			}
-			if validIn && !utf8.ValidString(tokOut) {
-				t.Fatalf("TruncateTokens produced invalid UTF-8")
-			}
-			if !strings.ContainsRune(s, '\u2014') && strings.ContainsRune(tokOut, '\u2014') {
-				t.Fatalf("TruncateTokens introduced em-dash U+2014")
-			}
-		}
+		checkTruncateLineFuzz(t, s, maxLineBytes, validIn)
+		checkWindowLinesFuzz(t, s, maxLines, maxLineBytes, validIn)
+		checkTruncateTokensFuzz(t, s, maxTokens, validIn)
 	})
 }
