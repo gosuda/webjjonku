@@ -1,13 +1,13 @@
 # Getting started with WebJjonku
 
-**WebJjonku** (`gosuda.org/webjjonku`) is a Go (`1.27.5`, `CGO_ENABLED=0`) Web MCP server using `github.com/modelcontextprotocol/go-sdk` (`v1.8.0`). It connects multiple local developer workspaces to Google Gemini Web, ChatGPT Web, and HTTP MCP clients with persistent URLs, isolated profiles, and per-directory shell environments.
+**WebJjonku** (`gosuda.org/webjjonku`) connects Gemini Web, ChatGPT Web, and HTTP MCP clients to local directories through one Hub per profile. It uses `github.com/modelcontextprotocol/go-sdk` (`v1.8.0`).
 
 ---
 
 ## Prerequisites and installation
 
 - **Go**: `1.27.5` or newer for building from source (`CGO_ENABLED=0`).
-- **Optional runtime companions**:
+- **Optional tools**:
   - `git` for repository status, diff, commit, push, and worktree creation.
   - `rg` (ripgrep) for content search (falls back to RE2 when absent).
   - Language servers (`gopls`, `typescript-language-server`, `rust-analyzer`, `pyright-langserver`, `clangd`) for inline LSP diagnostics and symbol navigation.
@@ -24,7 +24,7 @@ CGO_ENABLED=0 go build -o webjjonku ./cmd/webjjonku
 
 ## Multi-Attach workflow (`webjjonku up`)
 
-You register one Web MCP connector, not one per repository. `webjjonku` runs one local Hub per profile; each terminal tab attaches a directory to it:
+Register the Hub URL once. Run `webjjonku` with the same profile in both terminals:
 
 ```bash
 # Terminal 1
@@ -36,11 +36,11 @@ cd ~/projects/frontend
 webjjonku up
 ```
 
-How it works:
+Leave both terminals open. Run `webjjonku status` in a third terminal using the same profile to check the mounts.
 
 1. If no Hub is running for the profile, Terminal 1 starts a detached `webjjonku _hub` process. It attaches `backend` through a `0600` Unix socket on macOS and Linux. Windows uses authenticated loopback TCP, as do macOS and Linux if the socket path is too long or the socket cannot listen.
-2. Terminal 1 sends its current shell environment, captured after `direnv`, `mise`, `nvm`, `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, etc. have activated, with only the server's designated internal `WEBJJONKU_*` variables removed. Tool calls inside `backend` then run with that terminal's credentials and PATH.
-3. Terminal 2 detects the running Hub and attaches `frontend` with a separate shell environment.
+2. Activate `direnv`, `mise`, or `nvm` first. The Hub captures the shell environment for `backend`, including `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, and `PATH`. It removes designated internal `WEBJJONKU_*` variables. Tools can still use other credentials.
+3. Terminal 2 attaches `frontend` with its own environment. It joins the running Hub without changing its startup settings.
 4. Both directories use the same registered Magic Link or `/mcp` URL. Pressing `Ctrl-C` in Terminal 1 detaches only `backend`; `frontend` stays live. When the last terminal disconnects, the Hub stops after 5 seconds unless `--keep-hub` is passed.
 
 ---
@@ -69,11 +69,11 @@ webjjonku --profile personal config allowed-emails "alice@gmail.com"
 
 ### Option A: Magic Link (recommended, zero login)
 
-1. Expose your Hub over HTTPS (via reverse proxy or `webjjonku relay`).
+1. Expose your Hub over HTTPS (via reverse proxy or `webjjonku relay`). Portal disables Magic Links. Use OAuth or Bearer authentication with Portal.
 2. Copy the printed **Magic Link** URL, for example:
    `https://my.domain/jjonku/work/m/wjm_.../mcp`
 3. In Google Gemini Web or ChatGPT Web Custom MCP Connector settings, paste the Magic Link URL and select **No Auth**.
-4. The key is stored in `<configDir>/auth.json` (`0600`), so the URL stays the same across restarts. You can also set your own static key (`>= 24` bytes) using `--key`, `WEBJJONKU_KEY`, or `webjjonku config set-key`.
+4. WebJjonku stores the key in `<configDir>/auth.json` (`0600`). The link stays the same across restarts only if the key, host, port, and URL path stay the same. You can also set your own static key (`>= 24` bytes) using `--key`, `WEBJJONKU_KEY`, or `webjjonku config set-key`.
 
 ### Option B: Lightweight OAuth 2.1 (no scrypt)
 
@@ -120,4 +120,4 @@ WEBJJONKU_RELAY_TOKEN="replace-with-strong-secret" \
   webjjonku up --profile work --relay https://relay.example.com/jjonku
 ```
 
-A single relay server can route multiple isolated profiles (`work`, `personal`, `default`) over multiplexed Yamux-over-WebSocket tunnels.
+One relay can serve `work`, `personal`, and `default` over separate Yamux sessions on WebSocket.

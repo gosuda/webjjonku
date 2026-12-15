@@ -1,6 +1,6 @@
 # CLI and Relay reference
 
-This reference documents the v2 CLI subcommands, `config.json` schema and defaults, environment variables, and deploying the relay server with `Dockerfile.relay`.
+Use `webjjonku config` to change the selected profile. This page lists its `config.json` defaults, environment variables, and the `Dockerfile.relay` deployment commands.
 
 ---
 
@@ -19,9 +19,9 @@ This reference documents the v2 CLI subcommands, `config.json` schema and defaul
 
 | Command | Description |
 |---------|-------------|
-| `webjjonku up [dir]` | Attach `dir` (default: cwd) and its live shell environment to the profile Hub, spawning a background Hub automatically if offline |
+| `webjjonku up [dir]` | Attach `dir` (the current directory by default) and a snapshot of its shell environment. Start the profile Hub if needed |
 | `webjjonku serve` | Run a persistent headless profile Hub in the foreground (`--root` pre-mounts directories) |
-| `webjjonku status` | Show live Hub status, mounted directories, and Magic Link / MCP URLs (or persisted offline URLs) |
+| `webjjonku status` | Show the running Hub's mounts and endpoints, or derive offline URLs from the saved profile. Offline status cannot report a port chosen at startup |
 | `webjjonku down` | Gracefully stop the running Hub for the resolved profile |
 | `webjjonku rotate-link` | Replace the generated Magic Link (`wjm_`), Bearer (`wjb_`), and OAuth approval (`wjk_`) keys. This does not revoke issued OAuth tokens |
 | `webjjonku revoke` | Revoke all OAuth access and refresh tokens for the profile without changing its keys |
@@ -41,15 +41,15 @@ Run `webjjonku failures --json` to list the newest records first. Copy the full 
 
 ### Hub startup flags (`up`, `serve`)
 
-When `up` attaches to an existing Hub, it does not restart or reconfigure it. Set the port and tunnel when you start the Hub.
+Set the port and tunnel when starting the Hub. A new background Hub honors explicit boolean values such as `--read-only=false`. Attaching with `up` leaves a running Hub's settings unchanged.
 
 - `--name <alias>` (`up` only): Short workspace alias (defaults to directory basename).
 - `--foreground` (`up` only): Run the Hub in the current process instead of spawning a detached background Hub.
 - `--root <dir>` (`serve` only): Pre-mount a workspace. Repeat for multiple directories.
 - `--verbose` (`-v`): Include HTTP access logs for successful tool calls and health checks.
 - `--port <int>`: Omit to use the saved port (default `3847`). `--port=0` lets the OS assign a free port at startup. Check `webjjonku status` for the bound port. The saved `port` must be between 1 and 65535.
-- `--base-path <path>`: Reverse-proxy sub-path prefix (for example `/jjonku`).
-- `--public-url <url>`: External HTTPS base URL (for example `https://my.domain/jjonku/work`).
+- `--base-path <path>`: Reverse-proxy sub-path prefix (for example `/jjonku`). A path made entirely of slashes sets no prefix. With a relay, the Hub then uses the relay URL's path.
+- `--public-url <url>`: External HTTPS base URL (for example `https://my.domain/jjonku/work`). A host with no path uses the mounted route, including the profile prefix where applicable. An explicit path takes precedence.
 - `--key <secret>`: Pin one key for Magic Link, Bearer, and OAuth approval (at least 24 bytes).
 - `--tunnel <spec>`: Select `portal`, `portal=https://s-h.day`, `relay=https://relay.example.com/jjonku`, or `off`. With a saved relay URL, `--tunnel relay` reuses it. Portal disables Magic Link.
 - `--relay <url>`: Outbound relay server URL (for example `https://relay.example.com/jjonku`).
@@ -134,7 +134,7 @@ These are the effective defaults. `config show` may omit empty optional fields. 
 
 ## Deploying `webjjonku relay` with `Dockerfile.relay`
 
-Build and run the multi-stage Pure Go container image (`gcr.io/distroless/static-debian12:nonroot`):
+Build and run the relay image (`gcr.io/distroless/static-debian12:nonroot`):
 
 ```bash
 docker build -f Dockerfile.relay -t webjjonku-relay:latest .
