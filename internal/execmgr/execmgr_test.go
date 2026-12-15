@@ -109,40 +109,53 @@ func TestShellAllowlistAndArgs(t *testing.T) {
 
 	t.Run("invocation args for posix cmd and powershell preserve exit code", func(t *testing.T) {
 		t.Parallel()
-		posixArgs, err := BuildShellArgs("bash", "echo hello")
-		if err != nil {
-			t.Fatalf("BuildShellArgs(bash): %v", err)
-		}
-		if len(posixArgs) != 2 || posixArgs[0] != "-c" || posixArgs[1] != "echo hello" {
-			t.Fatalf("posixArgs = %#v, want [-c \"echo hello\"]", posixArgs)
-		}
-
-		cmdArgs, err := BuildShellArgs("cmd", "echo hello")
-		if err != nil {
-			t.Fatalf("BuildShellArgs(cmd): %v", err)
-		}
-		if len(cmdArgs) != 2 || cmdArgs[0] != "/c" || cmdArgs[1] != "echo hello" {
-			t.Fatalf("cmdArgs = %#v, want [/c \"echo hello\"]", cmdArgs)
-		}
-
-		for _, ps := range []string{"pwsh", "powershell"} {
-			psArgs, err := BuildShellArgs(ps, "Write-Output hi # comment")
-			if err != nil {
-				t.Fatalf("BuildShellArgs(%s): %v", ps, err)
-			}
-			if len(psArgs) != 3 || psArgs[0] != "-NoProfile" || psArgs[1] != "-Command" {
-				t.Fatalf("psArgs = %#v, want [-NoProfile -Command <wrapped>]", psArgs)
-			}
-			wrapped := psArgs[2]
-			if !strings.Contains(wrapped, "$LASTEXITCODE") || !strings.Contains(wrapped, "$?") {
-				t.Fatalf("PowerShell wrapper %q must preserve $LASTEXITCODE and $?", wrapped)
-			}
-			// Trailing comment in command must not comment out closing brace.
-			if !strings.Contains(wrapped, "Write-Output hi # comment\n}") {
-				t.Fatalf("PowerShell wrapper %q must separate command from closing brace with newline", wrapped)
-			}
-		}
+		checkPosixArgs(t)
+		checkCmdArgs(t)
+		checkPowerShellArgs(t)
 	})
+}
+
+func checkPosixArgs(t *testing.T) {
+	t.Helper()
+	posixArgs, err := BuildShellArgs("bash", "echo hello")
+	if err != nil {
+		t.Fatalf("BuildShellArgs(bash): %v", err)
+	}
+	if len(posixArgs) != 2 || posixArgs[0] != "-c" || posixArgs[1] != "echo hello" {
+		t.Fatalf("posixArgs = %#v, want [-c \"echo hello\"]", posixArgs)
+	}
+}
+
+func checkCmdArgs(t *testing.T) {
+	t.Helper()
+	cmdArgs, err := BuildShellArgs("cmd", "echo hello")
+	if err != nil {
+		t.Fatalf("BuildShellArgs(cmd): %v", err)
+	}
+	if len(cmdArgs) != 2 || cmdArgs[0] != "/c" || cmdArgs[1] != "echo hello" {
+		t.Fatalf("cmdArgs = %#v, want [/c \"echo hello\"]", cmdArgs)
+	}
+}
+
+func checkPowerShellArgs(t *testing.T) {
+	t.Helper()
+	for _, ps := range []string{"pwsh", "powershell"} {
+		psArgs, err := BuildShellArgs(ps, "Write-Output hi # comment")
+		if err != nil {
+			t.Fatalf("BuildShellArgs(%s): %v", ps, err)
+		}
+		if len(psArgs) != 3 || psArgs[0] != "-NoProfile" || psArgs[1] != "-Command" {
+			t.Fatalf("psArgs = %#v, want [-NoProfile -Command <wrapped>]", psArgs)
+		}
+		wrapped := psArgs[2]
+		if !strings.Contains(wrapped, "$LASTEXITCODE") || !strings.Contains(wrapped, "$?") {
+			t.Fatalf("PowerShell wrapper %q must preserve $LASTEXITCODE and $?", wrapped)
+		}
+		// Trailing comment in command must not comment out closing brace.
+		if !strings.Contains(wrapped, "Write-Output hi # comment\n}") {
+			t.Fatalf("PowerShell wrapper %q must separate command from closing brace with newline", wrapped)
+		}
+	}
 }
 
 // TestClampYieldMS verifies strict [250, 30000]ms yield clamping and default fallback.
@@ -270,15 +283,16 @@ func TestPendingBufferHeadTailAndUTF8Boundary(t *testing.T) {
 		t.Parallel()
 		buf := NewPendingBuffer(4096, 4096)
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			msg := []byte("한글로그😀\n")
 			for range 2000 {
 				_, _ = buf.Write(msg)
 			}
 			buf.CloseEOF()
-		}()
+		})
+
+		timer := time.NewTimer(50 * time.Millisecond)
+		defer timer.Stop()
 
 		var totalDrained int
 		for !buf.IsEOF() || buf.HasData() {
@@ -288,11 +302,7 @@ func TestPendingBufferHeadTailAndUTF8Boundary(t *testing.T) {
 			}
 			totalDrained += len(out)
 			if !buf.IsEOF() && !buf.HasData() {
-				select {
-				case <-buf.Notify():
-				case <-buf.EOF():
-				case <-time.After(50 * time.Millisecond):
-				}
+				waitPending(buf, timer)
 			}
 		}
 		wg.Wait()
@@ -300,6 +310,21 @@ func TestPendingBufferHeadTailAndUTF8Boundary(t *testing.T) {
 			t.Fatalf("expected non-empty drained output")
 		}
 	})
+}
+
+func waitPending(buf *PendingBuffer, timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(50 * time.Millisecond)
+	select {
+	case <-buf.Notify():
+	case <-buf.EOF():
+	case <-timer.C:
+	}
 }
 
 func TestExecCommandFastSuccessAndFailure(t *testing.T) {
@@ -316,7 +341,12 @@ func TestExecCommandFastSuccessAndFailure(t *testing.T) {
 	defer func() { _ = mgr.Close() }()
 
 	ctx := context.Background()
+	checkFastSuccess(t, ctx, mgr)
+	checkFastFailure(t, ctx, mgr)
+}
 
+func checkFastSuccess(t *testing.T, ctx context.Context, mgr *Manager) {
+	t.Helper()
 	// Exit 0 inside yield.
 	res, err := mgr.ExecCommand(ctx, ExecRequest{
 		Cmd:   "printf 'hello-webjjonku\\n'",
@@ -340,7 +370,10 @@ func TestExecCommandFastSuccessAndFailure(t *testing.T) {
 	if mgr.ActiveCount() != 0 {
 		t.Fatalf("ActiveCount = %d, want 0", mgr.ActiveCount())
 	}
+}
 
+func checkFastFailure(t *testing.T, ctx context.Context, mgr *Manager) {
+	t.Helper()
 	// Non-zero exit recorded in RecentFailedCommands.
 	failRes, err := mgr.ExecCommand(ctx, ExecRequest{
 		Cmd:   "echo 'boom failure detail' >&2; exit 42",
@@ -372,7 +405,20 @@ func TestExecCommandInteractiveSessionAndWriteStdin(t *testing.T) {
 	defer func() { _ = mgr.Close() }()
 
 	ctx := context.Background()
+	res := startInteractiveSession(t, ctx, mgr)
+	pollRes := pollInteractiveSession(t, ctx, mgr, res.SessionID)
+	finishInteractiveSession(t, ctx, mgr, res, pollRes)
 
+	// Missing session returns actionable error.
+	var err error
+	_, err = mgr.WriteStdin(ctx, WriteStdinRequest{SessionID: res.SessionID})
+	if !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("missing session error = %v, want ErrSessionNotFound", err)
+	}
+}
+
+func startInteractiveSession(t *testing.T, ctx context.Context, mgr *Manager) ExecResult {
+	t.Helper()
 	// Start interactive command that waits for a line on stdin, prints it, then exits 0.
 	res, err := mgr.ExecCommand(ctx, ExecRequest{
 		Cmd:         `echo READY; read line; echo "GOT:$line"; exit 0`,
@@ -391,10 +437,14 @@ func TestExecCommandInteractiveSessionAndWriteStdin(t *testing.T) {
 	if mgr.ActiveCount() != 1 {
 		t.Fatalf("ActiveCount = %d, want 1", mgr.ActiveCount())
 	}
+	return res
+}
 
+func pollInteractiveSession(t *testing.T, ctx context.Context, mgr *Manager, sessionID int) ExecResult {
+	t.Helper()
 	// Poll with empty chars while still waiting for stdin.
 	pollRes, err := mgr.WriteStdin(ctx, WriteStdinRequest{
-		SessionID:   res.SessionID,
+		SessionID:   sessionID,
 		Chars:       "",
 		YieldTimeMS: 250,
 	})
@@ -404,7 +454,11 @@ func TestExecCommandInteractiveSessionAndWriteStdin(t *testing.T) {
 	if pollRes.Exited {
 		t.Fatalf("expected still running on poll, got Exited=true")
 	}
+	return pollRes
+}
 
+func finishInteractiveSession(t *testing.T, ctx context.Context, mgr *Manager, res, pollRes ExecResult) {
+	t.Helper()
 	// Send input line to complete the command.
 	doneRes, err := mgr.WriteStdin(ctx, WriteStdinRequest{
 		SessionID:   res.SessionID,
@@ -426,12 +480,6 @@ func TestExecCommandInteractiveSessionAndWriteStdin(t *testing.T) {
 	}
 	if mgr.ActiveCount() != 0 {
 		t.Fatalf("ActiveCount = %d, want 0 after exit", mgr.ActiveCount())
-	}
-
-	// Missing session returns actionable error.
-	_, err = mgr.WriteStdin(ctx, WriteStdinRequest{SessionID: res.SessionID})
-	if !errors.Is(err, ErrSessionNotFound) {
-		t.Fatalf("missing session error = %v, want ErrSessionNotFound", err)
 	}
 }
 
@@ -578,6 +626,15 @@ func TestExecCommandArtifactSpillAndRawBypass(t *testing.T) {
 
 	ctx := context.Background()
 
+	checkLargeSpill(t, ctx, mgr)
+	writeGoTestFiles(t, tmp)
+	checkMinimizedGoTest(t, ctx, mgr)
+	checkRawGoTest(t, ctx, mgr)
+	checkTokenBudget(t, ctx, mgr)
+}
+
+func checkLargeSpill(t *testing.T, ctx context.Context, mgr *Manager) {
+	t.Helper()
 	// 1. Large output (>16 KiB) must spill to artifact://N.
 	res, err := mgr.ExecCommand(ctx, ExecRequest{
 		Cmd:   `i=0; while [ $i -lt 500 ]; do echo "line-$i-0123456789abcdefghijklmnopqrstuvwxyz0123456789"; i=$((i+1)); done`,
@@ -595,7 +652,10 @@ func TestExecCommandArtifactSpillAndRawBypass(t *testing.T) {
 	if !strings.Contains(res.Output, "[raw: "+res.ArtifactURI+"]") {
 		t.Fatalf("Output missing raw artifact pointer %q: %q", res.ArtifactURI, res.Output)
 	}
+}
 
+func writeGoTestFiles(t *testing.T, tmp string) {
+	t.Helper()
 	// 2. Minimizer applies on go test-like command when Raw=false, and spills BEFORE minimizing.
 	// Emit a synthetic passing `go test` output via `go test` command name recognition.
 	// Wait: use a small script or real `go test`? Better: verify with a tiny `go test` or
@@ -614,7 +674,10 @@ func TestTwo(t *testing.T) { t.Log("pass-two") }
 	if err := os.WriteFile(filepath.Join(tmp, "sample_test.go"), []byte(goTest), 0o600); err != nil {
 		t.Fatalf("write sample_test.go: %v", err)
 	}
+}
 
+func checkMinimizedGoTest(t *testing.T, ctx context.Context, mgr *Manager) {
+	t.Helper()
 	minRes, err := mgr.ExecCommand(ctx, ExecRequest{
 		Cmd:         "go test -v ./...",
 		Shell:       "sh",
@@ -630,7 +693,10 @@ func TestTwo(t *testing.T) { t.Log("pass-two") }
 	if !minRes.Minimized || !minRes.Spilled || minRes.ArtifactURI == "" {
 		t.Fatalf("expected Minimized=true Spilled=true ArtifactURI!=empty, got %+v", minRes)
 	}
+}
 
+func checkRawGoTest(t *testing.T, ctx context.Context, mgr *Manager) {
+	t.Helper()
 	rawRes, err := mgr.ExecCommand(ctx, ExecRequest{
 		Cmd:         "go test -v ./...",
 		Shell:       "sh",
@@ -646,7 +712,10 @@ func TestTwo(t *testing.T) { t.Log("pass-two") }
 	if !strings.Contains(rawRes.Output, "=== RUN   TestOne") {
 		t.Fatalf("expected raw go test verbose output, got %q", rawRes.Output)
 	}
+}
 
+func checkTokenBudget(t *testing.T, ctx context.Context, mgr *Manager) {
+	t.Helper()
 	// 3. Token budget cap strictly honored.
 	capped, err := mgr.ExecCommand(ctx, ExecRequest{
 		Cmd:             `i=0; while [ $i -lt 300 ]; do echo "budget-line-$i-abcdef0123456789"; i=$((i+1)); done`,
@@ -663,6 +732,19 @@ func TestTwo(t *testing.T) { t.Log("pass-two") }
 	if len(capped.Output) > 100*budget.ApproxBytesPerToken {
 		t.Fatalf("output len %d exceeded max token bytes %d", len(capped.Output), 100*budget.ApproxBytesPerToken)
 	}
+}
+
+func waitExited(mgr *Manager, sessionID int, interval time.Duration) bool {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, info := range mgr.ActiveSessions() {
+			if info.SessionID == sessionID && info.Exited {
+				return true
+			}
+		}
+		time.Sleep(interval)
+	}
+	return false
 }
 
 func TestAdmissionCapEvictsOldestFinishedAndRejectsWhenAllRunning(t *testing.T) {
@@ -702,20 +784,7 @@ func TestAdmissionCapEvictsOldestFinishedAndRejectsWhenAllRunning(t *testing.T) 
 	}
 
 	// Wait for s1 to finish while unread.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		infos := mgr.ActiveSessions()
-		s1Exited := false
-		for _, info := range infos {
-			if info.SessionID == s1.SessionID && info.Exited {
-				s1Exited = true
-			}
-		}
-		if s1Exited {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
+	waitExited(mgr, s1.SessionID, 30*time.Millisecond)
 
 	// Session 3 should succeed by evicting finished-but-unread Session 1!
 	s3, err := mgr.ExecCommand(ctx, ExecRequest{
@@ -1084,6 +1153,130 @@ func TestEdgeCasesLifecycleCloseAndWraparound(t *testing.T) {
 	})
 }
 
+type racerOutcome struct {
+	res ExecResult
+	err error
+}
+
+func spawnTrialSessions(ctx context.Context, mgr *Manager, numTrials, wantExitCode int) ([]int, []string, error) {
+	ids := make([]int, numTrials)
+	markers := make([]string, numTrials)
+	spawnErrs := make([]error, numTrials)
+	var spawnWG sync.WaitGroup
+	for i := range numTrials {
+		marker := fmt.Sprintf("FINAL_CONCURRENT_MARKER_%02d_PAYLOAD", i)
+		markers[i] = marker
+		spawnWG.Go(func() {
+			res, err := mgr.ExecCommand(ctx, ExecRequest{
+				Cmd:         fmt.Sprintf("read line; printf '%s\\n'; exit %d", marker, wantExitCode),
+				Shell:       "sh",
+				YieldTimeMS: 250,
+			})
+			if err != nil {
+				spawnErrs[i] = fmt.Errorf("trial %d ExecCommand: %w", i, err)
+				return
+			}
+			if res.Exited {
+				spawnErrs[i] = fmt.Errorf("trial %d exited early during ExecCommand (output=%q)", i, res.Output)
+				return
+			}
+			ids[i] = res.SessionID
+		})
+	}
+	spawnWG.Wait()
+	for _, err := range spawnErrs {
+		if err != nil {
+			return ids, markers, err
+		}
+	}
+	return ids, markers, nil
+}
+
+func runPollRacers(ctx context.Context, mgr *Manager, sessionID, pollRacers int) []racerOutcome {
+	outcomes := make([]racerOutcome, pollRacers+1)
+
+	var launched sync.WaitGroup
+	var done sync.WaitGroup
+	for r := range pollRacers {
+		launched.Add(1)
+		done.Add(1)
+		go func(slot int) {
+			defer done.Done()
+			launched.Done()
+			res, err := mgr.WriteStdin(ctx, WriteStdinRequest{
+				SessionID:   sessionID,
+				Chars:       "",
+				YieldTimeMS: 5000,
+			})
+			outcomes[slot] = racerOutcome{res: res, err: err}
+		}(r)
+	}
+	launched.Wait()
+	// Yield briefly so the polling goroutines reach waitForExitOrYield
+	// before stdin triggers process exit.
+	time.Sleep(40 * time.Millisecond)
+
+	triggerRes, triggerErr := mgr.WriteStdin(ctx, WriteStdinRequest{
+		SessionID:   sessionID,
+		Chars:       "go\n",
+		YieldTimeMS: 5000,
+	})
+	outcomes[pollRacers] = racerOutcome{res: triggerRes, err: triggerErr}
+	done.Wait()
+	return outcomes
+}
+
+func checkRacerResults(t *testing.T, trial, sessionID int, marker string, outcomes []racerOutcome, wantExitCode int) {
+	t.Helper()
+	markerHits := 0
+	exitedHits := 0
+	for slot, o := range outcomes {
+		if o.err != nil {
+			if !errors.Is(o.err, ErrSessionNotFound) {
+				t.Fatalf("trial %d racer %d unexpected error: %v", trial, slot, o.err)
+			}
+			continue
+		}
+		if !o.res.Exited {
+			t.Fatalf("trial %d racer %d got Exited=false on exited session", trial, slot)
+		}
+		if o.res.ExitCode == nil || *o.res.ExitCode != wantExitCode {
+			t.Fatalf("trial %d racer %d ExitCode=%v, want %d", trial, slot, o.res.ExitCode, wantExitCode)
+		}
+		exitedHits++
+		if strings.Contains(o.res.Output, marker) {
+			markerHits++
+		}
+	}
+	if exitedHits < 2 {
+		t.Fatalf("trial %d: expected multiple concurrent finalizers, got exitedHits=%d", trial, exitedHits)
+	}
+	if markerHits != 1 {
+		t.Fatalf("trial %d (session %d): marker %q observed by %d callers (exitedHits=%d), want exactly 1", trial, sessionID, marker, markerHits, exitedHits)
+	}
+}
+
+func checkRecentFailures(t *testing.T, mgr *Manager, markers []string, wantExitCode int) {
+	t.Helper()
+	// Every failed session must have recorded its failure once with the marker summary intact.
+	failed := mgr.RecentFailedCommands(len(markers) + 5)
+	if len(failed) != len(markers) {
+		t.Fatalf("RecentFailedCommands count = %d, want %d", len(failed), len(markers))
+	}
+	seenSummaries := make(map[string]bool, len(markers))
+	for _, fc := range failed {
+		if fc.ExitCode != wantExitCode {
+			t.Fatalf("failed command ExitCode = %d, want %d", fc.ExitCode, wantExitCode)
+		}
+		seenSummaries[fc.Summary] = true
+	}
+	for _, marker := range markers {
+		if !seenSummaries[marker] {
+			t.Fatalf("RecentFailedCommands missing summary for marker %q (got %+v)", marker, failed)
+		}
+	}
+}
+
 // TestConcurrentWriteStdinFinalizationPreservesOutput attacks the concurrent
 // finalization seam on Manager.WriteStdin: when multiple callers are already
 // waiting on a live session and it writes a known marker and exits, all
@@ -1109,136 +1302,29 @@ func TestConcurrentWriteStdinFinalizationPreservesOutput(t *testing.T) {
 		WithDefaultWorkdir(tmp),
 		WithMaxSessions(numTrials+2),
 	)
-	defer func() { _ = mgr.Close() }()
+	t.Cleanup(func() { _ = mgr.Close() })
 
 	ctx := context.Background()
 
-	type trialCase struct {
-		id     int
-		marker string
-	}
-	trials := make([]trialCase, numTrials)
-
 	// Spawn interactive sessions in parallel so total setup is ~250ms.
-	var spawnWG sync.WaitGroup
-	spawnErrs := make([]error, numTrials)
-	for i := range numTrials {
-		marker := fmt.Sprintf("FINAL_CONCURRENT_MARKER_%02d_PAYLOAD", i)
-		trials[i].marker = marker
-		spawnWG.Add(1)
-		go func(idx int, m string) {
-			defer spawnWG.Done()
-			res, err := mgr.ExecCommand(ctx, ExecRequest{
-				Cmd:         fmt.Sprintf("read line; printf '%s\\n'; exit %d", m, wantExitCode),
-				Shell:       "sh",
-				YieldTimeMS: 250,
-			})
-			if err != nil {
-				spawnErrs[idx] = fmt.Errorf("trial %d ExecCommand: %w", idx, err)
-				return
-			}
-			if res.Exited {
-				spawnErrs[idx] = fmt.Errorf("trial %d exited early during ExecCommand (output=%q)", idx, res.Output)
-				return
-			}
-			trials[idx].id = res.SessionID
-		}(i, marker)
-	}
-	spawnWG.Wait()
-	for _, err := range spawnErrs {
-		if err != nil {
-			t.Fatal(err)
-		}
+	ids, markers, spawnErr := spawnTrialSessions(ctx, mgr, numTrials, wantExitCode)
+	if spawnErr != nil {
+		t.Fatal(spawnErr)
 	}
 
 	// For each session, park pollRacers concurrent WriteStdin callers on the live
 	// session so they all pass acquireSession and block on exitedCh, then send a
 	// newline to trigger output + exit so all callers race into finalization.
-	for i, tc := range trials {
-		type outcome struct {
-			res ExecResult
-			err error
-		}
-		outcomes := make([]outcome, pollRacers+1)
-
-		var launched sync.WaitGroup
-		var done sync.WaitGroup
-		for r := range pollRacers {
-			launched.Add(1)
-			done.Add(1)
-			go func(slot int) {
-				defer done.Done()
-				launched.Done()
-				res, err := mgr.WriteStdin(ctx, WriteStdinRequest{
-					SessionID:   tc.id,
-					Chars:       "",
-					YieldTimeMS: 5000,
-				})
-				outcomes[slot] = outcome{res: res, err: err}
-			}(r)
-		}
-		launched.Wait()
-		// Yield briefly so the polling goroutines reach waitForExitOrYield
-		// before stdin triggers process exit.
-		time.Sleep(40 * time.Millisecond)
-
-		triggerRes, triggerErr := mgr.WriteStdin(ctx, WriteStdinRequest{
-			SessionID:   tc.id,
-			Chars:       "go\n",
-			YieldTimeMS: 5000,
-		})
-		outcomes[pollRacers] = outcome{res: triggerRes, err: triggerErr}
-		done.Wait()
-
-		markerHits := 0
-		exitedHits := 0
-		for slot, o := range outcomes {
-			if o.err != nil {
-				if !errors.Is(o.err, ErrSessionNotFound) {
-					t.Fatalf("trial %d racer %d unexpected error: %v", i, slot, o.err)
-				}
-				continue
-			}
-			if !o.res.Exited {
-				t.Fatalf("trial %d racer %d got Exited=false on exited session", i, slot)
-			}
-			if o.res.ExitCode == nil || *o.res.ExitCode != wantExitCode {
-				t.Fatalf("trial %d racer %d ExitCode=%v, want %d", i, slot, o.res.ExitCode, wantExitCode)
-			}
-			exitedHits++
-			if strings.Contains(o.res.Output, tc.marker) {
-				markerHits++
-			}
-		}
-		if exitedHits < 2 {
-			t.Fatalf("trial %d: expected multiple concurrent finalizers, got exitedHits=%d", i, exitedHits)
-		}
-		if markerHits != 1 {
-			t.Fatalf("trial %d (session %d): marker %q observed by %d callers (exitedHits=%d), want exactly 1", i, tc.id, tc.marker, markerHits, exitedHits)
-		}
+	for i, sessionID := range ids {
+		outcomes := runPollRacers(ctx, mgr, sessionID, pollRacers)
+		checkRacerResults(t, i, sessionID, markers[i], outcomes, wantExitCode)
 	}
 
 	if mgr.ActiveCount() != 0 {
 		t.Fatalf("ActiveCount = %d after concurrent finalization, want 0", mgr.ActiveCount())
 	}
 
-	// Every failed session must have recorded its failure once with the marker summary intact.
-	failed := mgr.RecentFailedCommands(numTrials + 5)
-	if len(failed) != numTrials {
-		t.Fatalf("RecentFailedCommands count = %d, want %d", len(failed), numTrials)
-	}
-	seenSummaries := make(map[string]bool, numTrials)
-	for _, fc := range failed {
-		if fc.ExitCode != wantExitCode {
-			t.Fatalf("failed command ExitCode = %d, want %d", fc.ExitCode, wantExitCode)
-		}
-		seenSummaries[fc.Summary] = true
-	}
-	for _, tc := range trials {
-		if !seenSummaries[tc.marker] {
-			t.Fatalf("RecentFailedCommands missing summary for marker %q (got %+v)", tc.marker, failed)
-		}
-	}
+	checkRecentFailures(t, mgr, markers, wantExitCode)
 
 	// Deterministic premature-close and output-loss check:
 	// A session exits while a brief subshell writes LATE_EOF_MARKER within
@@ -1247,6 +1333,13 @@ func TestConcurrentWriteStdinFinalizationPreservesOutput(t *testing.T) {
 	// with an already-canceled context. Caller B must not prematurely close
 	// pipeR or steal finalization from Caller A.
 	t.Run("canceled concurrent caller during EOF grace cannot close pipeR or drop late output", func(t *testing.T) {
+		t.Parallel()
+
+		tmp := t.TempDir()
+		mgr := New(WithArtifactStore(artifact.NewStore(tmp)), WithDefaultWorkdir(tmp))
+		defer func() { _ = mgr.Close() }()
+		ctx := context.Background()
+
 		const lateMarker = "LATE_EOF_CONCURRENT_MARKER_98765"
 		triggerFile := filepath.Join(tmp, "late_eof_trigger")
 		res, err := mgr.ExecCommand(ctx, ExecRequest{
@@ -1262,20 +1355,7 @@ func TestConcurrentWriteStdinFinalizationPreservesOutput(t *testing.T) {
 		}
 
 		// Wait until the main shell exits while the subshell still holds stdout open.
-		waitDeadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(waitDeadline) {
-			exited := false
-			for _, info := range mgr.ActiveSessions() {
-				if info.SessionID == res.SessionID && info.Exited {
-					exited = true
-					break
-				}
-			}
-			if exited {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		waitExited(mgr, res.SessionID, 10*time.Millisecond)
 
 		var resA ExecResult
 		var errA error
@@ -1398,6 +1478,69 @@ func TestCtrlCEscalatesWhenContextCanceled(t *testing.T) {
 	}
 }
 
+func checkCanceledTrial(t *testing.T, ctx context.Context, mgr *Manager, tmp string, trial int) {
+	t.Helper()
+	marker := fmt.Sprintf("PATH1_LATE_FLUSH_MARKER_TRIAL_%02d_MUST_NOT_DROP", trial)
+	triggerFile := filepath.Join(tmp, fmt.Sprintf("path1_trigger_%d", trial))
+	res, err := mgr.ExecCommand(ctx, ExecRequest{
+		Cmd:         fmt.Sprintf("while [ ! -f %q ]; do sleep 0.02; done; (sleep 0.10; printf '%s\\n') & exit 0", triggerFile, marker),
+		Shell:       "sh",
+		YieldTimeMS: 250,
+	})
+	if err != nil || res.Exited || res.SessionID < 1 {
+		t.Fatalf("trial %d setup failed: res=%+v err=%v", trial, res, err)
+	}
+	if err := os.WriteFile(triggerFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("trial %d write trigger file: %v", trial, err)
+	}
+
+	// Wait until main shell exits while the subshell still holds stdout open.
+	if !waitExited(mgr, res.SessionID, 10*time.Millisecond) {
+		t.Fatalf("trial %d: main shell did not exit before deadline", trial)
+	}
+
+	// Already-canceled caller arrives first (and races a live caller launched right after).
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	var canceledRes, liveRes ExecResult
+	var canceledErr, liveErr error
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		canceledRes, canceledErr = mgr.WriteStdin(canceledCtx, WriteStdinRequest{
+			SessionID:   res.SessionID,
+			Chars:       "",
+			YieldTimeMS: 250,
+		})
+	})
+	wg.Go(func() {
+		time.Sleep(5 * time.Millisecond)
+		liveRes, liveErr = mgr.WriteStdin(ctx, WriteStdinRequest{
+			SessionID:   res.SessionID,
+			Chars:       "",
+			YieldTimeMS: 1000,
+		})
+	})
+	wg.Wait()
+
+	if !errors.Is(canceledErr, context.Canceled) {
+		t.Fatalf("trial %d: canceled caller err = %v (res=%+v), want context.Canceled", trial, canceledErr, canceledRes)
+	}
+	if canceledRes.Exited {
+		t.Fatalf("trial %d: canceled caller must not finalize session (got Exited=true)", trial)
+	}
+	if liveErr != nil {
+		t.Fatalf("trial %d: live caller unexpected error: %v", trial, liveErr)
+	}
+	if !liveRes.Exited || liveRes.ExitCode == nil || *liveRes.ExitCode != 0 {
+		t.Fatalf("trial %d: live caller unexpected exit state: res=%+v", trial, liveRes)
+	}
+	if !strings.Contains(liveRes.Output, marker) {
+		t.Fatalf("trial %d: live caller missing late-flushed marker %q; got output=%q", trial, marker, liveRes.Output)
+	}
+}
+
 // TestAlreadyCanceledCtxDoesNotStealFinalizationOrDropOutput attacks Path 1:
 // Property: When a session has exited while a subshell flushes final bytes within
 // EOFDrainGrace, an already-canceled WriteStdin caller MUST return context.Canceled
@@ -1419,88 +1562,13 @@ func TestAlreadyCanceledCtxDoesNotStealFinalizationOrDropOutput(t *testing.T) {
 		WithDefaultWorkdir(tmp),
 		WithIdleTimeout(5*time.Minute),
 	)
-	defer func() { _ = mgr.Close() }()
+	t.Cleanup(func() { _ = mgr.Close() })
 
 	ctx := context.Background()
 
 	const numTrials = 3
 	for trial := range numTrials {
-		marker := fmt.Sprintf("PATH1_LATE_FLUSH_MARKER_TRIAL_%02d_MUST_NOT_DROP", trial)
-		triggerFile := filepath.Join(tmp, fmt.Sprintf("path1_trigger_%d", trial))
-		res, err := mgr.ExecCommand(ctx, ExecRequest{
-			Cmd:         fmt.Sprintf("while [ ! -f %q ]; do sleep 0.02; done; (sleep 0.10; printf '%s\\n') & exit 0", triggerFile, marker),
-			Shell:       "sh",
-			YieldTimeMS: 250,
-		})
-		if err != nil || res.Exited || res.SessionID < 1 {
-			t.Fatalf("trial %d setup failed: res=%+v err=%v", trial, res, err)
-		}
-		if err := os.WriteFile(triggerFile, []byte("go"), 0o600); err != nil {
-			t.Fatalf("trial %d write trigger file: %v", trial, err)
-		}
-
-		// Wait until main shell exits while the subshell still holds stdout open.
-		waitDeadline := time.Now().Add(3 * time.Second)
-		exited := false
-		for time.Now().Before(waitDeadline) {
-			for _, info := range mgr.ActiveSessions() {
-				if info.SessionID == res.SessionID && info.Exited {
-					exited = true
-					break
-				}
-			}
-			if exited {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		if !exited {
-			t.Fatalf("trial %d: main shell did not exit before deadline", trial)
-		}
-
-		// Already-canceled caller arrives first (and races a live caller launched right after).
-		canceledCtx, cancel := context.WithCancel(ctx)
-		cancel()
-
-		var canceledRes, liveRes ExecResult
-		var canceledErr, liveErr error
-		var wg sync.WaitGroup
-		wg.Add(2)
-
-		go func() {
-			defer wg.Done()
-			canceledRes, canceledErr = mgr.WriteStdin(canceledCtx, WriteStdinRequest{
-				SessionID:   res.SessionID,
-				Chars:       "",
-				YieldTimeMS: 250,
-			})
-		}()
-		go func() {
-			defer wg.Done()
-			time.Sleep(5 * time.Millisecond)
-			liveRes, liveErr = mgr.WriteStdin(ctx, WriteStdinRequest{
-				SessionID:   res.SessionID,
-				Chars:       "",
-				YieldTimeMS: 1000,
-			})
-		}()
-		wg.Wait()
-
-		if !errors.Is(canceledErr, context.Canceled) {
-			t.Fatalf("trial %d: canceled caller err = %v (res=%+v), want context.Canceled", trial, canceledErr, canceledRes)
-		}
-		if canceledRes.Exited {
-			t.Fatalf("trial %d: canceled caller must not finalize session (got Exited=true)", trial)
-		}
-		if liveErr != nil {
-			t.Fatalf("trial %d: live caller unexpected error: %v", trial, liveErr)
-		}
-		if !liveRes.Exited || liveRes.ExitCode == nil || *liveRes.ExitCode != 0 {
-			t.Fatalf("trial %d: live caller unexpected exit state: res=%+v", trial, liveRes)
-		}
-		if !strings.Contains(liveRes.Output, marker) {
-			t.Fatalf("trial %d: live caller missing late-flushed marker %q; got output=%q", trial, marker, liveRes.Output)
-		}
+		checkCanceledTrial(t, ctx, mgr, tmp, trial)
 	}
 
 	if mgr.ActiveCount() != 0 {
@@ -1508,6 +1576,7 @@ func TestAlreadyCanceledCtxDoesNotStealFinalizationOrDropOutput(t *testing.T) {
 	}
 
 	t.Run("waitForExitOrYield rejects already-canceled ctx even when exitedCh is closed", func(t *testing.T) {
+		t.Parallel()
 		exitedCh := make(chan struct{})
 		close(exitedCh)
 		canceledCtx, cancel := context.WithCancel(context.Background())
@@ -1521,6 +1590,47 @@ func TestAlreadyCanceledCtxDoesNotStealFinalizationOrDropOutput(t *testing.T) {
 			t.Fatalf("waitForExitOrYield err = %v, want context.Canceled", waitErr)
 		}
 	})
+}
+
+func checkMidGraceTrial(t *testing.T, ctx context.Context, mgr *Manager, tmp string, trial int) {
+	t.Helper()
+	marker := fmt.Sprintf("PATH2_MID_GRACE_CANCEL_MARKER_%02d_MUST_NOT_DROP", trial)
+	triggerFile := filepath.Join(tmp, fmt.Sprintf("path2_trigger_%d", trial))
+	res, err := mgr.ExecCommand(ctx, ExecRequest{
+		Cmd:         fmt.Sprintf("while [ ! -f %q ]; do sleep 0.02; done; (sleep 0.10; printf '%s\\n') & exit 0", triggerFile, marker),
+		Shell:       "sh",
+		YieldTimeMS: 250,
+	})
+	if err != nil || res.Exited || res.SessionID < 1 {
+		t.Fatalf("trial %d setup failed: res=%+v err=%v", trial, res, err)
+	}
+	if err := os.WriteFile(triggerFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("trial %d write trigger file: %v", trial, err)
+	}
+
+	// Wait until main shell exits while the subshell still holds stdout open (~100ms).
+	if !waitExited(mgr, res.SessionID, 10*time.Millisecond) {
+		t.Fatalf("trial %d: main shell did not exit before deadline", trial)
+	}
+
+	// Live at entry, cancels 15ms into the 250ms EOFDrainGrace.
+	shortCtx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+	finRes, finErr := mgr.WriteStdin(shortCtx, WriteStdinRequest{
+		SessionID:   res.SessionID,
+		Chars:       "",
+		YieldTimeMS: 250,
+	})
+	cancel()
+
+	if finErr != nil {
+		t.Fatalf("trial %d: WriteStdin returned unexpected error: %v", trial, finErr)
+	}
+	if !finRes.Exited || finRes.ExitCode == nil || *finRes.ExitCode != 0 {
+		t.Fatalf("trial %d: unexpected exit state: res=%+v", trial, finRes)
+	}
+	if !strings.Contains(finRes.Output, marker) {
+		t.Fatalf("trial %d: missing marker %q after mid-EOFDrainGrace ctx cancel; got output=%q", trial, marker, finRes.Output)
+	}
 }
 
 // TestLiveCtxCancelingMidEOFGracePreservesFinalOutput attacks Path 2:
@@ -1542,63 +1652,13 @@ func TestLiveCtxCancelingMidEOFGracePreservesFinalOutput(t *testing.T) {
 		WithDefaultWorkdir(tmp),
 		WithIdleTimeout(5*time.Minute),
 	)
-	defer func() { _ = mgr.Close() }()
+	t.Cleanup(func() { _ = mgr.Close() })
 
 	ctx := context.Background()
 
 	const numTrials = 3
 	for trial := range numTrials {
-		marker := fmt.Sprintf("PATH2_MID_GRACE_CANCEL_MARKER_%02d_MUST_NOT_DROP", trial)
-		triggerFile := filepath.Join(tmp, fmt.Sprintf("path2_trigger_%d", trial))
-		res, err := mgr.ExecCommand(ctx, ExecRequest{
-			Cmd:         fmt.Sprintf("while [ ! -f %q ]; do sleep 0.02; done; (sleep 0.10; printf '%s\\n') & exit 0", triggerFile, marker),
-			Shell:       "sh",
-			YieldTimeMS: 250,
-		})
-		if err != nil || res.Exited || res.SessionID < 1 {
-			t.Fatalf("trial %d setup failed: res=%+v err=%v", trial, res, err)
-		}
-		if err := os.WriteFile(triggerFile, []byte("go"), 0o600); err != nil {
-			t.Fatalf("trial %d write trigger file: %v", trial, err)
-		}
-
-		// Wait until main shell exits while the subshell still holds stdout open (~100ms).
-		waitDeadline := time.Now().Add(3 * time.Second)
-		exited := false
-		for time.Now().Before(waitDeadline) {
-			for _, info := range mgr.ActiveSessions() {
-				if info.SessionID == res.SessionID && info.Exited {
-					exited = true
-					break
-				}
-			}
-			if exited {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		if !exited {
-			t.Fatalf("trial %d: main shell did not exit before deadline", trial)
-		}
-
-		// Live at entry, cancels 15ms into the 250ms EOFDrainGrace.
-		shortCtx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
-		finRes, finErr := mgr.WriteStdin(shortCtx, WriteStdinRequest{
-			SessionID:   res.SessionID,
-			Chars:       "",
-			YieldTimeMS: 250,
-		})
-		cancel()
-
-		if finErr != nil {
-			t.Fatalf("trial %d: WriteStdin returned unexpected error: %v", trial, finErr)
-		}
-		if !finRes.Exited || finRes.ExitCode == nil || *finRes.ExitCode != 0 {
-			t.Fatalf("trial %d: unexpected exit state: res=%+v", trial, finRes)
-		}
-		if !strings.Contains(finRes.Output, marker) {
-			t.Fatalf("trial %d: missing marker %q after mid-EOFDrainGrace ctx cancel; got output=%q", trial, marker, finRes.Output)
-		}
+		checkMidGraceTrial(t, ctx, mgr, tmp, trial)
 	}
 
 	if mgr.ActiveCount() != 0 {
@@ -1606,6 +1666,7 @@ func TestLiveCtxCancelingMidEOFGracePreservesFinalOutput(t *testing.T) {
 	}
 
 	t.Run("waitForEOFGrace unblocks promptly on manager stop channel", func(t *testing.T) {
+		t.Parallel()
 		stopCh := make(chan struct{})
 		eofCh := make(chan struct{})
 		go func() {
