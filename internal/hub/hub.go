@@ -152,7 +152,7 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		idleTimeout = defaultIdleTimeout
 	}
 
-	// 1. Acquire singleton profile flock before touching sockets or servers.
+	// Acquire singleton profile flock before touching sockets or servers.
 	lockHandle, err := lock.Acquire(configDir, lock.InstanceInfo{
 		Profile: profile,
 		Port:    cfg.Port,
@@ -167,7 +167,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	}()
 
-	// 2. Create MCP runtime.
 	rt, err := mcpserver.NewRuntime(parentCtx, mcpserver.RuntimeOptions{
 		ConfigDir: configDir,
 		Profile:   profile,
@@ -185,7 +184,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	}()
 
-	// 3. Determine effective sub-path prefix and initial public URL.
 	tunnelProvider := cfg.EffectiveTunnelProvider()
 	rawBase := cfg.BasePath
 	if rawBase == "" && tunnelProvider == config.TunnelProviderRelay && strings.TrimSpace(cfg.Relay.URL) != "" {
@@ -198,7 +196,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		effectiveBase = rawBase
 	}
 
-	// 4. Initialize scrypt-free Auth engine.
 	effectiveAuthCfg := cfg.Auth
 	if tunnelProvider == config.TunnelProviderPortal {
 		// Portal mode uses Local TLS + OAuth 2.1 / Bearer (/mcp) only.
@@ -224,7 +221,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	}()
 
-	// 5. Start local Streamable HTTP transport server.
 	var hubRef atomic.Pointer[Hub]
 	transportSrv, err := transport.NewServer(transport.Config{
 		Addr:             fmt.Sprintf("127.0.0.1:%d", cfg.Port),
@@ -285,7 +281,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 	publicBaseURL := resolvePublicBaseURL(cfg.PublicURL, cfg.Relay.URL, localBaseURL, effectiveBase, profile)
 	transportSrv.SetPublicBaseURL(publicBaseURL)
 
-	// 6. Start local Multi-Attach IPC listener.
 	ipcLn, ipcNet, ipcAddr, ipcCleanup, err := listenIPC(configDir)
 	if err != nil {
 		return nil, fmt.Errorf("start hub IPC listener: %w", err)
@@ -297,7 +292,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	}()
 
-	// 7. Publish live hub metadata to instance.lock.
 	if err := lockHandle.Update(lock.InstanceInfo{
 		Profile:       profile,
 		Port:          boundPort,
@@ -337,7 +331,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 	}
 	hubRef.Store(h)
 
-	// Wire runtime hooks to transport and attached terminal live feed.
 	rt.SetOnServerRebuilt(transportSrv.SetMCPServer)
 	rt.SetOnSSEEvent(func(eventType string, payload any) {
 		if ev, ok := runtimeEventToHubEvent(eventType, payload); ok {
@@ -345,7 +338,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 		}
 	})
 
-	// Optional OS sleep inhibition.
 	if cfg.KeepAwake {
 		if stopFn, sleepErr := platform.InhibitSleep(hubCtx); sleepErr != nil {
 			logger.Warn().Err(sleepErr).Msg("failed to inhibit sleep")
@@ -402,60 +394,33 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 						_ = lockHandle.Update(curInfo)
 						h.lockMu.Unlock()
 					}
-					h.broadcast(Event{
-						Time:    ev.Time,
-						Level:   "info",
-						Kind:    "relay",
-						Summary: ev.Summary,
-					})
-				case tunnel.StateConnecting, tunnel.StatePendingApproval:
+				case tunnel.StateConnecting, tunnel.StatePendingApproval, tunnel.StateDisconnected, tunnel.StateFailed:
 					h.relayConnected.Store(false)
-					h.broadcast(Event{
-						Time:    ev.Time,
-						Level:   "info",
-						Kind:    "relay",
-						Summary: ev.Summary,
-					})
+				}
+
+				event, ok := tunnelEventToHubEvent(ev)
+				if !ok {
+					return
+				}
+				switch ev.State {
 				case tunnel.StateWarning:
-					errText := ""
-					if ev.Err != nil {
-						errText = ev.Err.Error()
-					}
 					rt.RecordFailure(failure.Input{
 						Class:     failure.ClassRelay,
 						Component: ev.Provider,
 						Error:     ev.Summary,
-						Detail:    errText,
-					})
-					h.broadcast(Event{
-						Time:    ev.Time,
-						Level:   "warn",
-						Kind:    "relay",
-						Error:   errText,
-						Summary: ev.Summary,
+						Detail:    event.Error,
 					})
 				case tunnel.StateDisconnected, tunnel.StateFailed:
-					h.relayConnected.Store(false)
-					errText := ""
-					if ev.Err != nil {
-						errText = ev.Err.Error()
-						if !errors.Is(ev.Err, context.Canceled) {
-							rt.RecordFailure(failure.Input{
-								Class:     failure.ClassRelay,
-								Component: ev.Provider,
-								Error:     errText,
-								Detail:    ev.Summary,
-							})
-						}
+					if ev.Err != nil && !errors.Is(ev.Err, context.Canceled) {
+						rt.RecordFailure(failure.Input{
+							Class:     failure.ClassRelay,
+							Component: ev.Provider,
+							Error:     event.Error,
+							Detail:    ev.Summary,
+						})
 					}
-					h.broadcast(Event{
-						Time:    ev.Time,
-						Level:   "warn",
-						Kind:    "relay",
-						Error:   errText,
-						Summary: ev.Summary,
-					})
 				}
+				h.broadcast(event)
 			},
 		})
 		if tErr != nil {
@@ -476,7 +441,6 @@ func Start(parentCtx context.Context, opts Options) (*Hub, error) {
 			}()
 		}
 	}
-	// Start IPC accept loop.
 	h.wg.Add(1)
 	go h.acceptIPCLoop()
 
@@ -627,56 +591,29 @@ func (h *Hub) handleIPCConn(conn net.Conn) {
 		return
 	}
 
+	var actionErr error
 	switch req.Action {
-	case ActionStatus:
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		return
-
-	case ActionRotateKeys:
-		if _, _, _, err := h.authEngine.RotateKeys(); err != nil {
-			_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: err.Error()})
-			return
-		}
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		return
-
-	case ActionRevokeAll:
-		if err := h.authEngine.RevokeAll(); err != nil {
-			_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: err.Error()})
-			return
-		}
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		return
-
-	case ActionConfigPatch:
-		if req.ConfigPatch == nil {
-			_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: "missing configPatch"})
-			return
-		}
-		if err := h.applyConfigPatch(req.ConfigPatch); err != nil {
-			_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: err.Error()})
-			return
-		}
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		return
-
-	case ActionShutdown:
-		st := h.Status()
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
-		go h.cancel()
-		return
-
 	case ActionAttach:
 		h.handleAttach(conn, reader, req.Attach)
 		return
-
+	case ActionStatus, ActionShutdown:
+	case ActionRotateKeys:
+		_, _, _, actionErr = h.authEngine.RotateKeys()
+	case ActionRevokeAll:
+		actionErr = h.authEngine.RevokeAll()
+	case ActionConfigPatch:
+		actionErr = h.applyConfigPatch(req.ConfigPatch)
 	default:
-		_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: "unknown action: " + req.Action})
+		actionErr = errors.New("unknown action: " + req.Action)
+	}
+	if actionErr != nil {
+		_ = writeIPCMessage(conn, Message{Type: MsgTypeError, Error: actionErr.Error()})
 		return
+	}
+	st := h.Status()
+	_ = writeIPCMessage(conn, Message{Type: MsgTypeOK, Status: &st})
+	if req.Action == ActionShutdown {
+		go h.cancel()
 	}
 }
 
@@ -825,6 +762,9 @@ func (h *Hub) broadcast(ev Event) {
 }
 
 func (h *Hub) applyConfigPatch(p *ConfigPatch) error {
+	if p == nil {
+		return errors.New("missing configPatch")
+	}
 	_, err := h.runtime.UpdateConfig(func(cfg *config.Config) error {
 		if p.AllowWrite != nil {
 			cfg.AllowWrite = *p.AllowWrite
@@ -911,6 +851,22 @@ func resolvePublicBaseURL(explicitPublicURL, relayURL, localBaseURL, effectiveBa
 		}
 	}
 	return strings.TrimRight(localBaseURL, "/") + effectiveBase
+}
+
+func tunnelEventToHubEvent(ev tunnel.Event) (Event, bool) {
+	event := Event{Time: ev.Time, Kind: "relay", Summary: ev.Summary}
+	switch ev.State {
+	case tunnel.StateReady, tunnel.StateConnecting, tunnel.StatePendingApproval:
+		event.Level = "info"
+	case tunnel.StateWarning, tunnel.StateDisconnected, tunnel.StateFailed:
+		event.Level = "warn"
+		if ev.Err != nil {
+			event.Error = ev.Err.Error()
+		}
+	default:
+		return Event{}, false
+	}
+	return event, true
 }
 
 func httpLogToHubEvent(ev transport.HTTPLogEvent) Event {
@@ -1035,7 +991,7 @@ func readLineLimited(r *bufio.Reader, limit int) ([]byte, error) {
 	}
 }
 
-func writeIPCMessage(w io.Writer, msg Message) error {
+func writeIPCMessage[T Request | Message](w io.Writer, msg T) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return err
