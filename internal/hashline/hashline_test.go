@@ -601,6 +601,56 @@ func TestWideLine512ColRejection(t *testing.T) {
 	}
 }
 
+func TestEditRetryRequiresCompleteUnicodeReveal(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		lines, width, recorded int
+		wide                   bool
+	}{{39, 511, 39, false}, {40, 512, 40, false}, {41, 512, 0, false}, {1, 513, 0, true}} {
+		t.Run(fmt.Sprintf("%d-lines-%d-runes", tc.lines, tc.width), func(t *testing.T) {
+			t.Parallel()
+
+			line := strings.Repeat("界", tc.width)
+			src := "start\n" + strings.Repeat(line+"\n", tc.lines) + "end\n"
+			fs := newMemFileIO(map[string]string{"limits.txt": src})
+			store := NewEditStore()
+			canonical := filepath.FromSlash("/limits.txt")
+			tag := store.RecordSnapshot(canonical, src, []int{1})
+			patch := fmt.Sprintf("[limits.txt#%s]\nPUT 2.=%d:\n+changed\n", tag, tc.lines+1)
+
+			_, err := store.Apply(t.Context(), patch, fs)
+			unseen, ok := errors.AsType[*UnseenLinesError](err)
+			if !ok {
+				t.Fatalf("input tc=%+v patch=%q: expected UnseenLinesError, got err=%v unseen=%+v", tc, patch, err, unseen)
+			}
+			if unseen.Wide != tc.wide || len(unseen.Revealed[canonical]) != tc.recorded || strings.Contains(unseen.Details, line) == tc.wide {
+				t.Fatalf("wide=%t, recorded=%d, shown=%t; want %t, %d, %t", unseen.Wide, len(unseen.Revealed[canonical]), strings.Contains(unseen.Details, line), tc.wide, tc.recorded, !tc.wide)
+			}
+			if got, ok := fs.get("limits.txt"); !ok || got != src {
+				t.Fatalf("rejected edit changed the file: exists=%t bytes=%d, want %d", ok, len(got), len(src))
+			}
+
+			_, err = store.Apply(t.Context(), patch, fs)
+			if tc.recorded == 0 {
+				if !errors.Is(err, ErrUnseenLines) {
+					t.Fatalf("input tc=%+v patch=%q: retry err=%v, want ErrUnseenLines", tc, patch, err)
+				}
+				if got, ok := fs.get("limits.txt"); !ok || got != src {
+					t.Fatalf("rejected edit changed the file: exists=%t bytes=%d, want %d", ok, len(got), len(src))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("input tc=%+v patch=%q: retry err=%v, want nil", tc, patch, err)
+			}
+			if got, ok := fs.get("limits.txt"); !ok || got != "start\nchanged\nend\n" {
+				t.Fatalf("input tc=%+v patch=%q: after retry got=%q exists=%v, want %q", tc, patch, got, ok, "start\nchanged\nend\n")
+			}
+		})
+	}
+}
+
 func TestShiftedAnchorRescue(t *testing.T) {
 	t.Parallel()
 
