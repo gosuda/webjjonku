@@ -471,7 +471,9 @@ func ripgrepArgs(group *grepGroup, query *grepQuery, mergedIgnorePath string) []
 	if query.ignoreCase {
 		args = append(args, "-i")
 	}
-	if query.ctxLines > 0 && !query.filesOnly {
+	if query.filesOnly {
+		args = append(args, "--max-count", "1")
+	} else if query.ctxLines > 0 {
 		args = append(args, "-C", fmt.Sprintf("%d", query.ctxLines))
 	}
 	if mergedIgnorePath != "" {
@@ -512,6 +514,24 @@ func ripgrepArgs(group *grepGroup, query *grepQuery, mergedIgnorePath string) []
 	return args
 }
 
+func decodeRipgrepLine(raw []byte) (rgLineData, string) {
+	var env rgJSONEnvelope
+	if json.Unmarshal(raw, &env) != nil {
+		return rgLineData{}, ""
+	}
+	if env.Type != "match" && env.Type != "context" {
+		return rgLineData{}, ""
+	}
+	var d rgLineData
+	if json.Unmarshal(env.Data, &d) != nil {
+		return rgLineData{}, ""
+	}
+	if d.Lines.Text == "" && d.Lines.Bytes != "" {
+		return rgLineData{}, ""
+	}
+	return d, env.Type
+}
+
 func parseRipgrepHits(stdout io.Reader, group *grepGroup, query *grepQuery) ([]*grepFileHits, error) {
 	byPath := make(map[string]*grepFileHits)
 	var out []*grepFileHits
@@ -519,18 +539,8 @@ func parseRipgrepHits(stdout io.Reader, group *grepGroup, query *grepQuery) ([]*
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
-		var env rgJSONEnvelope
-		if json.Unmarshal(sc.Bytes(), &env) != nil {
-			continue
-		}
-		if env.Type != "match" && env.Type != "context" {
-			continue
-		}
-		var d rgLineData
-		if json.Unmarshal(env.Data, &d) != nil {
-			continue
-		}
-		if d.Lines.Text == "" && d.Lines.Bytes != "" {
+		d, kind := decodeRipgrepLine(sc.Bytes())
+		if kind == "" {
 			continue
 		}
 		rel := cleanRelSlash(d.Path.Text)
@@ -551,6 +561,9 @@ func parseRipgrepHits(stdout io.Reader, group *grepGroup, query *grepQuery) ([]*
 			byPath[rel] = fh
 			out = append(out, fh)
 		}
+		if query.filesOnly {
+			continue
+		}
 		text := strings.TrimRight(d.Lines.Text, "\r\n")
 		col := 0
 		if len(d.Submatches) > 0 {
@@ -559,7 +572,7 @@ func parseRipgrepHits(stdout io.Reader, group *grepGroup, query *grepQuery) ([]*
 		fh.lines = append(fh.lines, grepLine{
 			lineNum:      d.LineNumber,
 			text:         text,
-			isMatch:      env.Type == "match",
+			isMatch:      kind == "match",
 			matchByteCol: col,
 		})
 	}

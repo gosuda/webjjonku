@@ -235,12 +235,6 @@ func grepBytesRE2(file grepFileHits, data []byte, re *regexp.Regexp, query *grep
 			continue
 		}
 		if query.filesOnly {
-			file.lines = []grepLine{{
-				lineNum:      i + 1,
-				text:         line,
-				isMatch:      true,
-				matchByteCol: loc[0],
-			}}
 			return &file
 		}
 		matches = append(matches, grepMatchPos{idx: i, col: loc[0]})

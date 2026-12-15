@@ -53,16 +53,17 @@ type BatchReadResult struct {
 }
 
 type batchWork struct {
-	firstIdx  int
-	item      BatchItem
-	label     string
-	output    string
-	errString string
-	truncated bool
-	commitFn  func(allowReadCache bool)
-	readMeta  *ReadResult
-	grepMeta  *GrepResult
-	globMeta  *GlobResult
+	firstIdx    int
+	item        BatchItem
+	label       string
+	output      string
+	errString   string
+	truncated   bool
+	commitFn    func(allowReadCache bool)
+	readMeta    *ReadResult
+	grepMeta    *GrepResult
+	pendingGrep *grepRendering
+	globMeta    *GlobResult
 }
 
 // BatchRead executes up to 16 read/grep/glob sub-requests concurrently using
@@ -150,7 +151,7 @@ func (e *Engine) execBatchWork(gctx context.Context, w *batchWork, totalBudget i
 	w.truncated = execRes.truncated
 	w.commitFn = execRes.commitFn
 	w.readMeta = execRes.readMeta
-	w.grepMeta = execRes.grepMeta
+	w.pendingGrep = execRes.pendingGrep
 	w.globMeta = execRes.globMeta
 	return nil
 }
@@ -180,22 +181,22 @@ func (e *Engine) applyWorkQuota(ctx context.Context, w *batchWork, quota int) {
 	if w.errString != "" {
 		return
 	}
-	if len(w.output) <= quota {
-		if w.commitFn != nil {
-			// Only cache in duplicate-read cache when the read was not truncated.
-			w.commitFn(!w.truncated)
+	cut := len(w.output)
+	if cut > quota {
+		if w.item.Kind == "read" && w.item.Read != nil && e.rereadBatchWork(ctx, w, quota) {
+			return
 		}
-		return
+		w.output, cut = truncateBatchOutput(w.output, quota)
+		w.truncated = true
+	} else if w.commitFn != nil {
+		w.commitFn(!w.truncated)
 	}
-	// Item exceeds its fair share: re-render reads at the exact quota so
-	// EditStore.SeenLines records ONLY delivered lines and readCache is skipped.
-	if w.item.Kind == "read" && w.item.Read != nil && e.rereadBatchWork(ctx, w, quota) {
-		return
+	if w.pendingGrep != nil {
+		meta := w.pendingGrep.deliver(ctx, cut)
+		meta.Output = ""
+		w.grepMeta = &meta
+		w.pendingGrep = nil
 	}
-	// Fallback line-boundary truncation for grep/glob or re-read fallback.
-	w.output = truncateBatchOutput(w.output, quota)
-	w.truncated = true
-	// Never commit readCache for truncated output.
 }
 
 func (e *Engine) rereadBatchWork(ctx context.Context, w *batchWork, quota int) bool {
@@ -320,26 +321,26 @@ func computeFairBatchQuotas[T any](items []T, totalBudget int, sizeOf func(T) in
 	return quotas
 }
 
-func truncateBatchOutput(out string, maxBytes int) string {
+func truncateBatchOutput(out string, maxBytes int) (string, int) {
 	const notice = "\n[Truncated by batch_read budget; re-run targeted read/grep/glob directly]"
 	if maxBytes <= len(notice) {
-		return strings.TrimPrefix(notice, "\n")
+		return strings.TrimPrefix(notice, "\n"), 0
 	}
 	limit := maxBytes - len(notice)
 	cut := floorUTF8Bytes(out, limit)
 	if nl := strings.LastIndexByte(out[:cut], '\n'); nl > 0 {
 		cut = nl
 	}
-	return out[:cut] + notice
+	return out[:cut] + notice, cut
 }
 
 type batchExecOutcome struct {
-	output    string
-	truncated bool
-	commitFn  func(bool)
-	readMeta  *ReadResult
-	grepMeta  *GrepResult
-	globMeta  *GlobResult
+	output      string
+	truncated   bool
+	commitFn    func(bool)
+	readMeta    *ReadResult
+	pendingGrep *grepRendering
+	globMeta    *GlobResult
 }
 
 func (e *Engine) executeBatchItem(ctx context.Context, item BatchItem, maxBytes int) (batchExecOutcome, error) {
@@ -364,21 +365,7 @@ func (e *Engine) executeBatchItem(ctx context.Context, item BatchItem, maxBytes 
 			readMeta:  &metaCopy,
 		}, nil
 	case "grep":
-		subReq := *item.Grep
-		if subReq.MaxBytes <= 0 || subReq.MaxBytes > maxBytes {
-			subReq.MaxBytes = maxBytes
-		}
-		res, err := e.Grep(ctx, subReq)
-		if err != nil {
-			return batchExecOutcome{}, err
-		}
-		metaCopy := res
-		metaCopy.Output = ""
-		return batchExecOutcome{
-			output:    res.Output,
-			truncated: res.Truncated,
-			grepMeta:  &metaCopy,
-		}, nil
+		return e.executeBatchGrep(ctx, *item.Grep, maxBytes)
 	case "glob":
 		res, err := e.Glob(ctx, *item.Glob)
 		if err != nil {
@@ -393,6 +380,27 @@ func (e *Engine) executeBatchItem(ctx context.Context, item BatchItem, maxBytes 
 	default:
 		return batchExecOutcome{}, fmt.Errorf("unsupported batch item kind %q", item.Kind)
 	}
+}
+
+func (e *Engine) executeBatchGrep(ctx context.Context, req GrepRequest, maxBytes int) (batchExecOutcome, error) {
+	if req.MaxBytes <= 0 || req.MaxBytes > maxBytes {
+		req.MaxBytes = maxBytes
+	}
+	page, err := e.selectGrepPage(ctx, req)
+	if err != nil {
+		return batchExecOutcome{}, err
+	}
+	var rendered grepRendering
+	if req.FilesOnly {
+		rendered = page.renderFilesOnly()
+	} else {
+		rendered = e.renderGrep(page.files, page.maxBytes, page.meta)
+	}
+	return batchExecOutcome{
+		output:      rendered.output,
+		truncated:   rendered.meta.Truncated,
+		pendingGrep: &rendered,
+	}, nil
 }
 
 func validateBatchItem(idx int, item BatchItem) (any, string, error) {

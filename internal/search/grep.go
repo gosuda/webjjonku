@@ -76,41 +76,58 @@ type grepFileHits struct {
 // match-centered truncation, prefix-folded output, and post-truncation
 // EditStore seeding semantics.
 func (e *Engine) Grep(ctx context.Context, req GrepRequest) (GrepResult, error) {
-	if err := ctx.Err(); err != nil {
-		return GrepResult{}, err
-	}
-	if req.Pattern == "" {
-		return GrepResult{}, errors.New("grep pattern is required")
-	}
-	if len(req.Pattern) > MaxGrepPatternBytes {
-		return GrepResult{}, fmt.Errorf("grep pattern exceeds maximum length of %d bytes", MaxGrepPatternBytes)
-	}
-	req.Context = min(max(req.Context, 0), MaxGrepContext)
-	maxResults, maxBytes, skip := e.grepLimits(req)
-	wsTargets, artIDs, err := splitGrepTargets(splitMultiPaths(req.Path))
+	page, err := e.selectGrepPage(ctx, req)
 	if err != nil {
 		return GrepResult{}, err
+	}
+	if req.FilesOnly {
+		rendered := page.renderFilesOnly()
+		return rendered.deliver(ctx, len(rendered.output)), nil
+	}
+	return e.formatAndSeedGrepFor(ctx, page.files, page.maxBytes, page.meta), nil
+}
+
+type grepPage struct {
+	files        []*grepFileHits
+	maxBytes     int
+	omittedFiles int
+	meta         GrepResult
+}
+
+func (e *Engine) selectGrepPage(ctx context.Context, req GrepRequest) (grepPage, error) {
+	if err := ctx.Err(); err != nil {
+		return grepPage{}, err
+	}
+	if req.Pattern == "" {
+		return grepPage{}, errors.New("grep pattern is required")
+	}
+	if len(req.Pattern) > MaxGrepPatternBytes {
+		return grepPage{}, fmt.Errorf("grep pattern exceeds maximum length of %d bytes", MaxGrepPatternBytes)
+	}
+	req.Context = min(max(req.Context, 0), MaxGrepContext)
+	wsTargets, artIDs, err := splitGrepTargets(splitMultiPaths(req.Path))
+	if err != nil {
+		return grepPage{}, err
 	}
 	allHits, usedRG, err := e.collectGrepHits(ctx, wsTargets, artIDs, req)
 	if err != nil {
-		return GrepResult{}, err
+		return grepPage{}, err
 	}
+	maxResults, maxBytes, skip := e.grepLimits(req)
+	page := grepPage{maxBytes: maxBytes, meta: GrepResult{UsedRipgrep: usedRG}}
 	if len(allHits) == 0 {
-		return GrepResult{Output: "", UsedRipgrep: usedRG}, nil
+		return page, nil
 	}
 	merged := mergeGrepFileHits(allHits)
 	if req.FilesOnly {
-		return e.formatGrepFilesOnly(merged, skip, maxResults, maxBytes, usedRG), nil
+		remaining := merged[min(skip, len(merged)):]
+		page.files = remaining[:min(maxResults, len(remaining))]
+		page.omittedFiles = len(remaining) - len(page.files)
+		page.meta.Truncated = page.omittedFiles > 0
+	} else {
+		page.files, page.meta.Truncated = applyRoundRobinFairness(merged, skip, maxResults, req.Context)
 	}
-	selected, totalMatches, fairnessTruncated := applyRoundRobinFairness(merged, skip, maxResults, req.Context)
-	if len(selected) == 0 {
-		return GrepResult{Output: "", UsedRipgrep: usedRG}, nil
-	}
-	return e.formatAndSeedGrepFor(ctx, selected, maxBytes, GrepResult{
-		MatchCount:  totalMatches,
-		Truncated:   fairnessTruncated,
-		UsedRipgrep: usedRG,
-	}), nil
+	return page, nil
 }
 
 func (e *Engine) grepLimits(req GrepRequest) (int, int, int) {
@@ -209,6 +226,7 @@ type grepQuery struct {
 type grepGroup struct {
 	root          *os.Root
 	rootAbs       string
+	alias         string
 	rels          []string
 	allowDefaults map[string]bool
 	baseEnv       []string
@@ -232,43 +250,45 @@ func existingGrepTarget(root *os.Root, rootAbs, clean string) (string, os.FileIn
 	return abs, info
 }
 
-func (e *Engine) resolveGrepTargets(ctx context.Context, rawTargets []string) (map[string][]string, []string, error) {
-	groupsByRoot := make(map[string][]string)
-	var rootOrder []string
-
+func (e *Engine) resolveGrepTargets(ctx context.Context, rawTargets []string) ([]*grepGroup, error) {
+	byRoot := make(map[string]*grepGroup)
+	var groups []*grepGroup
 	chatID := chatctx.FromContext(ctx)
 	for _, raw := range rawTargets {
 		resolved, err := e.workspace.ResolvePathFor(chatID, raw)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if !resolved.Exists {
-			return nil, nil, fmt.Errorf("grep path %q: %w", raw, os.ErrNotExist)
+			return nil, fmt.Errorf("grep path %q: %w", raw, os.ErrNotExist)
 		}
 		linfo, err := os.Lstat(resolved.AbsPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("lstat %q: %w", resolved.RelPath, err)
+			return nil, fmt.Errorf("lstat %q: %w", resolved.RelPath, err)
 		}
 		if isSpecialFile(linfo.Mode()) {
-			return nil, nil, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
+			return nil, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
 		}
 		info, err := os.Stat(resolved.AbsPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
+			return nil, fmt.Errorf("stat %q: %w", resolved.RelPath, err)
 		}
 		if isSpecialFile(info.Mode()) {
-			return nil, nil, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
+			return nil, fmt.Errorf("%q: %w", resolved.RelPath, ErrSpecialFile)
 		}
-		if _, ok := groupsByRoot[resolved.Root]; !ok {
-			rootOrder = append(rootOrder, resolved.Root)
+		group := byRoot[resolved.Root]
+		if group == nil {
+			group = &grepGroup{rootAbs: resolved.Root, alias: resolved.Alias}
+			byRoot[resolved.Root] = group
+			groups = append(groups, group)
 		}
-		groupsByRoot[resolved.Root] = append(groupsByRoot[resolved.Root], resolved.RelPath)
+		group.rels = append(group.rels, resolved.RelPath)
 	}
-	return groupsByRoot, rootOrder, nil
+	return groups, nil
 }
 
 func (e *Engine) grepWorkspaceTargets(ctx context.Context, rawTargets []string, req GrepRequest) ([]*grepFileHits, bool, error) {
-	groupsByRoot, rootOrder, err := e.resolveGrepTargets(ctx, rawTargets)
+	groups, err := e.resolveGrepTargets(ctx, rawTargets)
 	if err != nil {
 		return nil, false, err
 	}
@@ -289,41 +309,53 @@ func (e *Engine) grepWorkspaceTargets(ctx context.Context, rawTargets []string, 
 	query.excludeRules = compileExcludeGlobRules(query.excludeGlobs)
 	var all []*grepFileHits
 	usedRG := false
-	for _, rootAbs := range rootOrder {
-		root, cleanupRoot, err := e.openRootHandle(rootAbs)
-		if err != nil {
-			return nil, false, fmt.Errorf("open workspace root %q: %w", rootAbs, err)
-		}
-		rels := groupsByRoot[rootAbs]
-		group := grepGroup{
-			root:          root,
-			rootAbs:       rootAbs,
-			rels:          rels,
-			allowDefaults: explicitDefaultsInPattern(append(rels, query.includeGlobs...)...),
-			baseEnv:       e.workspace.EnvForPath(rootAbs),
-			isSensitive:   e.workspace.IsSensitivePath,
-		}
-		var hits []*grepFileHits
-		if rgPath == "" {
-			hits, err = runGoGrepGroup(ctx, &group, &query)
-		} else {
-			hits, err = runRipgrepGroup(ctx, rgPath, &group, &query)
-			if err == nil {
-				usedRG = true
-			} else {
-				_, invalidRegex := errors.AsType[*grepRegexError](err)
-				if !invalidRegex {
-					hits, err = runGoGrepGroup(ctx, &group, &query)
-				}
-			}
-		}
-		cleanupRoot()
+	for _, group := range groups {
+		hits, rg, err := e.grepRoot(ctx, group, &query, rgPath)
 		if err != nil {
 			return nil, false, err
 		}
+		if len(groups) > 1 && len(hits) > 0 {
+			e.qualifyGrepPaths(ctx, group, hits)
+		}
+		usedRG = usedRG || rg
 		all = append(all, hits...)
 	}
 	return all, usedRG, nil
+}
+
+func (e *Engine) grepRoot(ctx context.Context, group *grepGroup, query *grepQuery, rgPath string) ([]*grepFileHits, bool, error) {
+	root, cleanup, err := e.openRootHandle(group.rootAbs)
+	if err != nil {
+		return nil, false, fmt.Errorf("open workspace root %q: %w", group.rootAbs, err)
+	}
+	defer cleanup()
+	group.root = root
+	group.allowDefaults = explicitDefaultsInPattern(append(group.rels, query.includeGlobs...)...)
+	group.isSensitive = e.workspace.IsSensitivePath
+	if rgPath != "" {
+		group.baseEnv = e.workspace.EnvForPath(group.rootAbs)
+		hits, err := runRipgrepGroup(ctx, rgPath, group, query)
+		if err == nil {
+			return hits, true, nil
+		}
+		if _, invalid := errors.AsType[*grepRegexError](err); invalid {
+			return nil, false, err
+		}
+	}
+	hits, err := runGoGrepGroup(ctx, group, query)
+	return hits, false, err
+}
+
+func (e *Engine) qualifyGrepPaths(ctx context.Context, group *grepGroup, hits []*grepFileHits) {
+	resolved, err := e.workspace.ResolvePathFor(chatctx.FromContext(ctx), group.alias)
+	useAlias := group.alias != "" && err == nil && resolved.AbsPath == group.rootAbs
+	for _, fh := range hits {
+		if useAlias {
+			fh.displayPath = group.alias + "/" + fh.displayPath
+		} else {
+			fh.displayPath = filepath.ToSlash(fh.absPath)
+		}
+	}
 }
 
 // openRootHandle returns a workspace-cached *os.Root (whose cleanup is a no-op
@@ -354,18 +386,21 @@ func (e *grepRegexError) Error() string {
 
 func mergeGrepFileHits(hits []*grepFileHits) []*grepFileHits {
 	byKey := make(map[string]*grepFileHits, len(hits))
+	out := hits[:0]
 	for _, fh := range hits {
-		existing, ok := byKey[fh.displayPath]
-		if !ok {
-			byKey[fh.displayPath] = fh
+		key := fh.absPath
+		if fh.isArtifact {
+			key = fh.displayPath
+		}
+		if existing := byKey[key]; existing != nil {
+			existing.lines = append(existing.lines, fh.lines...)
 			continue
 		}
-		mergeDuplicateHits(existing, fh)
-	}
-	out := make([]*grepFileHits, 0, len(byKey))
-	for _, fh := range byKey {
-		sortAndDedupLines(fh)
+		byKey[key] = fh
 		out = append(out, fh)
+	}
+	for _, fh := range out {
+		sortAndDedupLines(fh)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].displayPath < out[j].displayPath
@@ -373,32 +408,11 @@ func mergeGrepFileHits(hits []*grepFileHits) []*grepFileHits {
 	return out
 }
 
-func mergeDuplicateHits(existing, fh *grepFileHits) {
-	if existing.rootAbs == "" && fh.rootAbs != "" {
-		existing.rootAbs = fh.rootAbs
-	}
-	// Merge line records by line number, preferring isMatch=true.
-	lineMap := make(map[int]grepLine, len(existing.lines)+len(fh.lines))
-	for _, gl := range existing.lines {
-		lineMap[gl.lineNum] = gl
-	}
-	for _, gl := range fh.lines {
-		if prev, exists := lineMap[gl.lineNum]; !exists || (!prev.isMatch && gl.isMatch) {
-			lineMap[gl.lineNum] = gl
-		}
-	}
-	mergedLines := make([]grepLine, 0, len(lineMap))
-	for _, gl := range lineMap {
-		mergedLines = append(mergedLines, gl)
-	}
-	sort.Slice(mergedLines, func(i, j int) bool {
-		return mergedLines[i].lineNum < mergedLines[j].lineNum
-	})
-	existing.lines = mergedLines
-}
-
 func sortAndDedupLines(fh *grepFileHits) {
 	// Ensure lines within each file are sorted and deduplicated.
+	if len(fh.lines) < 2 {
+		return
+	}
 	sort.Slice(fh.lines, func(i, j int) bool {
 		if fh.lines[i].lineNum != fh.lines[j].lineNum {
 			return fh.lines[i].lineNum < fh.lines[j].lineNum
@@ -532,14 +546,13 @@ func fairnessOutput(states []*fairnessState, ctxLines int) []*grepFileHits {
 // applyRoundRobinFairness selects up to maxResults matching lines (after skip)
 // by cycling one match per file per round so a single noisy file cannot starve
 // matches in other files. Associated context lines for selected matches are kept.
-func applyRoundRobinFairness(files []*grepFileHits, skip, maxResults, ctxLines int) ([]*grepFileHits, int, bool) {
+func applyRoundRobinFairness(files []*grepFileHits, skip, maxResults, ctxLines int) ([]*grepFileHits, bool) {
 	states, totalAvailable := newFairnessStates(files)
-	if len(states) == 0 {
-		return nil, 0, false
+	if skip >= totalAvailable {
+		return nil, false
 	}
 	emitted := selectFairness(states, skip, maxResults)
-	truncated := totalAvailable > skip+emitted
-	return fairnessOutput(states, ctxLines), emitted, truncated
+	return fairnessOutput(states, ctxLines), totalAvailable > skip+emitted
 }
 
 func splitMultiPaths(raw string) []string {

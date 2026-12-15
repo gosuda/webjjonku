@@ -13,62 +13,61 @@ import (
 	"gosuda.org/webjjonku/internal/hashline"
 )
 
-func (e *Engine) formatGrepFilesOnly(files []*grepFileHits, skip, maxResults, maxBytes int, usedRG bool) GrepResult {
-	if skip >= len(files) {
-		return GrepResult{Output: "", UsedRipgrep: usedRG}
-	}
-	sliced := files[skip:]
-	truncated := false
-	if len(sliced) > maxResults {
-		sliced = sliced[:maxResults]
-		truncated = true
-	}
-
-	paths := make([]string, 0, len(sliced))
-	summaries := make([]GrepFileSummary, 0, len(sliced))
-	for _, fh := range sliced {
-		paths = append(paths, fh.displayPath)
-		hits := 0
-		for _, gl := range fh.lines {
-			if gl.isMatch {
-				hits++
-			}
-		}
-		if hits == 0 {
-			hits = 1
-		}
-		summaries = append(summaries, GrepFileSummary{
-			DisplayPath: fh.displayPath,
-			AbsPath:     fh.absPath,
-			IsArtifact:  fh.isArtifact,
-			MatchCount:  hits,
-		})
-	}
-	out := FormatGroupedPaths(paths)
-	if maxBytes > 0 && len(out) > maxBytes {
-		cut := floorUTF8Bytes(out, maxBytes)
-		out = out[:cut] + "\n[...output truncated by byte budget...]"
-		truncated = true
-	} else if truncated {
-		out += fmt.Sprintf("\n[...%d more matching files omitted...]", len(files)-skip-len(sliced))
-	}
-
-	return GrepResult{
-		Output:      out,
-		MatchCount:  len(sliced),
-		FileCount:   len(sliced),
-		Files:       summaries,
-		Truncated:   truncated,
-		UsedRipgrep: usedRG,
-	}
+type grepRendering struct {
+	output  string
+	meta    GrepResult
+	edits   *hashline.EditStore
+	records []renderRecord
 }
 
 type renderRecord struct {
-	hits        *grepFileHits
+	file        GrepFileSummary
+	headerEnd   int
+	rows        []renderRow
 	tag         string
 	canSnapshot bool
 	fullText    string
-	fullLines   []int
+}
+
+type renderRow struct {
+	number  int
+	start   int
+	end     int
+	match   bool
+	clipped bool
+}
+
+func (fh *grepFileHits) fileSummary() GrepFileSummary {
+	return GrepFileSummary{
+		DisplayPath: fh.displayPath,
+		AbsPath:     fh.absPath,
+		IsArtifact:  fh.isArtifact,
+	}
+}
+
+func grepTree(files []*grepFileHits) *PathTreeNode[*grepFileHits] {
+	entries := make([]PathEntry[*grepFileHits], 0, len(files))
+	for _, fh := range files {
+		entries = append(entries, PathEntry[*grepFileHits]{Path: fh.displayPath, Value: fh})
+	}
+	return BuildPathTree(entries)
+}
+
+func (page grepPage) renderFilesOnly() grepRendering {
+	r := grepFileRenderer{records: make([]renderRecord, 0, len(page.files))}
+	WalkPathTree(grepTree(page.files), r.appendDir, r.appendFilename)
+	out := r.b.String()
+	if page.maxBytes > 0 && len(out) > page.maxBytes {
+		cut := floorUTF8Bytes(out, page.maxBytes)
+		out = out[:cut] + grepByteNotice
+		page.meta.Truncated = true
+		for len(r.records) > 0 && r.records[len(r.records)-1].headerEnd > cut {
+			r.records = r.records[:len(r.records)-1]
+		}
+	} else if page.omittedFiles > 0 {
+		out += fmt.Sprintf("\n[...%d more matching files omitted...]", page.omittedFiles)
+	}
+	return grepRendering{output: out, meta: page.meta, records: r.records}
 }
 
 func lstatEligible(info os.FileInfo, err error) bool {
@@ -99,12 +98,12 @@ func readRootFile(root *os.Root, relOS string) ([]byte, bool) {
 }
 
 func (e *Engine) readFileForGrepSeed(fh *grepFileHits) renderRecord {
-	rec := renderRecord{hits: fh}
+	rec := renderRecord{file: fh.fileSummary()}
 	if fh.isArtifact || fh.absPath == "" || fh.rootAbs == "" {
 		return rec
 	}
-	relClean := cleanRelSlash(fh.displayPath)
-	if relClean == "" {
+	relOS, err := filepath.Rel(fh.rootAbs, fh.absPath)
+	if err != nil {
 		return rec
 	}
 	linfo, err := os.Lstat(fh.absPath)
@@ -117,7 +116,6 @@ func (e *Engine) readFileForGrepSeed(fh *grepFileHits) renderRecord {
 	}
 	defer cleanup()
 
-	relOS := filepath.FromSlash(relClean)
 	rlinfo, err := root.Lstat(relOS)
 	if !lstatEligible(rlinfo, err) {
 		return rec
@@ -162,42 +160,47 @@ func (r *grepFileRenderer) appendLine(s string) bool {
 	return true
 }
 
-func (r *grepFileRenderer) appendFileBody(rec *renderRecord, header string) bool {
-	if !r.appendLine(header) {
-		return false
-	}
+func (r *grepFileRenderer) appendFileBody(rec *renderRecord, lines []grepLine) {
 	prevLine := 0
-	for _, gl := range rec.hits.lines {
+	for _, gl := range lines {
 		if prevLine > 0 && gl.lineNum > prevLine+1 && !r.appendLine("...") {
-			break
+			return
 		}
-		displayText, colTrunc := truncateMatchCentered(gl.text, gl.matchByteCol, GrepMaxLineBytes)
-		if !r.appendLine(fmt.Sprintf("%d:%s", gl.lineNum, displayText)) {
-			break
+		text, clipped := truncateMatchCentered(gl.text, gl.matchByteCol, GrepMaxLineBytes)
+		if !r.appendLine(fmt.Sprintf("%d:%s", gl.lineNum, text)) {
+			return
 		}
-		if !colTrunc && rec.canSnapshot && r.e.edits != nil {
-			rec.fullLines = append(rec.fullLines, gl.lineNum)
-		}
+		rec.rows = append(rec.rows, renderRow{
+			number:  gl.lineNum,
+			start:   r.b.Len() - len(text),
+			end:     r.b.Len(),
+			match:   gl.isMatch,
+			clipped: clipped,
+		})
 		prevLine = gl.lineNum
 	}
-	return true
 }
 
-func (r *grepFileRenderer) onDir(headerDepth int, chainName string) {
-	if r.truncated {
-		return
-	}
-	if r.b.Len() > 0 && !r.appendLine("") {
-		return
-	}
+func (r *grepFileRenderer) appendDir(headerDepth int, chainName string) {
 	r.appendLine(fmt.Sprintf("%s %s/", strings.Repeat("#", headerDepth), chainName))
 }
 
-func (r *grepFileRenderer) onFile(enclosingDepth int, file PathTreeFile[*grepFileHits]) {
-	if r.truncated {
+func (r *grepFileRenderer) appendFilename(_ int, file PathTreeFile[*grepFileHits]) {
+	r.appendLine(file.Name)
+	summary := file.Value.fileSummary()
+	summary.MatchCount = 1
+	r.records = append(r.records, renderRecord{file: summary, headerEnd: r.b.Len()})
+}
+
+func (r *grepFileRenderer) onDir(headerDepth int, chainName string) {
+	if r.truncated || (r.b.Len() > 0 && !r.appendLine("")) {
 		return
 	}
-	if enclosingDepth == 0 && r.b.Len() > 0 && !r.appendLine("") {
+	r.appendDir(headerDepth, chainName)
+}
+
+func (r *grepFileRenderer) onFile(enclosingDepth int, file PathTreeFile[*grepFileHits]) {
+	if r.truncated || (enclosingDepth == 0 && r.b.Len() > 0 && !r.appendLine("")) {
 		return
 	}
 	rec := r.e.readFileForGrepSeed(file.Value)
@@ -205,82 +208,77 @@ func (r *grepFileRenderer) onFile(enclosingDepth int, file PathTreeFile[*grepFil
 	if rec.tag != "" {
 		fileHeader += "#" + rec.tag
 	}
-	if r.appendFileBody(&rec, fileHeader) {
-		r.records = append(r.records, rec)
+	if !r.appendLine(fileHeader) {
+		return
 	}
+	rec.headerEnd = r.b.Len()
+	r.appendFileBody(&rec, file.Value.lines)
+	r.records = append(r.records, rec)
 }
 
-func (e *Engine) seedGrepRecords(ctx context.Context, records []renderRecord) []GrepFileSummary {
-	chatID := chatctx.FromContext(ctx)
-	summaries := make([]GrepFileSummary, len(records))
-	for i := range records {
-		rec := &records[i]
-		fh := rec.hits
-		if e.edits != nil && rec.canSnapshot {
-			seen := rec.fullLines
-			if len(seen) == 0 {
-				seen = []int{0}
-			}
-			e.edits.RecordSnapshotFor(chatID, fh.absPath, rec.fullText, seen)
-			e.edits.RecordSeenLinesFor(chatID, fh.absPath, rec.tag, seen)
-		}
-		summaries[i] = fh.matchSummary()
-	}
-	return summaries
-}
+const grepByteNotice = "\n[...output truncated by byte budget...]"
 
-func (e *Engine) formatAndSeedGrepFor(ctx context.Context, files []*grepFileHits, maxBytes int, result GrepResult) GrepResult {
-	entries := make([]PathEntry[*grepFileHits], 0, len(files))
-	for _, fh := range files {
-		entries = append(entries, PathEntry[*grepFileHits]{Path: fh.displayPath, Value: fh})
-	}
-	tree := BuildPathTree(entries)
-	r := &grepFileRenderer{
+func (e *Engine) renderGrep(files []*grepFileHits, maxBytes int, result GrepResult) grepRendering {
+	r := grepFileRenderer{
 		e:        e,
 		maxBytes: maxBytes,
 		records:  make([]renderRecord, 0, len(files)),
 	}
-
-	WalkPathTree(tree, r.onDir, r.onFile)
-
+	WalkPathTree(grepTree(files), r.onDir, r.onFile)
 	if r.truncated {
 		result.Truncated = true
-		r.b.WriteString("\n[...output truncated by byte budget...]")
+		r.b.WriteString(grepByteNotice)
 	} else if result.Truncated {
 		r.b.WriteString("\n[...additional matches omitted; refine pattern or increase max_results...]")
 	}
+	return grepRendering{output: r.b.String(), meta: result, edits: e.edits, records: r.records}
+}
 
-	// Seed EditStore strictly AFTER byte truncation so only surviving non-truncated
-	// lines are marked seen; header-only files receive sentinel [0] so the tag is
-	// registered without marking unseen lines editable.
-	result.Files = e.seedGrepRecords(ctx, r.records)
+func (e *Engine) formatAndSeedGrepFor(ctx context.Context, files []*grepFileHits, maxBytes int, result GrepResult) GrepResult {
+	rendered := e.renderGrep(files, maxBytes, result)
+	return rendered.deliver(ctx, len(rendered.output))
+}
 
-	result.Output = r.b.String()
-	result.FileCount = len(r.records)
+func (r *grepRendering) deliver(ctx context.Context, cut int) GrepResult {
+	result := r.meta
+	result.Output = r.output[:cut]
+	result.Truncated = result.Truncated || cut < len(r.output)
+	result.Files = make([]GrepFileSummary, 0, len(r.records))
+	result.MatchCount = 0
+	chatID := chatctx.FromContext(ctx)
+	for i := range r.records {
+		rec := &r.records[i]
+		if rec.headerEnd > cut {
+			break
+		}
+		file := r.deliverFile(chatID, rec, cut)
+		result.Files = append(result.Files, file)
+		result.MatchCount += file.MatchCount
+	}
+	result.FileCount = len(result.Files)
 	return result
 }
 
-func (fh *grepFileHits) matchSummary() GrepFileSummary {
-	summary := GrepFileSummary{
-		DisplayPath: fh.displayPath,
-		AbsPath:     fh.absPath,
-		IsArtifact:  fh.isArtifact,
-	}
-	for _, gl := range fh.lines {
-		if !gl.isMatch {
-			continue
+func (r *grepRendering) deliverFile(chatID string, rec *renderRecord, cut int) GrepFileSummary {
+	file := rec.file
+	seed := rec.canSnapshot && r.edits != nil
+	seen := []int{}
+	for _, row := range rec.rows {
+		if row.end > cut {
+			break
 		}
-		displayText, _ := truncateMatchCentered(gl.text, gl.matchByteCol, GrepMaxLineBytes)
-		summary.Matches = append(summary.Matches, GrepMatchPreview{
-			Line: gl.lineNum,
-			Text: displayText,
-		})
+		if row.match {
+			file.Matches = append(file.Matches, GrepMatchPreview{Line: row.number, Text: r.output[row.start:row.end]})
+			file.MatchCount++
+		}
+		if seed && !row.clipped {
+			seen = append(seen, row.number)
+		}
 	}
-	summary.MatchCount = len(summary.Matches)
-	if summary.MatchCount == 0 {
-		summary.MatchCount = len(fh.lines)
+	if seed {
+		r.edits.RecordSnapshotFor(chatID, file.AbsPath, rec.fullText, seen)
 	}
-	return summary
+	return file
 }
 
 // truncateMatchCentered truncates a grep line to at most maxBytes strictly on
