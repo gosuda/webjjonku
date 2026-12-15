@@ -19,26 +19,18 @@ type resolvedOp struct {
 }
 
 type recoveryOutcome struct {
-	ops          []resolvedOp
-	offset       int
-	afterCells   []lineCell
-	afterLines   []string
-	clipAfter    *Clipboard
-	warnings     []string
-	headTailOnly bool
+	ops        []resolvedOp
+	afterCells []lineCell
+	afterLines []string
+	clipAfter  *Clipboard
+	warning    string
 }
 
-// attemptStaleRecovery tries to safely remap a section authored against staleSnap
-// onto current format tf, enforcing all 5 mislanding guards.
-// On any guard failure it returns a descriptive error so the caller falls through
-// to a tag-mismatch rejection showing current context.
-func attemptStaleRecovery(
-	canonical string,
-	sec Section,
-	staleSnap Snapshot,
-	tf textFormat,
-	clip *Clipboard,
-) (*recoveryOutcome, error) {
+func (s *EditStore) attemptStaleRecovery(chatID, canonical string, sec Section, tf textFormat, clip *Clipboard) (*recoveryOutcome, error) {
+	staleSnap, ok := s.ByHashFor(chatID, canonical, sec.Tag)
+	if !ok {
+		return nil, fmt.Errorf("no retained snapshot matches expected tag")
+	}
 	currentLines := tf.lines
 	currentText := tf.normalized
 
@@ -74,24 +66,20 @@ func attemptStaleRecovery(
 			return nil, err
 		}
 		return &recoveryOutcome{
-			ops:          resolved,
-			offset:       0,
-			afterCells:   afterCells,
-			afterLines:   cellsToLines(afterCells),
-			clipAfter:    clipFork,
-			warnings:     []string{headTailDriftWarning},
-			headTailOnly: true,
+			ops:        resolved,
+			afterCells: afterCells,
+			afterLines: cellsToLines(afterCells),
+			clipAfter:  clipFork,
+			warning:    headTailDriftWarning,
 		}, nil
 	}
 
-	// Resolve all block anchors against the stale snapshot first so we have concrete anchors.
-	staleResolved, err := resolveSectionOps(canonical, staleSnap.Lines, sec.Ops)
+	resolved, err := resolveSectionOps(canonical, staleSnap.Lines, sec.Ops)
 	if err != nil {
 		return nil, fmt.Errorf("resolving stale snapshot anchors: %w", err)
 	}
 
-	// Collect all referenced anchor lines in stale snapshot coordinates.
-	anchorLines := collectAnchorLines(staleResolved)
+	anchorLines := collectAnchorLines(resolved)
 	if len(anchorLines) == 0 {
 		return nil, fmt.Errorf("no mappable anchor lines for stale recovery")
 	}
@@ -125,36 +113,34 @@ func attemptStaleRecovery(
 	}
 
 	// Guard 3: Brace/Syntax Context Preservation.
-	if err := validateSyntaxContextPreserved(canonical, staleResolved, offset, staleSnap.Lines, currentLines); err != nil {
+	if err := validateSyntaxContextPreserved(canonical, resolved, offset, staleSnap.Lines, currentLines); err != nil {
 		return nil, err
 	}
 
 	// Guard 4: Unshifted Mislanding Check (when offset != 0).
 	if offset != 0 {
-		if err := checkUnshiftedMislanding(staleResolved, offset, currentLines); err != nil {
+		if err := checkUnshiftedMislanding(resolved, offset, currentLines); err != nil {
 			return nil, err
 		}
 	}
 
-	// Shift resolved ops by uniform section offset.
-	remapped := make([]resolvedOp, len(staleResolved))
-	for i, r := range staleResolved {
-		nr := r
-		if opUsesLineAnchor(r.op) {
-			nr.start = r.start + offset
-			nr.end = r.end + offset
-			nr.op.Start = nr.start
-			nr.op.End = nr.end
-			if nr.start < 1 || nr.end > len(currentLines) {
-				return nil, fmt.Errorf("remapped anchor %d..%d out of bounds for current file (%d lines)", nr.start, nr.end, len(currentLines))
-			}
+	for i := range resolved {
+		r := &resolved[i]
+		if !opUsesLineAnchor(r.op) {
+			continue
 		}
-		remapped[i] = nr
+		r.start += offset
+		r.end += offset
+		r.op.Start = r.start
+		r.op.End = r.end
+		if r.start < 1 || r.end > len(currentLines) {
+			return nil, fmt.Errorf("remapped anchor %d..%d out of bounds for current file (%d lines)", r.start, r.end, len(currentLines))
+		}
 	}
 
 	// Execute on a clipboard fork before Guard 5 so clipboard never mutates on syntax regression.
 	clipFork := clip.Fork()
-	afterCells, err := executeResolvedOpsWithEOL(currentLines, tf.lineEOLs, tf.defaultEOL, remapped, clipFork)
+	afterCells, err := executeResolvedOpsWithEOL(currentLines, tf.lineEOLs, tf.defaultEOL, resolved, clipFork)
 	if err != nil {
 		return nil, fmt.Errorf("applying remapped ops: %w", err)
 	}
@@ -170,12 +156,11 @@ func attemptStaleRecovery(
 
 	warn := fmt.Sprintf("stale tag #%s auto-recovered onto current file (line offset %+d)", sec.Tag, offset)
 	return &recoveryOutcome{
-		ops:        remapped,
-		offset:     offset,
+		ops:        resolved,
 		afterCells: afterCells,
 		afterLines: afterLines,
 		clipAfter:  clipFork,
-		warnings:   []string{warn},
+		warning:    warn,
 	}, nil
 }
 

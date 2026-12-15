@@ -1,7 +1,6 @@
 package hashline
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -137,6 +136,7 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 
 	vfs := make(map[string]virtualFile)
 	staged := make([]stagedSection, 0, len(patch.Sections))
+	anyChanged := false
 	allWarnings := slices.Clone(patch.Warnings)
 
 	var unseenBlocks []string
@@ -153,216 +153,80 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 			return ApplyResult{}, fmt.Errorf("resolving %q: %w", sec.Path, err)
 		}
 
-		// Handle [PATH#NEW] transactional file creation.
-		if sec.IsNew {
-			if vf, exists := vfs[canonical]; exists {
-				if !vf.removed {
-					return ApplyResult{}, fmt.Errorf("%w: %q (use [%s#%s] to edit)", ErrFileExists, sec.Path, sec.Path, FileHash(vf.raw))
-				}
-			} else {
-				if existingBytes, readErr := fs.ReadFile(canonical); readErr == nil {
-					return ApplyResult{}, fmt.Errorf("%w: %q (read it first and edit with [%s#%s])", ErrFileExists, sec.Path, sec.Path, FileHash(string(existingBytes)))
-				} else if !errors.Is(readErr, os.ErrNotExist) {
-					return ApplyResult{}, fmt.Errorf("checking %q: %w", sec.Path, readErr)
-				}
-			}
-
-			resolved, err := resolveSectionOps(canonical, nil, sec.Ops)
-			if err != nil {
-				return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
-			}
-			if len(unseenBlocks) > 0 {
-				continue
-			}
-
-			afterCells, err := executeResolvedOpsWithEOL(nil, nil, "\n", resolved, workClip)
-			if err != nil {
-				return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
-			}
-			afterLines := cellsToLines(afterCells)
-			afterRaw := formatLineCells(afterCells, false, "\n", len(afterCells) > 0)
-			newTag := FileHash(afterRaw)
-
-			staged = append(staged, stagedSection{
-				displayPath: sec.Path,
-				canonical:   canonical,
-				created:     true,
-				changed:     true,
-				afterLines:  afterLines,
-				afterRaw:    afterRaw,
-				newTag:      newTag,
-			})
-			updateVFS(vfs, canonical, "", afterRaw, false)
-			continue
-		}
-
-		// Load current file content (from virtual overlay if modified earlier in same batch).
-		var rawBytes []byte
-		if vf, exists := vfs[canonical]; exists {
-			if vf.removed {
-				return ApplyResult{}, fmt.Errorf("file %q was removed by an earlier section in this patch", sec.Path)
-			}
-			rawBytes = []byte(vf.raw)
-		} else {
-			rawBytes, err = fs.ReadFile(canonical)
-			if err != nil {
-				return ApplyResult{}, fmt.Errorf("reading %q: %w", sec.Path, err)
-			}
-		}
-
-		if bytes.IndexByte(rawBytes, 0) >= 0 {
-			return ApplyResult{}, fmt.Errorf("%w: %q", ErrBinaryFile, sec.Path)
-		}
-
-		rawText := string(rawBytes)
-		actualTag, canSnapshot := FileHashWithCutoff(rawBytes)
-		tf := parseTextFormat(rawText)
-
-		// Validate MV destination canonical path if present.
-		var moveDestCanonical, moveDisplay string
-		hasRem := false
-		for _, op := range sec.Ops {
-			if op.Kind == OpRem {
-				hasRem = true
-			}
-			if op.Kind == OpMove {
-				destCanon, err := fs.ResolveCanonical(op.MoveDest)
-				if err != nil {
-					return ApplyResult{}, fmt.Errorf("resolving MV destination %q: %w", op.MoveDest, err)
-				}
-				if destCanon == canonical {
-					return ApplyResult{}, fmt.Errorf("cannot MV %q to the same canonical path", sec.Path)
-				}
-				moveDestCanonical = destCanon
-				moveDisplay = op.MoveDest
-			}
-		}
-
-		// Handle tag mismatch vs exact match.
-		if actualTag != sec.Tag {
-			staleSnap, hasStale := s.ByHashFor(chatID, canonical, sec.Tag)
-			if !hasStale {
-				mismatchErr := s.buildMismatchError(chatID, canonical, sec.Path, sec.Tag, actualTag, rawText, tf.lines, sec.Ops, "no retained snapshot matches expected tag", canSnapshot)
-				return ApplyResult{}, mismatchErr
-			}
-
-			// If unseen errors already exist in earlier sections, skip mutating clipboard further.
-			rec, recErr := attemptStaleRecovery(canonical, sec, staleSnap, tf, workClip)
-			if recErr != nil {
-				mismatchErr := s.buildMismatchError(chatID, canonical, sec.Path, sec.Tag, actualTag, rawText, tf.lines, sec.Ops, recErr.Error(), canSnapshot)
-				return ApplyResult{}, mismatchErr
-			}
-
-			allWarnings = append(allWarnings, rec.warnings...)
-			workClip = rec.clipAfter
-
-			if len(unseenBlocks) > 0 {
-				continue
-			}
-
-			afterRaw := formatLineCells(rec.afterCells, tf.hasBOM, tf.defaultEOL, effectiveTrailingNL(tf, rec.afterLines))
-			changed := afterRaw != rawText || moveDestCanonical != "" || hasRem
-			newTag := FileHash(afterRaw)
-
-			repSummaries := buildReplacedBoundarySummaries(tf.lines, rec.ops)
-			dropSummaries := buildUnmatchedDeletedSummaries(tf.lines, rec.ops)
-			boundWarns := checkBoundaryWarnings(canonical, tf.normalized, tf.lines, afterRaw, rec.ops)
-			allWarnings = append(allWarnings, boundWarns...)
-
-			staged = append(staged, stagedSection{
-				displayPath:       sec.Path,
-				canonical:         canonical,
-				moveDest:          moveDestCanonical,
-				moveDisplay:       moveDisplay,
-				removed:           hasRem,
-				changed:           changed,
-				beforeLines:       tf.lines,
-				beforeRaw:         rawText,
-				afterLines:        rec.afterLines,
-				afterRaw:          afterRaw,
-				oldTag:            actualTag,
-				newTag:            newTag,
-				warnings:          boundWarns,
-				replacedSummaries: repSummaries,
-				droppedSummaries:  dropSummaries,
-			})
-			updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
-			continue
-		}
-
-		// Exact tag match: resolve blocks on current file.
-		resolved, err := resolveSectionOps(canonical, tf.lines, sec.Ops)
+		st := stagedSection{displayPath: sec.Path, canonical: canonical, created: sec.IsNew}
+		canSnapshot, err := st.readSource(fs, vfs)
 		if err != nil {
-			return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
+			return ApplyResult{}, err
+		}
+		if !st.created {
+			if err := st.resolveFileOps(fs, sec.Ops); err != nil {
+				return ApplyResult{}, err
+			}
 		}
 
-		// Check seen_lines provenance (with shifted-anchor rescue & 40-line / 512-col inline reveal).
-		if canSnapshot {
-			var restrictedSeen map[int]struct{}
-			if snap, hasSnap := s.ByHashFor(chatID, canonical, actualTag); hasSnap {
-				restrictedSeen = snap.SeenLines
-			} else if retiredSeen, hasRetired := s.seenLinesForContentFor(chatID, canonical, PayloadHash(tf.normalized)); hasRetired {
-				restrictedSeen = retiredSeen
-			} else if s.hasAnyVersion(canonical, actualTag) {
-				// Another chat observed this snapshot, but chatID has not observed any lines yet.
-				restrictedSeen = map[int]struct{}{0: {}}
+		tf := parseTextFormat(st.beforeRaw)
+		st.beforeLines = tf.lines
+		var resolved []resolvedOp
+		var rec *recoveryOutcome
+		var unseen []int
+		if st.created || st.oldTag == sec.Tag {
+			resolved, err = resolveSectionOps(canonical, tf.lines, sec.Ops)
+			if err != nil {
+				return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
 			}
-			if restrictedSeen != nil {
-				unseen, rescued := s.checkSeenLines(chatID, canonical, tf.lines, resolved, restrictedSeen)
-				_ = rescued
-				if len(unseen) > 0 {
-					block, revealed, wide := s.formatUnseenReveal(chatID, canonical, sec.Path, actualTag, rawText, tf.lines, unseen)
-					unseenBlocks = append(unseenBlocks, block)
-					if wide {
-						anyWide = true
-					}
-					if len(revealed) > 0 {
-						revealedMap[canonical] = revealed
-					}
-					// Multi-section staging: continue checking subsequent sections so one error reveals all unseen lines!
-					continue
+			if canSnapshot {
+				unseen = s.checkSeenLines(chatID, &st, tf.normalized, resolved)
+			}
+		} else {
+			rec, err = s.attemptStaleRecovery(chatID, canonical, sec, tf, workClip)
+			if err != nil {
+				mismatch, displayed := buildMismatchError(&st, sec, err.Error())
+				if canSnapshot && st.oldTag != "" {
+					s.recordRevealedLines(chatID, &st, displayed)
 				}
+				return ApplyResult{}, mismatch
 			}
+			workClip = rec.clipAfter
 		}
 
-		// If an earlier section had unseen lines, skip applying mutations and continue scanning remaining sections.
+		if len(unseen) > 0 {
+			block, revealed, wide := s.formatUnseenReveal(chatID, &st, unseen)
+			unseenBlocks = append(unseenBlocks, block)
+			anyWide = anyWide || wide
+			if len(revealed) > 0 {
+				revealedMap[canonical] = revealed
+			}
+		}
 		if len(unseenBlocks) > 0 {
 			continue
 		}
 
-		afterCells, err := executeResolvedOpsWithEOL(tf.lines, tf.lineEOLs, tf.defaultEOL, resolved, workClip)
-		if err != nil {
-			return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
+		var afterCells []lineCell
+		if rec != nil {
+			resolved = rec.ops
+			afterCells = rec.afterCells
+			st.afterLines = rec.afterLines
+			allWarnings = append(allWarnings, rec.warning)
+		} else {
+			afterCells, err = executeResolvedOpsWithEOL(tf.lines, tf.lineEOLs, tf.defaultEOL, resolved, workClip)
+			if err != nil {
+				return ApplyResult{}, fmt.Errorf("section %s: %w", sec.Path, err)
+			}
+			st.afterLines = cellsToLines(afterCells)
 		}
-		afterLines := cellsToLines(afterCells)
 
-		afterRaw := formatLineCells(afterCells, tf.hasBOM, tf.defaultEOL, effectiveTrailingNL(tf, afterLines))
-		changed := afterRaw != rawText || moveDestCanonical != "" || hasRem
-		newTag := FileHash(afterRaw)
-
-		repSummaries := buildReplacedBoundarySummaries(tf.lines, resolved)
-		dropSummaries := buildUnmatchedDeletedSummaries(tf.lines, resolved)
-		boundWarns := checkBoundaryWarnings(canonical, tf.normalized, tf.lines, afterRaw, resolved)
-		allWarnings = append(allWarnings, boundWarns...)
-
-		staged = append(staged, stagedSection{
-			displayPath:       sec.Path,
-			canonical:         canonical,
-			moveDest:          moveDestCanonical,
-			moveDisplay:       moveDisplay,
-			removed:           hasRem,
-			changed:           changed,
-			beforeLines:       tf.lines,
-			beforeRaw:         rawText,
-			afterLines:        afterLines,
-			afterRaw:          afterRaw,
-			oldTag:            actualTag,
-			newTag:            newTag,
-			warnings:          boundWarns,
-			replacedSummaries: repSummaries,
-			droppedSummaries:  dropSummaries,
-		})
-		updateVFS(vfs, canonical, moveDestCanonical, afterRaw, hasRem)
+		st.afterRaw = formatLineCells(afterCells, tf.hasBOM, tf.defaultEOL, effectiveTrailingNL(tf, st.afterLines))
+		st.changed = st.created || st.afterRaw != st.beforeRaw || st.moveDest != "" || st.removed
+		st.newTag = FileHash(st.afterRaw)
+		if !st.created {
+			st.replacedSummaries = buildReplacedBoundarySummaries(tf.lines, resolved)
+			st.droppedSummaries = buildUnmatchedDeletedSummaries(tf.lines, resolved)
+			st.warnings = checkBoundaryWarnings(canonical, tf.normalized, tf.lines, st.afterRaw, resolved)
+			allWarnings = append(allWarnings, st.warnings...)
+		}
+		anyChanged = anyChanged || st.changed
+		staged = append(staged, st)
+		st.updateVFS(vfs)
 	}
 
 	if len(unseenBlocks) > 0 {
@@ -373,14 +237,6 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		}
 	}
 
-	// Check if the entire patch is a no-op (no content change, move, or remove).
-	anyChanged := false
-	for _, st := range staged {
-		if st.changed {
-			anyChanged = true
-			break
-		}
-	}
 	if !anyChanged {
 		noopKey := fmt.Sprintf("%016x", PayloadHash(strings.TrimSpace(input)))
 		count := s.recordNoop(chatID, noopKey)
@@ -405,24 +261,46 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		return ApplyResult{}, err
 	}
 
-	// All disk writes succeeded: build compact previews, commit clipboard, reset no-op state, and update EditStore.
+	res := s.recordCommittedSections(chatID, staged, allWarnings)
+	s.commitClipboardAndResetNoop(chatID, workClip)
+	return res, nil
+}
+
+func (st *stagedSection) annotatedPreview(preview string) string {
+	var extra strings.Builder
+	for _, group := range [][]string{st.replacedSummaries, st.droppedSummaries, st.warnings} {
+		for _, item := range group {
+			extra.WriteByte('\n')
+			extra.WriteString(item)
+		}
+	}
+	if extra.Len() == 0 {
+		return preview
+	}
+	return insertAfterPreviewHeader(preview, st.moveDisplay != "", extra.String())
+}
+
+func (s *EditStore) recordCommittedSections(chatID string, staged []stagedSection, warnings []string) ApplyResult {
 	res := ApplyResult{
 		Moved:       make(map[string]string),
-		Warnings:    allWarnings,
+		Warnings:    warnings,
 		SectionTags: make(map[string]string),
+		Changes:     make([]FileChange, 0, len(staged)),
 	}
 
-	var outParts []string
-	for _, st := range staged {
+	outParts := make([]string, 0, len(staged))
+	for i := range staged {
+		st := &staged[i]
+		change := FileChange{
+			DisplayPath:   st.displayPath,
+			CanonicalPath: st.canonical,
+			OldTag:        st.oldTag,
+			BeforeLines:   slices.Clone(st.beforeLines),
+			Removed:       st.removed,
+		}
 		if st.removed {
 			res.Removed = append(res.Removed, st.canonical)
-			res.Changes = append(res.Changes, FileChange{
-				DisplayPath:   st.displayPath,
-				CanonicalPath: st.canonical,
-				Removed:       true,
-				OldTag:        st.oldTag,
-				BeforeLines:   slices.Clone(st.beforeLines),
-			})
+			res.Changes = append(res.Changes, change)
 			outParts = append(outParts, fmt.Sprintf("Removed %s", st.displayPath))
 			s.mu.Lock()
 			s.removePathLocked(st.canonical)
@@ -431,36 +309,14 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		}
 
 		preview := BuildCompactDiffPreview(st.displayPath, st.newTag, st.moveDisplay, st.beforeLines, st.afterLines)
-		sectionOut := preview
-		if len(st.replacedSummaries) > 0 || len(st.droppedSummaries) > 0 || len(st.warnings) > 0 {
-			var extra strings.Builder
-			for _, sum := range st.replacedSummaries {
-				extra.WriteByte('\n')
-				extra.WriteString(sum)
-			}
-			for _, drop := range st.droppedSummaries {
-				extra.WriteByte('\n')
-				extra.WriteString(drop)
-			}
-			for _, w := range st.warnings {
-				extra.WriteByte('\n')
-				extra.WriteString(w)
-			}
-			sectionOut = insertAfterPreviewHeader(preview, st.moveDisplay != "", extra.String())
-		}
-		outParts = append(outParts, sectionOut)
+		outParts = append(outParts, st.annotatedPreview(preview))
 
-		res.Changes = append(res.Changes, FileChange{
-			DisplayPath:   st.displayPath,
-			CanonicalPath: st.canonical,
-			MoveDest:      st.moveDisplay,
-			MoveCanonical: st.moveDest,
-			Created:       st.created,
-			OldTag:        st.oldTag,
-			NewTag:        st.newTag,
-			BeforeLines:   slices.Clone(st.beforeLines),
-			AfterLines:    slices.Clone(st.afterLines),
-		})
+		change.MoveDest = st.moveDisplay
+		change.MoveCanonical = st.moveDest
+		change.Created = st.created
+		change.NewTag = st.newTag
+		change.AfterLines = slices.Clone(st.afterLines)
+		res.Changes = append(res.Changes, change)
 
 		targetCanonical := st.canonical
 		if st.moveDest != "" {
@@ -486,10 +342,8 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		}
 	}
 
-	s.commitClipboardAndResetNoop(chatID, workClip)
-
 	res.Output = strings.Join(outParts, "\n\n")
-	return res, nil
+	return res
 }
 
 func commitStaged(ctx context.Context, fs FileIO, staged []stagedSection) (err error) {
@@ -615,17 +469,80 @@ func rollbackStaged(fs FileIO, applied []stagedSection, cause error) error {
 	return errors.Join(failures...)
 }
 
-func updateVFS(vfs map[string]virtualFile, canonical, moveDest, afterRaw string, removed bool) {
-	if removed {
-		vfs[canonical] = virtualFile{removed: true}
+func (st *stagedSection) checkNewFile(fs FileIO, vfs map[string]virtualFile) error {
+	if vf, exists := vfs[st.canonical]; exists {
+		if vf.removed {
+			return nil
+		}
+		return fmt.Errorf("%w: %q (use [%s#%s] to edit)", ErrFileExists, st.displayPath, st.displayPath, FileHash(vf.raw))
+	}
+	raw, err := fs.ReadFile(st.canonical)
+	switch {
+	case err == nil:
+		return fmt.Errorf("%w: %q (read it first and edit with [%s#%s])", ErrFileExists, st.displayPath, st.displayPath, FileHash(string(raw)))
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	default:
+		return fmt.Errorf("checking %q: %w", st.displayPath, err)
+	}
+}
+
+func (st *stagedSection) readSource(fs FileIO, vfs map[string]virtualFile) (canSnapshot bool, err error) {
+	if st.created {
+		return false, st.checkNewFile(fs, vfs)
+	}
+	var raw []byte
+	if vf, exists := vfs[st.canonical]; exists {
+		if vf.removed {
+			return false, fmt.Errorf("file %q was removed by an earlier section in this patch", st.displayPath)
+		}
+		st.beforeRaw = vf.raw
+		raw = []byte(vf.raw)
+	} else {
+		raw, err = fs.ReadFile(st.canonical)
+		if err != nil {
+			return false, fmt.Errorf("reading %q: %w", st.displayPath, err)
+		}
+		st.beforeRaw = string(raw)
+	}
+	if strings.IndexByte(st.beforeRaw, 0) >= 0 {
+		return false, fmt.Errorf("%w: %q", ErrBinaryFile, st.displayPath)
+	}
+	st.oldTag, canSnapshot = FileHashWithCutoff(raw)
+	return canSnapshot, nil
+}
+
+func (st *stagedSection) resolveFileOps(fs FileIO, ops []Operation) error {
+	for _, op := range ops {
+		switch op.Kind {
+		case OpRem:
+			st.removed = true
+		case OpMove:
+			dest, err := fs.ResolveCanonical(op.MoveDest)
+			if err != nil {
+				return fmt.Errorf("resolving MV destination %q: %w", op.MoveDest, err)
+			}
+			if dest == st.canonical {
+				return fmt.Errorf("cannot MV %q to the same canonical path", st.displayPath)
+			}
+			st.moveDest = dest
+			st.moveDisplay = op.MoveDest
+		}
+	}
+	return nil
+}
+
+func (st *stagedSection) updateVFS(vfs map[string]virtualFile) {
+	if st.removed {
+		vfs[st.canonical] = virtualFile{removed: true}
 		return
 	}
-	if moveDest != "" {
-		vfs[canonical] = virtualFile{removed: true}
-		vfs[moveDest] = virtualFile{raw: afterRaw}
-		return
+	target := st.canonical
+	if st.moveDest != "" {
+		vfs[st.canonical] = virtualFile{removed: true}
+		target = st.moveDest
 	}
-	vfs[canonical] = virtualFile{raw: afterRaw}
+	vfs[target] = virtualFile{raw: st.afterRaw}
 }
 
 func effectiveTrailingNL(tf textFormat, afterLines []string) bool {
@@ -712,16 +629,6 @@ func checkResolvedSpans(spans []*resolvedOp) error {
 		prev = r
 	}
 	return nil
-}
-
-// executeResolvedOps runs clipboard operations in authored textual order and
-// applies all line replacements, deletions, and gap insertions against lines.
-func executeResolvedOps(lines []string, ops []resolvedOp, clip *Clipboard) ([]string, error) {
-	cells, err := executeResolvedOpsWithEOL(lines, nil, "\n", ops, clip)
-	if err != nil {
-		return nil, err
-	}
-	return cellsToLines(cells), nil
 }
 
 // executeResolvedOpsWithEOL executes resolved operations while preserving each
@@ -877,7 +784,6 @@ func executeResolvedOpsWithEOL(lines, lineEOLs []string, defaultEOL string, ops 
 		ln++
 	}
 
-	// Handle insertBefore(n+1) if explicitly targeted.
 	if ins, ok := insertsBefore[n+1]; ok {
 		out = append(out, ins...)
 	}
@@ -885,32 +791,20 @@ func executeResolvedOpsWithEOL(lines, lineEOLs []string, defaultEOL string, ops 
 	return out, nil
 }
 
-// checkSeenLines validates every anchor line against seenSet, attempting
-// shifted-anchor rescue before reporting unseen lines.
-func (s *EditStore) checkSeenLines(chatID, canonical string, currentLines []string, ops []resolvedOp, seenSet map[int]struct{}) ([]int, int) {
-	rescuedSet := make(map[int]struct{})
-	retained := s.retainedVersionsFor(chatID, canonical)
-
-	// Attempt shifted-anchor rescue on replacement ops.
-	for _, r := range ops {
-		if r.op.Kind != OpPutRange && r.op.Kind != OpPutBlock {
-			continue
-		}
-		var opUnseen []int
-		for ln := r.start; ln <= r.end; ln++ {
-			if _, ok := seenSet[ln]; !ok {
-				opUnseen = append(opUnseen, ln)
-			}
-		}
-		if len(opUnseen) == 0 {
-			continue
-		}
-		if rescueShiftedAnchors(currentLines, r, opUnseen, retained) {
-			for _, ln := range opUnseen {
-				rescuedSet[ln] = struct{}{}
-			}
-		}
+func (s *EditStore) checkSeenLines(chatID string, st *stagedSection, normalized string, ops []resolvedOp) []int {
+	var seenSet map[int]struct{}
+	if snap, ok := s.ByHashFor(chatID, st.canonical, st.oldTag); ok {
+		seenSet = snap.SeenLines
+	} else if retired, ok := s.seenLinesForContentFor(chatID, st.canonical, PayloadHash(normalized)); ok {
+		seenSet = retired
+	} else if s.hasAnyVersion(st.canonical, st.oldTag) {
+		seenSet = map[int]struct{}{0: {}}
 	}
+	if seenSet == nil {
+		return nil
+	}
+
+	retained := s.retainedVersionsFor(chatID, st.canonical)
 
 	unseenMap := make(map[int]struct{})
 	for _, r := range ops {
@@ -919,12 +813,20 @@ func (s *EditStore) checkSeenLines(chatID, canonical string, currentLines []stri
 		}
 		switch r.op.Kind {
 		case OpPutRange, OpPutBlock, OpCutRange, OpCutBlock, OpPasteRange, OpPasteBlock:
+			var opUnseen []int
 			for ln := r.start; ln <= r.end; ln++ {
 				if _, ok := seenSet[ln]; !ok {
-					if _, rescued := rescuedSet[ln]; !rescued {
-						unseenMap[ln] = struct{}{}
-					}
+					opUnseen = append(opUnseen, ln)
 				}
+			}
+			if len(opUnseen) == 0 {
+				continue
+			}
+			if (r.op.Kind == OpPutRange || r.op.Kind == OpPutBlock) && rescueShiftedAnchors(st.beforeLines, r, opUnseen, retained) {
+				continue
+			}
+			for _, ln := range opUnseen {
+				unseenMap[ln] = struct{}{}
 			}
 		case OpPutAfterBlock, OpPasteAfterBlock:
 			for _, ln := range []int{r.start, r.end} {
@@ -940,14 +842,14 @@ func (s *EditStore) checkSeenLines(chatID, canonical string, currentLines []stri
 	}
 
 	if len(unseenMap) == 0 {
-		return nil, len(rescuedSet)
+		return nil
 	}
 	unseen := make([]int, 0, len(unseenMap))
 	for ln := range unseenMap {
 		unseen = append(unseen, ln)
 	}
-	sort.Ints(unseen)
-	return unseen, len(rescuedSet)
+	slices.Sort(unseen)
+	return unseen
 }
 
 // rescueShiftedAnchors returns true if every unseen line in the replacement op
@@ -1109,19 +1011,27 @@ func countTokenBoundedOccurrences(needle string, lines []string) int {
 	return count
 }
 
-func (s *EditStore) formatUnseenReveal(chatID, canonical, displayPath, tag, rawText string, lines []string, unseen []int) (block string, revealed []int, wide bool) {
-	// Check 512-column rune limit across ALL unseen lines first.
+func (s *EditStore) recordRevealedLines(chatID string, st *stagedSection, shown []int) {
+	if _, exists := s.ByHashFor(chatID, st.canonical, st.oldTag); exists {
+		s.RecordSeenLinesFor(chatID, st.canonical, st.oldTag, shown)
+	} else {
+		s.RecordSnapshotFor(chatID, st.canonical, st.beforeRaw, shown)
+	}
+}
+
+func (s *EditStore) formatUnseenReveal(chatID string, st *stagedSection, unseen []int) (block string, revealed []int, wide bool) {
+	lines := st.beforeLines
 	for _, ln := range unseen {
 		if ln >= 1 && ln <= len(lines) {
 			if cols := utf8.RuneCountInString(lines[ln-1]); cols > SeenLineRevealMaxColumns {
-				msg := fmt.Sprintf("[%s#%s]\nUnseen anchor line %d is %d columns wide (exceeds %d-column inline reveal limit); inspect with read_file before editing.", displayPath, tag, ln, cols, SeenLineRevealMaxColumns)
+				msg := fmt.Sprintf("[%s#%s]\nUnseen anchor line %d is %d columns wide (exceeds %d-column inline reveal limit); inspect with read_file before editing.", st.displayPath, st.oldTag, ln, cols, SeenLineRevealMaxColumns)
 				return msg, nil, true
 			}
 		}
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "[%s#%s]\nUnseen anchor lines (must be observed before editing):\n", displayPath, tag)
+	fmt.Fprintf(&b, "[%s#%s]\nUnseen anchor lines (must be observed before editing):\n", st.displayPath, st.oldTag)
 
 	truncated := len(unseen) > SeenLineRevealCap
 	limit := len(unseen)
@@ -1144,13 +1054,8 @@ func (s *EditStore) formatUnseenReveal(chatID, canonical, displayPath, tag, rawT
 		return strings.TrimRight(b.String(), "\n"), nil, false
 	}
 
-	// Not truncated: immediately record revealed lines in EditStore so an identical retry succeeds!
-	if _, exists := s.ByHashFor(chatID, canonical, tag); exists {
-		s.RecordSeenLinesFor(chatID, canonical, tag, shown)
-	} else {
-		s.RecordSnapshotFor(chatID, canonical, rawText, shown)
-	}
-	if shiftDelta, ok := s.detectUniformUnseenShift(chatID, canonical, lines, shown); ok && shiftDelta != 0 {
+	s.recordRevealedLines(chatID, st, shown)
+	if shiftDelta, ok := s.detectUniformUnseenShift(chatID, st.canonical, lines, shown); ok && shiftDelta != 0 {
 		fmt.Fprintf(&b, "Hint: lines shifted by %+d since a prior snapshot; retry directly using the line numbers above without calling read_file.\n", shiftDelta)
 	}
 	b.WriteString("These lines have been recorded as seen; retry the edit if they match your intent.")
@@ -1478,16 +1383,10 @@ func insertAfterPreviewHeader(preview string, hasMoveLine bool, extra string) st
 	return preview[:pos-1] + extra + preview[pos-1:]
 }
 
-func (s *EditStore) buildMismatchError(
-	chatID, canonical, displayPath, expectedTag, actualTag, rawText string,
-	currentLines []string,
-	ops []Operation,
-	reason string,
-	canSnapshot bool,
-) *TagMismatchError {
-	// Collect anchor lines from ops (clamped to current file bounds).
+func buildMismatchError(st *stagedSection, sec Section, reason string) (*TagMismatchError, []int) {
+	currentLines := st.beforeLines
 	anchorSet := make(map[int]struct{})
-	for _, op := range ops {
+	for _, op := range sec.Ops {
 		if !opUsesLineAnchor(op) {
 			continue
 		}
@@ -1524,7 +1423,7 @@ func (s *EditStore) buildMismatchError(
 	sort.Ints(displayLines)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "[%s#%s]", displayPath, actualTag)
+	fmt.Fprintf(&b, "[%s#%s]", st.displayPath, st.oldTag)
 	for i, ln := range displayLines {
 		b.WriteByte('\n')
 		if i > 0 && ln > displayLines[i-1]+1 {
@@ -1537,22 +1436,13 @@ func (s *EditStore) buildMismatchError(
 		fmt.Fprintf(&b, "%s%d:%s", prefix, ln, currentLines[ln-1])
 	}
 
-	// Record displayed context lines into EditStore under actualTag.
-	if canSnapshot && actualTag != "" {
-		if _, exists := s.ByHashFor(chatID, canonical, actualTag); exists {
-			s.RecordSeenLinesFor(chatID, canonical, actualTag, displayLines)
-		} else {
-			s.RecordSnapshotFor(chatID, canonical, rawText, displayLines)
-		}
-	}
-
 	return &TagMismatchError{
-		Path:      displayPath,
-		Expected:  expectedTag,
-		Actual:    actualTag,
+		Path:      st.displayPath,
+		Expected:  sec.Tag,
+		Actual:    st.oldTag,
 		Reason:    reason,
 		ReplyBody: b.String(),
-	}
+	}, displayLines
 }
 
 // BuildCompactDiffPreview formats the compact post-edit reply:
