@@ -230,13 +230,11 @@ func parseGitignoreLine(baseRel, raw string) (gitignoreRule, bool) {
 		return gitignoreRule{}, false
 	}
 
-	// Trim trailing unescaped spaces.
 	line = trimTrailingUnescapedSpaces(line)
 	if line == "" {
 		return gitignoreRule{}, false
 	}
 
-	// Comment line (unescaped leading #).
 	if strings.HasPrefix(line, "#") {
 		return gitignoreRule{}, false
 	}

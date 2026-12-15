@@ -9,14 +9,14 @@ import (
 // All returns all 32 native tools in deterministic fixed order across Categories A through H.
 func All(deps *Deps) []ToolDef {
 	tools := make([]ToolDef, 0, 32)
-	tools = append(tools, RegisterWorkspaceTools(deps)...) // 1-5
-	tools = append(tools, RegisterFSTools(deps)...)        // 6-13
-	tools = append(tools, RegisterLSPTool(deps)...)        // 14
-	tools = append(tools, RegisterExecTools(deps)...)      // 15-16
-	tools = append(tools, RegisterGitTools(deps)...)       // 17-21
-	tools = append(tools, RegisterMemoryTools(deps)...)    // 22-27
-	tools = append(tools, RegisterSkillsTools(deps)...)    // 28-29
-	tools = append(tools, RegisterMediaTools(deps)...)     // 30-32
+	tools = append(tools, RegisterWorkspaceTools(deps)...)
+	tools = append(tools, RegisterFSTools(deps)...)
+	tools = append(tools, RegisterLSPTool(deps)...)
+	tools = append(tools, RegisterExecTools(deps)...)
+	tools = append(tools, RegisterGitTools(deps)...)
+	tools = append(tools, RegisterMemoryTools(deps)...)
+	tools = append(tools, RegisterSkillsTools(deps)...)
+	tools = append(tools, RegisterMediaTools(deps)...)
 	return tools
 }
 

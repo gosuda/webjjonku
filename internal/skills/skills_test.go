@@ -346,7 +346,6 @@ func TestResourceReaderConfinement(t *testing.T) {
 		}
 	}
 
-	// Missing resource returns ErrResourceNotFound.
 	if _, err := ReadFromCatalog(cat, "confined", "refs/missing.md", 0, 0); !errors.Is(err, ErrResourceNotFound) {
 		t.Errorf("missing resource err = %v, want ErrResourceNotFound", err)
 	}
@@ -600,7 +599,6 @@ func TestRepoSymlinkConfinementAndUserSymlinkSupport(t *testing.T) {
 		t.Parallel()
 
 		opts := isolatedOpts(t)
-		// Place shared_skill directly inside WorkspaceRoot.
 		sharedDir := writeSkillFile(t, opts.WorkspaceRoot, "shared_skill",
 			"---\nname: internal-linked\ndescription: in-workspace linked skill\n---\nshared body\n")
 		if err := os.WriteFile(filepath.Join(sharedDir, "note.txt"), []byte("INSIDE_OK"), 0o600); err != nil {

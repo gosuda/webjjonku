@@ -199,14 +199,12 @@ func TestMinimizeGitDiff(t *testing.T) {
 			fmt.Fprintf(&b, "+new line %d %s\n", k, strings.Repeat("y", 80))
 		}
 	}
-	// Also include go.sum lockfile.
 	b.WriteString("diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1,2 +1,2 @@\n-oldhash\n+newhash\n")
 	bigDiff := b.String()
 	if len(bigDiff) <= InlineMaxBytes {
 		t.Fatalf("unified diff fixture too small: %d", len(bigDiff))
 	}
 
-	// Word-diff flag must still passthrough.
 	if _, appliedWD := Minimize("git diff --word-diff", 0, []byte(bigDiff)); appliedWD {
 		t.Fatalf("--word-diff must passthrough")
 	}

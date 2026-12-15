@@ -231,23 +231,18 @@ func SkillEntriesFromCatalog(cat *skills.Catalog) []SkillEntry {
 func BuildAgentBrief(input BriefInput) string {
 	var sections []string
 
-	// Layer 1: Coding Agent Discipline.
 	sections = append(sections, renderDisciplineLayer(input.ForceReadOnlyAnnotations, input.Environment))
 
-	// Layer 2: ## Environment.
 	sections = append(sections, renderEnvironmentLayer(input.Environment))
 
-	// Layer 3: ## Saved State (omitted if neither plan nor notes exist).
 	if saved := renderSavedStateLayer(input.SavedState); saved != "" {
 		sections = append(sections, saved)
 	}
 
-	// Layer 4: ## Skills (omitted if no implicit-invocation skills exist).
 	if sk := renderSkillsLayer(input.Skills); sk != "" {
 		sections = append(sections, sk)
 	}
 
-	// Layer 5: --- project-doc --- (omitted if not found).
 	if input.ProjectDoc.Found {
 		sections = append(sections, renderProjectDocLayer(input.ProjectDoc))
 	}

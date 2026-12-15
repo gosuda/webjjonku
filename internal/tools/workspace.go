@@ -524,7 +524,6 @@ func detectProjectDescription(dir string) string {
 	}
 	defer root.Close()
 
-	// Try README.md first line.
 	for _, name := range []string{"README.md", "readme.md", "README"} {
 		if line := readFirstNonEmptyLine(root, name); line != "" {
 			line = strings.TrimSpace(strings.TrimLeft(line, "#"))
@@ -535,7 +534,6 @@ func detectProjectDescription(dir string) string {
 		}
 	}
 
-	// Fallback to package.json description.
 	if data := readBoundedFromRoot(root, "package.json", 16*1024); len(data) > 0 {
 		var pkg struct {
 			Description string `json:"description"`
@@ -551,7 +549,6 @@ func detectProjectDescription(dir string) string {
 		}
 	}
 
-	// Fallback to go.mod module line.
 	if line := readFirstNonEmptyLine(root, "go.mod"); strings.HasPrefix(line, "module ") {
 		return "go: " + strings.TrimSpace(strings.TrimPrefix(line, "module "))
 	}

@@ -435,13 +435,11 @@ func TestJSONRPCFraming(t *testing.T) {
 		t.Fatalf("readFrame = %q, want %q", got, payload)
 	}
 
-	// Oversized frame rejected.
 	huge := fmt.Sprintf("Content-Length: %d\r\n\r\n{}", maxFrameSize+1)
 	if _, err := readFrame(bufio.NewReader(strings.NewReader(huge)), maxFrameSize); err == nil {
 		t.Fatalf("expected oversized frame to be rejected")
 	}
 
-	// Missing Content-Length rejected.
 	missing := "Content-Type: application/json\r\n\r\n{}"
 	if _, err := readFrame(bufio.NewReader(strings.NewReader(missing)), maxFrameSize); err == nil {
 		t.Fatalf("expected missing Content-Length to be rejected")
@@ -743,7 +741,6 @@ func TestPoolGracefulDegradationAndValidation(t *testing.T) {
 		t.Fatalf("expected Degraded=true when server binary missing")
 	}
 
-	// Invalid action rejected.
 	if _, err := pool.Execute(context.Background(), root, Request{Action: "bogus"}); !errors.Is(err, ErrUnknownAction) {
 		t.Fatalf("expected ErrUnknownAction, got %v", err)
 	}
@@ -751,7 +748,6 @@ func TestPoolGracefulDegradationAndValidation(t *testing.T) {
 	if _, err := pool.Execute(context.Background(), root, Request{Action: "rename", Path: "app.ts", Line: 1, Symbol: "x"}); err == nil {
 		t.Fatalf("expected error for missing new_name")
 	}
-	// Path escaping root rejected.
 	if _, err := pool.Execute(context.Background(), root, Request{Action: "hover", Path: "../outside.ts", Line: 1}); err == nil {
 		t.Fatalf("expected error for path escaping root")
 	}
