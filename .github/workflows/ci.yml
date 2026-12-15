@@ -82,3 +82,8 @@ jobs:
         env:
           CGO_ENABLED: "1"
         run: go test -race -count=1 ./...
+
+      - name: E2E tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test -tags e2e -count=1 ./tests/e2e

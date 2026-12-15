@@ -32,6 +32,8 @@ const (
 var (
 	webjjonkuBin string
 	emDashStr    = "\u2014"
+	readyClient  = &http.Client{Timeout: readyTimeout}
+	mcpClient    = &http.Client{Timeout: cliTimeout}
 )
 
 // TestMain builds cmd/webjjonku once with CGO_ENABLED=0 unless WEBJJONKU_BIN is provided.
@@ -238,7 +240,7 @@ func waitHTTP200(t *testing.T, rawURL string) {
 	t.Helper()
 	deadline := time.Now().Add(readyTimeout)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(rawURL)
+		resp, err := readyClient.Get(rawURL)
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -313,12 +315,15 @@ func postMCP(t *testing.T, endpoint, bearer, method string, params any) (int, rp
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := mcpClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST %s: %v", endpoint, err)
 	}
 	defer resp.Body.Close()
-	bodyBytes, _ := io.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read %s response: %v", method, err)
+	}
 	var rpc rpcResponse
 	_ = json.Unmarshal(bodyBytes, &rpc)
 	return resp.StatusCode, rpc, string(bodyBytes)

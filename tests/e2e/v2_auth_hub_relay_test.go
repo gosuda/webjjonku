@@ -53,7 +53,7 @@ func TestE2E_AuthModesSubPathAndLightweightOAuth(t *testing.T) {
 		t.Fatalf("Magic Link initialize failed: HTTP %d body=%s", status, raw)
 	}
 
-	getResp, err := http.Get(st.Status.MagicURL)
+	getResp, err := mcpClient.Get(st.Status.MagicURL)
 	if err != nil {
 		t.Fatalf("GET MagicURL: %v", err)
 	}
@@ -318,10 +318,17 @@ func TestE2E_MultiAttachEnvIsolationAllowedGitEmailsAndProfileSeparation(t *test
 	// Stop Terminal 1 (`upBackend`): backend detaches while frontend stays live on the same Hub!
 	upBackend.stop()
 	deadline = time.Now().Add(readyTimeout)
-	for time.Now().Before(deadline) {
-		st := waitHubRunning(t, cfgBase, "work")
-		if len(st.Status.Mounts) == 1 && st.Status.Mounts[0].Alias == "frontend" {
+	for {
+		mounts := waitHubRunning(t, cfgBase, "work").Status.Mounts
+		if len(mounts) == 1 && mounts[0].Alias == "frontend" {
 			break
+		}
+		if !time.Now().Before(deadline) {
+			aliases := make([]string, len(mounts))
+			for i, mount := range mounts {
+				aliases[i] = mount.Alias
+			}
+			t.Fatalf("after detaching backend, want only frontend; got %d mounts: %q", len(aliases), aliases)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -377,11 +384,11 @@ func TestE2E_EmbeddedRelayServerAndHub(t *testing.T) {
 	// Wait until relay reports "work" connected in /healthz.
 	deadline := time.Now().Add(readyTimeout)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(relayBaseURL + "/healthz")
+		resp, err := readyClient.Get(relayBaseURL + "/healthz")
 		if err == nil {
-			raw, _ := io.ReadAll(resp.Body)
+			raw, readErr := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			if strings.Contains(string(raw), `"work"`) {
+			if readErr == nil && strings.Contains(string(raw), `"work"`) {
 				break
 			}
 		}
