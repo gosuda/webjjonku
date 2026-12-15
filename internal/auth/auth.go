@@ -1,12 +1,15 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -137,6 +140,21 @@ type persistedState struct {
 	AccessTokens    map[string]*TokenRecord   `json:"accessTokens,omitempty"`
 	RefreshTokens   map[string]*RefreshRecord `json:"refreshTokens,omitempty"`
 	RevokedFamilies map[string]time.Time      `json:"revokedFamilies,omitempty"`
+}
+
+func (s *persistedState) initCollections() {
+	if s.Clients == nil {
+		s.Clients = make(map[string]*ClientRecord)
+	}
+	if s.AccessTokens == nil {
+		s.AccessTokens = make(map[string]*TokenRecord)
+	}
+	if s.RefreshTokens == nil {
+		s.RefreshTokens = make(map[string]*RefreshRecord)
+	}
+	if s.RevokedFamilies == nil {
+		s.RevokedFamilies = make(map[string]time.Time)
+	}
 }
 
 // Engine manages persistent Magic Link keys, Bearer tokens, and lightweight
@@ -461,58 +479,38 @@ func (e *Engine) RevokeAll() error {
 func (e *Engine) loadOrInitLocked() error {
 	path := filepath.Join(e.configDir, StateFileName)
 	data, err := os.ReadFile(path)
-	dirty := false
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("read auth state %s: %w", path, err)
-		}
-		dirty = true
-	} else if len(strings.TrimSpace(string(data))) > 0 {
+	switch {
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("read auth state %s: %w", path, err)
+	case len(bytes.TrimSpace(data)) > 0:
 		if err := json.Unmarshal(data, &e.state); err != nil {
 			return fmt.Errorf("parse auth state %s: %w", path, err)
 		}
-	} else {
-		dirty = true
 	}
 
-	if e.state.Version == 0 {
+	e.state.initCollections()
+
+	dirty := e.state.Version == 0
+	if dirty {
 		e.state.Version = 2
-		dirty = true
 	}
-	if e.state.Clients == nil {
-		e.state.Clients = make(map[string]*ClientRecord)
-	}
-	if e.state.AccessTokens == nil {
-		e.state.AccessTokens = make(map[string]*TokenRecord)
-	}
-	if e.state.RefreshTokens == nil {
-		e.state.RefreshTokens = make(map[string]*RefreshRecord)
-	}
-	if e.state.RevokedFamilies == nil {
-		e.state.RevokedFamilies = make(map[string]time.Time)
-	}
-	if e.state.MagicKey == "" {
-		k, err := randomPrefixedToken(PrefixMagicKey, 32)
+	for _, key := range []struct {
+		value  *string
+		prefix string
+		size   int
+	}{
+		{&e.state.MagicKey, PrefixMagicKey, 32},
+		{&e.state.BearerKey, PrefixBearerKey, 32},
+		{&e.state.ApproveKey, PrefixApproveKey, 24},
+	} {
+		if *key.value != "" {
+			continue
+		}
+		token, err := randomPrefixedToken(key.prefix, key.size)
 		if err != nil {
 			return err
 		}
-		e.state.MagicKey = k
-		dirty = true
-	}
-	if e.state.BearerKey == "" {
-		k, err := randomPrefixedToken(PrefixBearerKey, 32)
-		if err != nil {
-			return err
-		}
-		e.state.BearerKey = k
-		dirty = true
-	}
-	if e.state.ApproveKey == "" {
-		k, err := randomPrefixedToken(PrefixApproveKey, 24)
-		if err != nil {
-			return err
-		}
-		e.state.ApproveKey = k
+		*key.value = token
 		dirty = true
 	}
 	if dirty {
@@ -526,12 +524,6 @@ func (e *Engine) saveLocked() error {
 		return fmt.Errorf("create auth config dir: %w", err)
 	}
 	_ = os.Chmod(e.configDir, 0o700)
-
-	encoded, err := json.MarshalIndent(&e.state, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal auth state: %w", err)
-	}
-	encoded = append(encoded, '\n')
 
 	target := filepath.Join(e.configDir, StateFileName)
 	tmp, err := os.CreateTemp(e.configDir, ".auth-*.tmp")
@@ -549,9 +541,10 @@ func (e *Engine) saveLocked() error {
 		_ = tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(encoded); err != nil {
+	enc := jsontext.NewEncoder(tmp, jsontext.WithIndent("  "))
+	if err := jsonv2.MarshalEncode(enc, &e.state, json.DefaultOptionsV1()); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("write auth state: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
