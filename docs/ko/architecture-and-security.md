@@ -1,6 +1,6 @@
 # 아키텍처 및 보안 레퍼런스
 
-이 문서는 **WebJjonku**의 프로필별 단일 Hub 구조, 멀티 어태치 IPC, 3-Way 인증(`internal/auth`), Streamable HTTP 전송(`internal/transport`), 초경량 릴레이(`internal/relay`), 워크스페이스 격리, Secret Shield, Git 이메일 가드레일을 설명합니다.
+각 프로필은 로컬 Hub 하나를 실행합니다. 터미널은 IPC로 디렉터리를 연결합니다. MCP 클라이언트는 Streamable HTTP(`internal/transport`)로 Hub에 직접 요청을 보내거나 릴레이(`internal/relay`)를 거칩니다. Hub는 도구를 실행하기 전에 접근 권한을 확인합니다(`internal/auth`).
 
 ---
 
@@ -13,13 +13,13 @@
   - Unix (`darwin`, `linux`): `0600` Unix 도메인 소켓 `<configDir>/hub.sock` (경로 길이가 OS `sun_path` 제한을 넘거나 소켓을 열 수 없으면 루프백 TCP 사용).
   - Windows: 임시 포트 `127.0.0.1:0` 루프백 TCP.
   - 모든 IPC 요청은 `instance.lock`의 64자리 hex `ipcToken`을 상수 시간 비교로 검증합니다.
-- **디렉터리별 쉘 환경 격리**: `webjjonku up`은 현재 터미널의 환경 변수를 스크러빙해 IPC로 전달합니다. Hub는 마운트별 환경(`workspace.Mount.Env`)을 메모리에만 보관하며, 경로에 맞는 환경(`EnvForPath`)을 적용하고 소켓이 끊어지면(`DetachMount`) 즉시 지웁니다.
+- **디렉터리별 셸 환경**: `webjjonku up`은 연결할 때 내부 변수를 제외한 셸 환경을 IPC로 전송합니다. Hub는 이 값을 `workspace.Mount.Env`에 담아 메모리에만 보관하며 JSON에는 포함하지 않습니다. `EnvForPath`는 대상 경로에 맞는 환경을 선택합니다. 연결이 끊기면 `DetachMount`가 저장한 사본을 지웁니다.
 
 ---
 
 ## 전송 계층 및 3-Way 인증
 
-`internal/transport`는 `github.com/modelcontextprotocol/go-sdk`(`v1.8.0`) 기반 Stateless Streamable HTTP를 TCP 또는 임의의 `net.Listener`(`StartWithListener` / `ServeListener`) 위에서 제공합니다. JSON-RPC 요청 본문은 `2 MiB`로 제한되며, `--trust-proxy`가 꺼져 있으면 `X-Forwarded-For` / `X-Real-IP` 헤더를 레이트 리밋 키로 신뢰하지 않습니다.
+`internal/transport`는 `github.com/modelcontextprotocol/go-sdk`(`v1.8.0`)로 상태를 저장하지 않는 Streamable HTTP를 제공합니다. TCP나 별도의 `net.Listener`(`StartWithListener` / `ServeListener`)를 사용합니다. JSON-RPC 요청 본문은 `2 MiB`로 제한합니다. `--trust-proxy`를 켰을 때만 `X-Forwarded-For`와 `X-Real-IP`를 클라이언트별 요청 횟수 제한에 사용합니다.
 
 ### 1. Magic Link (`/m/<key>/mcp`)
 
@@ -46,7 +46,7 @@
 - 로컬 Hub는 `Authorization: Bearer <relayToken>`으로 `GET <basePath>/_relay/connect?profile=<name>`에 접속합니다.
 - 프로필마다 `gorilla/websocket` 바이너리 프레임 위의 `hashicorp/yamux` 세션을 유지하며(15초 keepalive, `1s..15s` 지수 백오프 재연결), Hub의 `transport.Server.ServeListener(session)`으로 직접 HTTP 요청을 전달합니다.
 - 오프라인 프로필 요청에는 `503 Service Unavailable`(`hub_offline`)과 `Retry-After: 5`를 반환합니다.
-- `relay.SanitizePath`로 모든 로그 경로에서 `/m/<secret>/`를 `/m/[REDACTED]/`로 마스킹합니다.
+- `relay.SanitizePath`는 릴레이 로그에 기록하는 경로에서 `/m/<secret>/`를 `/m/[REDACTED]/`로 바꿉니다.
 
 ---
 

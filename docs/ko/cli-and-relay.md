@@ -1,6 +1,6 @@
 # CLI 및 릴레이 레퍼런스
 
-v2 CLI 서브커맨드, `config.json` 기본값, 환경 변수와 `Dockerfile.relay`를 사용한 릴레이 서버 배포를 설명합니다.
+`webjjonku config`로 선택한 프로필의 설정을 바꿀 수 있습니다. 여기서는 `config.json` 기본값과 환경 변수, `Dockerfile.relay`를 사용한 배포 명령을 설명합니다.
 
 ---
 
@@ -19,9 +19,9 @@ v2 CLI 서브커맨드, `config.json` 기본값, 환경 변수와 `Dockerfile.re
 
 | 명령어 | 설명 |
 |--------|------|
-| `webjjonku up [dir]` | 지정한 디렉터리(기본값: 현재 디렉터리)와 현재 쉘 환경을 프로필 Hub에 어태치(Hub 미실행 시 자동 기동) |
+| `webjjonku up [dir]` | 지정한 디렉터리(기본값: 현재 디렉터리)와 연결 시점의 셸 환경을 Hub에 등록합니다. Hub가 꺼져 있으면 시작합니다 |
 | `webjjonku serve` | 포그라운드 상주형 프로필 Hub 실행 (`--root`로 초기 디렉터리 지정 가능) |
-| `webjjonku status` | 실행 중인 Hub 상태, 마운트 목록, Magic Link / MCP URL 출력 (오프라인 시 저장된 URL 표시) |
+| `webjjonku status` | 실행 중인 Hub의 마운트와 접속 주소를 표시합니다. 오프라인에서는 저장된 설정으로 주소를 계산하므로 시작할 때만 지정했거나 자동으로 할당된 포트는 알 수 없습니다 |
 | `webjjonku down` | 해당 프로필의 실행 중인 Hub를 정상 종료 |
 | `webjjonku rotate-link` | 자동 생성된 Magic Link 키(`wjm_`), Bearer 키(`wjb_`), OAuth 승인 키(`wjk_`) 교체. 이미 발급한 OAuth 토큰은 계속 유효 |
 | `webjjonku revoke` | 해당 프로필의 OAuth 액세스 토큰과 갱신 토큰을 모두 폐기. 키는 유지 |
@@ -41,15 +41,15 @@ v2 CLI 서브커맨드, `config.json` 기본값, 환경 변수와 `Dockerfile.re
 
 ### Hub 시작 플래그 (`up`, `serve`)
 
-`up`으로 이미 실행 중인 Hub에 연결해도 Hub가 다시 시작되거나 설정이 바뀌지 않습니다. 포트와 터널은 Hub를 시작할 때 지정하세요.
+포트와 터널은 Hub를 시작할 때 지정하세요. 새 백그라운드 Hub에는 `--read-only=false`처럼 명시한 값도 적용됩니다. `up`으로 실행 중인 Hub에 연결해도 기존 설정은 바뀌지 않습니다.
 
 - `--name <alias>` (`up` 전용): 디렉터리 짧은 별칭 (기본값: 폴더 이름).
 - `--foreground` (`up` 전용): 백그라운드 데몬을 띄우지 않고 현재 프로세스에서 Hub 직접 실행.
 - `--root <dir>` (`serve` 전용): 시작할 때 연결할 작업 디렉터리 지정. 여러 디렉터리를 연결하려면 반복해서 지정하세요.
 - `--verbose` (`-v`): 정상 처리된 도구 호출과 상태 확인 요청도 HTTP 접근 로그에 표시합니다.
 - `--port <int>`: 생략하면 저장된 포트(기본값 `3847`)를 사용합니다. `--port=0`을 지정하면 운영체제가 시작 시 빈 포트를 할당합니다. 실제 포트는 `webjjonku status`로 확인하세요. 설정 파일의 `port`에는 1부터 65535까지의 값만 저장할 수 있습니다.
-- `--base-path <path>`: 리버스 프록시 하위 경로 접두사 (예: `/jjonku`).
-- `--public-url <url>`: 외부 HTTPS 기본 URL (예: `https://my.domain/jjonku/work`).
+- `--base-path <path>`: 리버스 프록시 하위 경로 접두사 (예: `/jjonku`). 슬래시만 지정하면 접두사를 설정하지 않습니다. 이때 릴레이를 사용하면 릴레이 URL의 경로를 따릅니다.
+- `--public-url <url>`: 외부 HTTPS 기본 URL (예: `https://my.domain/jjonku/work`). 호스트만 지정하면 Hub에 설정된 경로를 사용합니다. 프로필 경로가 있으면 함께 붙습니다. URL에 별도 경로를 지정하면 그 경로를 우선합니다.
 - `--key <secret>`: Magic Link, Bearer 인증, OAuth 승인에 쓸 키 하나를 고정합니다(24바이트 이상).
 - `--tunnel <spec>`: `portal`, `portal=https://s-h.day`, `relay=https://relay.example.com/jjonku`, `off` 중 하나를 지정합니다. 릴레이 URL이 저장되어 있으면 `--tunnel relay`로 그 주소를 사용합니다. Portal에서는 Magic Link를 사용할 수 없습니다.
 - `--relay <url>`: 아웃바운드 릴레이 서버 URL (예: `https://relay.example.com/jjonku`).
@@ -134,7 +134,7 @@ Hub 실행 중 `config tunnel`이나 `config relay`로 설정을 바꿨다면 �
 
 ## `Dockerfile.relay`로 릴레이 컨테이너 배포
 
-전용 멀티스테이지 순수 Go 컨테이너 이미지(`gcr.io/distroless/static-debian12:nonroot`)를 빌드해 실행합니다.
+릴레이 이미지(`gcr.io/distroless/static-debian12:nonroot`)를 빌드해 실행합니다.
 
 ```bash
 docker build -f Dockerfile.relay -t webjjonku-relay:latest .

@@ -109,4 +109,10 @@ func (backend grepBackend) checkMountArtifacts(t *testing.T, eng *Engine, art *a
 	if res.FileCount != 4 || res.MatchCount != 4 || len(res.Files) != 4 {
 		t.Errorf("mixed identities: %+v", res)
 	}
+	for skip, want := range []string{"alpha/a.go", first.URI, second.URI, "beta/a.go"} {
+		page := backend.grep(t, eng, GrepRequest{Pattern: "hit", Path: paths, FilesOnly: true, Skip: skip, MaxResults: 1})
+		if len(page.Files) != 1 || page.Files[0].DisplayPath != want || page.MatchCount != 1 || page.Truncated != (skip < 3) {
+			t.Errorf("mixed page %d: got %+v, want only %s", skip, page, want)
+		}
+	}
 }

@@ -1,6 +1,6 @@
 # WebJjonku 시작 가이드
 
-**WebJjonku**(`gosuda.org/webjjonku`)는 순수 Go(`1.27.5`, `CGO_ENABLED=0`) 웹 MCP 서버입니다. Google Gemini Web, ChatGPT Web 및 HTTP MCP 클라이언트에 로컬 개발 디렉터리를 연결하며, 영구 URL, 프로필 격리, 디렉터리별 쉘 환경 캡처를 지원합니다.
+**WebJjonku**(`gosuda.org/webjjonku`)는 로컬 디렉터리를 Gemini Web, ChatGPT Web, HTTP MCP 클라이언트에 연결합니다. 프로필마다 Hub 하나를 실행하며, 각 디렉터리는 연결한 터미널의 셸 환경을 사용합니다.
 
 ---
 
@@ -24,7 +24,7 @@ CGO_ENABLED=0 go build -o webjjonku ./cmd/webjjonku
 
 ## 멀티 어태치 워크플로우 (`webjjonku up`)
 
-저장소마다 웹 MCP 커넥터를 새로 등록할 필요 없이, 프로필당 하나의 로컬 Hub가 실행되고 여러 터미널 탭에서 디렉터리를 붙였다 뗄 수 있습니다.
+MCP 클라이언트에는 Hub 주소를 한 번만 등록하세요. 아래 예시에서는 두 터미널에서 같은 프로필을 사용합니다.
 
 ```bash
 # 터미널 1
@@ -36,18 +36,18 @@ cd ~/projects/frontend
 webjjonku up
 ```
 
-동작 방식:
+두 터미널을 열어 둔 채 세 번째 터미널에서 `webjjonku status`를 실행해 연결된 디렉터리를 확인하세요.
 
 1. 해당 프로필의 Hub가 없으면 첫 번째 터미널에서 `webjjonku _hub`를 백그라운드로 실행합니다. macOS와 Linux에서는 `0600` Unix 소켓으로 `backend`를 연결합니다. Windows에서는 인증된 루프백 TCP를 사용합니다. macOS와 Linux에서도 소켓 경로가 너무 길거나 소켓을 열 수 없으면 루프백 TCP를 사용합니다.
-2. 각 터미널은 실행 시점의 쉘 환경(`direnv`, `mise`, `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, `AWS_PROFILE` 등)에서 서버가 내부용으로 지정한 변수(`WEBJJONKU_*`)만 제거한 뒤 Hub 메모리에 디렉터리별로 등록합니다.
-3. 두 번째 터미널은 이미 실행 중인 같은 Hub에 `frontend`를 추가 어태치합니다.
-4. 두 디렉터리 모두 Gemini/ChatGPT에 등록해 둔 **단일 Magic Link 또는 `/mcp` 주소**로 바로 접근할 수 있습니다. 터미널 1에서 `Ctrl-C`를 누르면 `backend`만 분리되고 `frontend`는 그대로 유지됩니다. 마지막 터미널까지 종료되면 5초 뒤 Hub도 자동으로 정리됩니다(`--keep-hub` 미지정 시).
+2. 각 터미널에서 `direnv`, `mise` 등 필요한 도구를 먼저 활성화하세요. Hub는 연결 시점의 셸 환경을 디렉터리별로 메모리에 보관합니다. `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, `AWS_PROFILE` 등은 그대로 전달되며, WebJjonku가 내부용으로 지정한 `WEBJJONKU_*` 변수만 제외됩니다. 도구가 다른 인증 정보를 사용할 수 있으니 주의하세요.
+3. 두 번째 터미널은 실행 중인 Hub에 `frontend`를 연결합니다. 이미 실행 중인 Hub의 시작 설정은 바뀌지 않습니다.
+4. 두 디렉터리에 같은 Magic Link 또는 `/mcp` 주소로 접근할 수 있습니다. 터미널 1에서 `Ctrl-C`를 누르면 `backend`만 분리되고 `frontend`는 그대로 유지됩니다. 마지막 터미널까지 종료되면 5초 뒤 Hub도 자동으로 정리됩니다(`--keep-hub` 미지정 시).
 
 ---
 
 ## 회사용 / 개인용 계정 분리 (프로필)
 
-프로필을 분리하면 URL 경로(`/<profile>/...`), 인증 키, 설정, 메모리, 감사 로그, Git 커밋 이메일 허용 목록이 격리됩니다.
+프로필마다 URL 경로(`/<profile>/...`), 인증 키, 설정, 메모리, 감사 로그, Git 커밋 이메일 허용 목록을 따로 관리합니다. 아래 표에서 처음으로 일치하는 항목이 프로필을 결정합니다.
 
 | 우선순위 | 지정 방식 | 예시 |
 |----------|-----------|------|
@@ -69,10 +69,10 @@ webjjonku --profile personal config allowed-emails "alice@gmail.com"
 
 ### 방법 A: Magic Link (기본, 로그인 불필요)
 
-1. 리버스 프록시 또는 내장 `webjjonku relay`로 HTTPS 주소를 연결합니다.
+1. 리버스 프록시 또는 내장 `webjjonku relay`로 HTTPS 주소를 연결합니다. Portal에서는 Magic Link를 사용할 수 없으므로 OAuth 또는 Bearer 인증을 선택하세요.
 2. `webjjonku up`이 출력한 **Magic Link** URL을 복사합니다(예: `https://my.domain/jjonku/work/m/wjm_.../mcp`).
 3. Google Gemini Web 또는 ChatGPT Web의 Custom MCP Connector 설정에 붙여넣고 인증 방식을 **No Auth**로 선택합니다.
-4. 키는 `<configDir>/auth.json`(`0600`)에 영구 저장되므로 재시작해도 주소가 바뀌지 않습니다. `--key`, `WEBJJONKU_KEY`, 또는 `webjjonku config set-key`로 고정 키(`24`바이트 이상)를 직접 지정할 수도 있습니다.
+4. WebJjonku는 키를 `<configDir>/auth.json`(`0600`)에 저장합니다. 키와 호스트, 포트, URL 경로가 그대로면 재시작해도 같은 링크를 쓸 수 있습니다. `--key`, `WEBJJONKU_KEY`, 또는 `webjjonku config set-key`로 고정 키(`24`바이트 이상)를 직접 지정할 수도 있습니다.
 
 ### 방법 B: 초경량 OAuth 2.1 (scrypt 없음)
 
@@ -114,4 +114,4 @@ WEBJJONKU_RELAY_TOKEN="replace-with-strong-secret" \
   webjjonku up --profile work --relay https://relay.example.com/jjonku
 ```
 
-하나의 릴레이 서버가 `work`, `personal`, `default` 여러 프로필의 Yamux-over-WebSocket 터널을 동시에 격리 라우팅합니다.
+릴레이 서버 하나로 `work`, `personal`, `default` 프로필을 함께 운영할 수 있습니다. 프로필마다 WebSocket을 통해 별도의 Yamux 세션을 사용합니다.

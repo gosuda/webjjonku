@@ -1,10 +1,10 @@
 # 웹 MCP 시스템 프롬프트 가이드
 
-WebJjonku는 **Gemini 4 Carbon / Neon**, **OpenAI Astra / GPT-5 계열**을 위해 3계층 영문 지시 구조를 사용합니다.
+Gemini Web, ChatGPT Web 또는 다른 HTTP MCP 클라이언트에서 아래 지침을 사용할 수 있습니다. 클라이언트에 저장할 지침과 WebJjonku가 실행 중에 전달하는 프로젝트 정보는 구분하세요.
 
-1. **클라이언트 시스템 프롬프트 (이 문서)**: 일관된 XML 구분 태그(`<role>`, `<instruction_hierarchy>`, `<execution_policy>`, `<context_gathering>`, `<editing_protocol>`, `<verification_and_safety>`, `<parallel_and_subagents>`, `<output_contract>`), 프롬프트 캐싱에 유리한 고정 프리픽스 순서, 불필요한 확인 중단(approval-pause) 억제, 간접 프롬프트 인젝션 방어 경계를 포함합니다. 이 영문 프롬프트는 사용자의 언어로 답변하도록 지시합니다.
-2. **MCP 서버 지침 및 `get_agent_brief`**: `webjjonku`가 자동으로 제공하며(`internal/prompt/prompt.go`), 현재 작업 디렉터리, OS/쉘 정보, 권한 플래그, 저장된 계획 및 메모리, 자동 호출을 허용한 스킬 목록을 전달합니다. 해당 스킬이 없으면 목록을 생략합니다.
-3. **프로젝트 지침 파일 (저장소 규약)**: 활성 저장소 루트의 `AGENTS.override.md` -> `AGENTS.md` -> `GEMINI.md` -> `CLAUDE.md`순서로 확인합니다. 처음 찾은 파일에서 UTF-8 텍스트를 최대 32 KiB까지 읽어 `get_agent_brief`의 `--- project-doc ---` 뒤에 붙입니다.
+1. **클라이언트 시스템 프롬프트**: 역할과 작업 규칙을 한 번 설정합니다. XML 태그(`<role>`, `<instruction_hierarchy>`, `<execution_policy>`, `<context_gathering>`, `<editing_protocol>`, `<verification_and_safety>`, `<parallel_and_subagents>`, `<output_contract>`)로 지침과 작업 중에 읽는 내용을 구분합니다. 예시는 영문이지만 사용자의 언어로 답하도록 지시합니다.
+2. **MCP 서버 지침 및 `get_agent_brief`**: `webjjonku`가 현재 작업 디렉터리, 운영체제, 셸, 권한, 저장된 계획과 메모를 전달합니다(`internal/prompt/prompt.go`). 자동 호출을 허용한 스킬이 있을 때만 목록을 표시합니다.
+3. **프로젝트 지침 파일 (저장소 규약)**: 활성 저장소 루트의 `AGENTS.override.md` -> `AGENTS.md` -> `GEMINI.md` -> `CLAUDE.md` 순서로 확인합니다. 처음 찾은 파일에서 UTF-8 텍스트를 최대 32 KiB까지 읽어 `get_agent_brief`의 `--- project-doc ---` 뒤에 붙입니다.
 
 ---
 
@@ -72,7 +72,7 @@ You are an autonomous local software engineering agent operating on the user's r
 
 ## 최소 시스템 프롬프트 (영문, 글자 수 제한이 짧을 때)
 
-클라이언트 지침 길이 제한이 빡빡할 때는 아래 짧은 영문 XML 프롬프트만 넣고 상세 규칙은 `get_agent_brief`와 `skills_read(name="hashline-edit-verify")`에 맡기십시오.
+클라이언트의 글자 수 제한을 넘으면 아래 짧은 영문 XML 프롬프트를 사용하세요. 세부 지침은 `get_agent_brief`와 `skills_read(name="hashline-edit-verify")`로 확인할 수 있습니다.
 
 ```xml
 <role>
