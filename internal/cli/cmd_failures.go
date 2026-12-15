@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -69,24 +70,23 @@ func newFailuresCmd(flags *cliFlags) *cobra.Command {
 				if scope == "" {
 					scope = "-"
 				}
-				fp := rec.Fingerprint
-				if len(fp) > 12 {
-					fp = fp[:12]
-				}
 				errLine := strings.ReplaceAll(rec.Error, "\n", " ")
-				if len(errLine) > 100 {
-					errLine = errLine[:97] + "..."
+				if len(errLine) > 100 && utf8.RuneCountInString(errLine) > 100 {
+					errLine = fmt.Sprintf("%.97s...", errLine)
 				}
-				fmt.Fprintf(w, "%s  %s  %-13s  %-14s  %s  %s\n",
-					rec.ID[:12],
+				if _, err := fmt.Fprintf(w, "%s  %s  %-13s  %-14s  %.12s  %s\n",
+					rec.ID,
 					rec.Time.Local().Format(time.RFC3339),
 					rec.Class,
 					scope,
-					fp,
+					rec.Fingerprint,
 					errLine,
-				)
+				); err != nil {
+					return err
+				}
 			}
-			return nil
+			_, err = fmt.Fprintln(w, "\nOpen a record: webjjonku failures <id> (use the full ID in the first column)")
+			return err
 		},
 	}
 

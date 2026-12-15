@@ -11,10 +11,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/hub"
 )
 
@@ -176,6 +178,27 @@ func TestDoctorHealthyAndDegraded(t *testing.T) {
 	}
 	if badReport["status"] != "degraded" || badReport["config_valid"] != false {
 		t.Fatalf("expected degraded status on invalid config, got %+v", badReport)
+	}
+}
+
+func TestFailuresListOpensTheDisplayedRecord(t *testing.T) {
+	dir := t.TempDir()
+	store, err := failure.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := store.Record(failure.Input{Class: failure.ClassRuntime, Error: strings.Repeat("界", 110) + " end of diagnostic"})
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--config-dir", dir, "--profile", "default", "failures"}
+	list, _, err := execCLI(t, args...)
+	if err != nil || !utf8.ValidString(list) || !strings.Contains(list, record.ID) {
+		t.Fatalf("expected the complete record ID and valid UTF-8, got %v: %s", err, list)
+	}
+	detail, _, err := execCLI(t, append(args, strings.Fields(list)[0])...)
+	if err != nil || !strings.Contains(detail, record.ID) || !strings.Contains(detail, "end of diagnostic") {
+		t.Fatalf("the listed ID must open the complete record, got %v: %s", err, detail)
 	}
 }
 
