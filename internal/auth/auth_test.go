@@ -102,6 +102,17 @@ func TestMagicLinkBearerStaticKeyPersistenceAndMasking(t *testing.T) {
 	}
 }
 
+func checkConsentRetry(t *testing.T, initial, retry string) {
+	t.Helper()
+	if strings.Contains(initial, `aria-invalid="true"`) {
+		t.Fatal("the approval key was marked invalid before any attempt")
+	}
+	if !strings.Contains(retry, `aria-invalid="true"`) || !strings.Contains(retry, `role="alert"`) ||
+		!strings.Contains(retry, "Invalid approval key.") || !strings.Contains(retry, "webjjonku up") {
+		t.Fatal("the rejected key needs an accessible error and a way to find the correct key")
+	}
+}
+
 func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 	t.Parallel()
 	cfgDir := t.TempDir()
@@ -191,14 +202,7 @@ func TestLightweightOAuthFlowGeminiAndChatGPTNoScrypt(t *testing.T) {
 		t.Fatalf("403 consent CSP must omit form-action: %q", badCSP)
 	}
 
-	if strings.Contains(recGet.Body.String(), `aria-invalid="true"`) {
-		t.Fatal("the approval key was marked invalid before any attempt")
-	}
-	retry := recBadPost.Body.String()
-	if !strings.Contains(retry, `aria-invalid="true"`) || !strings.Contains(retry, `role="alert"`) ||
-		!strings.Contains(retry, "Invalid approval key.") || !strings.Contains(retry, "webjjonku up") {
-		t.Fatal("the rejected key needs an accessible error and a way to find the correct key")
-	}
+	checkConsentRetry(t, recGet.Body.String(), recBadPost.Body.String())
 
 	// Correct approval key -> 302 with code
 	okForm := url.Values{"csrf_token": {m[1]}, "action": {"approve"}, "approval_key": {eng.ApproveKey()}}

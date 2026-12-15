@@ -874,7 +874,17 @@ func renderConsentHTML(w http.ResponseWriter, status int, profile, clientLabel, 
 	if errMsg != "" {
 		errBlock = `<p class="err" role="alert">` + html.EscapeString(errMsg) + ` Check the profile and try again.</p>`
 	}
-	page := fmt.Sprintf(`<!doctype html>
+	_, _ = fmt.Fprintf(w, consentPageHTML,
+		html.EscapeString(clientLabel),
+		html.EscapeString(profile),
+		html.EscapeString(actionPath),
+		html.EscapeString(csrfToken),
+		errBlock,
+		errMsg != "",
+	)
+}
+
+const consentPageHTML = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -928,16 +938,7 @@ button{flex:1 1 6rem;cursor:pointer;font-weight:600}
 </form>
 </main>
 </body>
-</html>`,
-		html.EscapeString(clientLabel),
-		html.EscapeString(profile),
-		html.EscapeString(actionPath),
-		html.EscapeString(csrfToken),
-		errBlock,
-		errMsg != "",
-	)
-	_, _ = w.Write([]byte(page))
-}
+</html>`
 
 func writeOAuthJSON(w http.ResponseWriter, status int, v any) {
 	data, err := json.Marshal(v)
