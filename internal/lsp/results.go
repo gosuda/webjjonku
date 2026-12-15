@@ -12,58 +12,59 @@ func decodeLocations(raw json.RawMessage, root string) []FileLocation {
 	if trimmed == "" || trimmed == "null" {
 		return nil
 	}
-
+	if !strings.HasPrefix(trimmed, "[") {
+		var single wireLocation
+		if err := json.Unmarshal(raw, &single); err != nil {
+			return nil
+		}
+		return appendLocation(nil, root, single.URI, single.Range)
+	}
+	if links := decodeLocationLinks(raw, root); len(links) != 0 {
+		return links
+	}
+	var locs []wireLocation
+	if err := json.Unmarshal(raw, &locs); err != nil {
+		return nil
+	}
 	var out []FileLocation
-	appendLoc := func(uri string, r Range) {
-		if uri == "" {
-			return
-		}
-		p, err := URIToPath(uri)
-		if err != nil {
-			p = uri
-		}
-		out = append(out, FileLocation{
-			FilePath:  p,
-			RelPath:   relativeDisplayPath(root, p),
-			Line:      r.Start.Line + 1,
-			Column:    r.Start.Character + 1,
-			EndLine:   r.End.Line + 1,
-			EndColumn: r.End.Character + 1,
-		})
-	}
-
-	if strings.HasPrefix(trimmed, "[") {
-		var links []wireLocationLink
-		if err := json.Unmarshal(raw, &links); err == nil {
-			hasLink := false
-			for _, link := range links {
-				if link.TargetURI != "" {
-					hasLink = true
-					r := link.TargetSelectionRange
-					if r.Start == (Position{}) && r.End == (Position{}) {
-						r = link.TargetRange
-					}
-					appendLoc(link.TargetURI, r)
-				}
-			}
-			if hasLink {
-				return out
-			}
-		}
-		var locs []wireLocation
-		if err := json.Unmarshal(raw, &locs); err == nil {
-			for _, loc := range locs {
-				appendLoc(loc.URI, loc.Range)
-			}
-		}
-		return out
-	}
-
-	var single wireLocation
-	if err := json.Unmarshal(raw, &single); err == nil && single.URI != "" {
-		appendLoc(single.URI, single.Range)
+	for _, loc := range locs {
+		out = appendLocation(out, root, loc.URI, loc.Range)
 	}
 	return out
+}
+
+func decodeLocationLinks(raw json.RawMessage, root string) []FileLocation {
+	var links []wireLocationLink
+	if err := json.Unmarshal(raw, &links); err != nil {
+		return nil
+	}
+	var out []FileLocation
+	for _, link := range links {
+		r := link.TargetSelectionRange
+		if r == (Range{}) {
+			r = link.TargetRange
+		}
+		out = appendLocation(out, root, link.TargetURI, r)
+	}
+	return out
+}
+
+func appendLocation(out []FileLocation, root, uri string, r Range) []FileLocation {
+	if uri == "" {
+		return out
+	}
+	p, err := URIToPath(uri)
+	if err != nil {
+		p = uri
+	}
+	return append(out, FileLocation{
+		FilePath:  p,
+		RelPath:   relativeDisplayPath(root, p),
+		Line:      r.Start.Line + 1,
+		Column:    r.Start.Character + 1,
+		EndLine:   r.End.Line + 1,
+		EndColumn: r.End.Character + 1,
+	})
 }
 
 func decodeHover(raw json.RawMessage) string {
