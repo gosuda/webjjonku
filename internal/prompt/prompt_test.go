@@ -50,15 +50,36 @@ func TestInitializeInstructions(t *testing.T) {
 func TestLoadProjectDocPrecedenceConfinementAndUTF8Truncation(t *testing.T) {
 	t.Parallel()
 
-	// 1. Ancestor directory MUST NOT be scanned.
+	checkDocConfinement(t)
+	checkDocFallback(t)
+	checkDocSymlink(t)
+	checkDocTruncation(t)
+	checkDocExactSize(t)
+}
+
+func writeDocFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func loadDocWant(t *testing.T, dir, name, content string) {
+	t.Helper()
+	got, err := LoadProjectDoc(dir)
+	if err != nil || !got.Found || got.Filename != name || got.Content != content {
+		t.Fatalf("LoadProjectDoc(%s) = (%+v, %v), want %s=%q", dir, got, err, name, content)
+	}
+}
+
+func checkDocConfinement(t *testing.T) {
+	t.Helper()
 	parent := t.TempDir()
 	child := filepath.Join(parent, "subproject")
 	if err := os.MkdirAll(child, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(parent, "AGENTS.md"), []byte("PARENT_SECRET_RULES"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeDocFile(t, parent, "AGENTS.md", "PARENT_SECRET_RULES")
 	doc, err := LoadProjectDoc(child)
 	if err != nil {
 		t.Fatalf("LoadProjectDoc(child): %v", err)
@@ -66,80 +87,57 @@ func TestLoadProjectDocPrecedenceConfinementAndUTF8Truncation(t *testing.T) {
 	if doc.Found {
 		t.Fatalf("LoadProjectDoc walked above workspaceRoot and loaded %q", doc.Filename)
 	}
+}
 
-	// 2. Strict fallback order and directory skipping.
+func checkDocFallback(t *testing.T) {
+	t.Helper()
 	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "CLAUDE.md"), []byte("from-claude"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err := LoadProjectDoc(ws)
-	if err != nil || !got.Found || got.Filename != "CLAUDE.md" || got.Content != "from-claude" {
-		t.Fatalf("CLAUDE fallback = (%+v, %v)", got, err)
-	}
-
-	if err := os.WriteFile(filepath.Join(ws, "GEMINI.md"), []byte("from-gemini"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err = LoadProjectDoc(ws)
-	if err != nil || !got.Found || got.Filename != "GEMINI.md" || got.Content != "from-gemini" {
-		t.Fatalf("GEMINI fallback = (%+v, %v)", got, err)
-	}
-
-	if err := os.WriteFile(filepath.Join(ws, "AGENTS.md"), []byte("from-agents"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err = LoadProjectDoc(ws)
-	if err != nil || !got.Found || got.Filename != "AGENTS.md" || got.Content != "from-agents" {
-		t.Fatalf("AGENTS fallback = (%+v, %v)", got, err)
-	}
-
-	// Directory named AGENTS.override.md must be skipped in favor of regular file AGENTS.md.
+	writeDocFile(t, ws, "CLAUDE.md", "from-claude")
+	loadDocWant(t, ws, "CLAUDE.md", "from-claude")
+	writeDocFile(t, ws, "GEMINI.md", "from-gemini")
+	loadDocWant(t, ws, "GEMINI.md", "from-gemini")
+	writeDocFile(t, ws, "AGENTS.md", "from-agents")
+	loadDocWant(t, ws, "AGENTS.md", "from-agents")
 	if err := os.Mkdir(filepath.Join(ws, "AGENTS.override.md"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err = LoadProjectDoc(ws)
-	if err != nil || !got.Found || got.Filename != "AGENTS.md" {
-		t.Fatalf("directory AGENTS.override.md should be skipped, got (%+v, %v)", got, err)
-	}
+	loadDocWant(t, ws, "AGENTS.md", "from-agents")
 	if err := os.Remove(filepath.Join(ws, "AGENTS.override.md")); err != nil {
 		t.Fatal(err)
 	}
+	writeDocFile(t, ws, "AGENTS.override.md", "from-override")
+	loadDocWant(t, ws, "AGENTS.override.md", "from-override")
+}
 
-	if err := os.WriteFile(filepath.Join(ws, "AGENTS.override.md"), []byte("from-override"), 0o600); err != nil {
+func checkDocSymlink(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	symWS := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("OUTSIDE_SECRET"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err = LoadProjectDoc(ws)
-	if err != nil || !got.Found || got.Filename != "AGENTS.override.md" || got.Content != "from-override" {
-		t.Fatalf("AGENTS.override fallback = (%+v, %v)", got, err)
+	if err := os.Symlink(outside, filepath.Join(symWS, "AGENTS.override.md")); err != nil {
+		t.Fatal(err)
 	}
-
-	// 3. Escaping symlink MUST be rejected.
-	if runtime.GOOS != "windows" {
-		symWS := t.TempDir()
-		outside := filepath.Join(t.TempDir(), "outside.md")
-		if err := os.WriteFile(outside, []byte("OUTSIDE_SECRET"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(outside, filepath.Join(symWS, "AGENTS.override.md")); err != nil {
-			t.Fatal(err)
-		}
-		got, err = LoadProjectDoc(symWS)
-		if err != nil {
-			t.Fatalf("LoadProjectDoc(symWS): %v", err)
-		}
-		if got.Found || strings.Contains(got.Content, "OUTSIDE_SECRET") {
-			t.Fatalf("escaping symlink must not be loaded: %+v", got)
-		}
+	got, err := LoadProjectDoc(symWS)
+	if err != nil {
+		t.Fatalf("LoadProjectDoc(symWS): %v", err)
 	}
+	if got.Found || strings.Contains(got.Content, "OUTSIDE_SECRET") {
+		t.Fatalf("escaping symlink must not be loaded: %+v", got)
+	}
+}
 
-	// 4. UTF-8 rune-safe truncation at ProjectDocMaxBytes (32,768).
-	// Use 3-byte Hangul rune "한" repeated so 32,768 lands mid-rune (32768 % 3 == 2).
+func checkDocTruncation(t *testing.T) {
+	t.Helper()
 	truncWS := t.TempDir()
-	payload := strings.Repeat("한", 12000) // 36,000 bytes
-	if err := os.WriteFile(filepath.Join(truncWS, "AGENTS.md"), []byte(payload), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err = LoadProjectDoc(truncWS)
+	// Use 3-byte Hangul rune "한" repeated so 32,768 lands mid-rune (32768 % 3 == 2).
+	payload := strings.Repeat("한", 12000)
+	writeDocFile(t, truncWS, "AGENTS.md", payload)
+	got, err := LoadProjectDoc(truncWS)
 	if err != nil {
 		t.Fatalf("LoadProjectDoc(truncWS): %v", err)
 	}
@@ -158,14 +156,14 @@ func TestLoadProjectDocPrecedenceConfinementAndUTF8Truncation(t *testing.T) {
 	if !utf8.ValidString(got.Content) {
 		t.Error("truncated Content split a multi-byte UTF-8 rune")
 	}
+}
 
-	// 5. Exact 32,768-byte ASCII payload is NOT truncated.
+func checkDocExactSize(t *testing.T) {
+	t.Helper()
 	exactWS := t.TempDir()
 	exact := strings.Repeat("x", ProjectDocMaxBytes)
-	if err := os.WriteFile(filepath.Join(exactWS, "AGENTS.md"), []byte(exact), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err = LoadProjectDoc(exactWS)
+	writeDocFile(t, exactWS, "AGENTS.md", exact)
+	got, err := LoadProjectDoc(exactWS)
 	if err != nil || !got.Found || got.Truncated || len(got.Content) != ProjectDocMaxBytes {
 		t.Fatalf("exact 32KiB boundary = (%+v, %v)", got, err)
 	}
@@ -178,7 +176,15 @@ func TestLoadProjectDocPrecedenceConfinementAndUTF8Truncation(t *testing.T) {
 func TestBuildAgentBriefLayers(t *testing.T) {
 	t.Parallel()
 
-	// Minimal brief: optional layers omitted.
+	checkMinimalBrief(t)
+	full := makeFullBrief()
+	checkFullContent(t, full)
+	checkBriefOrder(t, full)
+	checkCatalogBridge(t)
+}
+
+func checkMinimalBrief(t *testing.T) {
+	t.Helper()
 	minimal := BuildAgentBrief(BriefInput{
 		Environment: EnvironmentInfo{
 			ActiveCWD:  "/work/app",
@@ -204,9 +210,10 @@ func TestBuildAgentBriefLayers(t *testing.T) {
 	if strings.Contains(minimal, "\u2014") {
 		t.Error("minimal brief contains forbidden em-dash")
 	}
+}
 
-	// Full brief with ForceReadOnlyAnnotations=true and all 5 layers populated.
-	full := BuildAgentBrief(BriefInput{
+func makeFullBrief() string {
+	return BuildAgentBrief(BriefInput{
 		ForceReadOnlyAnnotations: true,
 		Environment: EnvironmentInfo{
 			ChatID:             "c_0123456789ab",
@@ -247,7 +254,10 @@ func TestBuildAgentBriefLayers(t *testing.T) {
 			OriginalBytes: 25,
 		},
 	})
+}
 
+func checkFullContent(t *testing.T, full string) {
+	t.Helper()
 	if strings.Contains(full, "\u2014") {
 		t.Error("full brief contains forbidden em-dash")
 	}
@@ -265,8 +275,10 @@ func TestBuildAgentBriefLayers(t *testing.T) {
 			t.Errorf("full brief missing %q", want)
 		}
 	}
+}
 
-	// Verify layer ordering: Discipline -> Environment -> Saved State -> Skills -> project-doc.
+func checkBriefOrder(t *testing.T, full string) {
+	t.Helper()
 	idxEnv := strings.Index(full, "## Environment")
 	idxSaved := strings.Index(full, "## Saved State")
 	idxSkills := strings.Index(full, "## Skills")
@@ -274,15 +286,15 @@ func TestBuildAgentBriefLayers(t *testing.T) {
 	if !(idxEnv > 0 && idxSaved > idxEnv && idxSkills > idxSaved && idxDoc > idxSkills) {
 		t.Errorf("layer ordering wrong: env=%d saved=%d skills=%d doc=%d", idxEnv, idxSaved, idxSkills, idxDoc)
 	}
-
-	// Verify alphabetical sorting of Saved State notes.
 	idxAlpha := strings.Index(full, "- alpha: first note")
 	idxZebra := strings.Index(full, "- zebra: last note")
 	if idxAlpha < 0 || idxZebra < 0 || idxAlpha >= idxZebra {
 		t.Errorf("notes not sorted alphabetically: alpha=%d zebra=%d", idxAlpha, idxZebra)
 	}
+}
 
-	// Verify SkillEntriesFromCatalog bridges *skills.Catalog cleanly.
+func checkCatalogBridge(t *testing.T) {
+	t.Helper()
 	cat, err := skills.Discover(skills.DiscoverOptions{
 		WorkspaceRoot: t.TempDir(),
 		ConfigDir:     t.TempDir(),
