@@ -363,3 +363,47 @@ func TestChatExpiryCannotDeleteALockedSelection(t *testing.T) {
 		t.Errorf("unlocked stale record after prune: err = %v, want %v", err, os.ErrNotExist)
 	}
 }
+
+func TestRejectedSessionPublicationLeavesNoStagedRecord(t *testing.T) {
+	t.Parallel()
+	const chat = "c_000000000129"
+	dir := t.TempDir()
+	roots := []string{t.TempDir(), t.TempDir()}
+	for i, root := range roots {
+		resolved, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots[i] = resolved
+	}
+	store := NewSessionStore(dir, nil, nil)
+	saveChatSelection(t, store, chat, roots[1])
+	chatDir := filepath.Join(dir, "chats")
+	names := func() []string {
+		t.Helper()
+		entries, err := os.ReadDir(chatDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, f := range entries {
+			names = append(names, f.Name())
+		}
+		return names
+	}
+	before := names()
+	rejected := errors.New("selection cancelled before commit")
+	err := store.SaveActiveRoot(t.Context(), chat, roots[0], func(commit func() error) error {
+		if commit == nil {
+			t.Fatal("publication did not stage an on-disk change")
+		}
+		return rejected
+	})
+	if !errors.Is(err, rejected) {
+		t.Fatalf("rejected publication: got %v, want %v", err, rejected)
+	}
+	if !slices.Equal(names(), before) {
+		t.Errorf("rejected publication changed chat directory: got %v, want %v", names(), before)
+	}
+	assertReopenedChatRoot(t, dir, chat, roots, roots[1])
+}
