@@ -220,6 +220,104 @@ func TestSafeGitBlocksHooksAndExternalDiff(t *testing.T) {
 	}
 }
 
+func checkStatusFilters(t *testing.T, repo string) {
+	t.Helper()
+	ctx := context.Background()
+	stAll, err := Status(ctx, repo, "")
+	if err != nil {
+		t.Fatalf("Status unfiltered: %v", err)
+	}
+	if !strings.Contains(stAll, "README.md") || !strings.Contains(stAll, "-weird.txt") {
+		t.Fatalf("unexpected unfiltered status:\n%s", stAll)
+	}
+	stWeird, err := Status(ctx, repo, "-weird.txt")
+	if err != nil {
+		t.Fatalf("Status on flag-like file: %v", err)
+	}
+	if !strings.Contains(stWeird, "-weird.txt") || strings.Contains(stWeird, "README.md") {
+		t.Fatalf("filtered status did not isolate -weird.txt:\n%s", stWeird)
+	}
+}
+
+func checkPathEscapes(t *testing.T, repo string) {
+	t.Helper()
+	ctx := context.Background()
+	outsideFile := filepath.Join(t.TempDir(), "outside.txt")
+	writeFile(t, outsideFile, "secret\n")
+	for _, badPath := range []string{"../outside", "sub/../../outside", outsideFile, "bad\x00name"} {
+		if _, err := Status(ctx, repo, badPath); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("Status(%q) err = %v, want ErrInvalidPath", badPath, err)
+		}
+		if _, err := Log(ctx, repo, 5, true, badPath); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("Log(%q) err = %v, want ErrInvalidPath", badPath, err)
+		}
+	}
+}
+
+func checkCommitGuards(t *testing.T, repo string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := Commit(ctx, repo, CommitRequest{Message: "   ", StageAll: true}); !errors.Is(err, ErrEmptyCommitMessage) {
+		t.Fatalf("Commit empty msg err = %v, want ErrEmptyCommitMessage", err)
+	}
+	if _, err := Commit(ctx, repo, CommitRequest{Message: "should fail", Paths: []string{"README.md", "../outside"}}); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("Commit escape path err = %v, want ErrInvalidPath", err)
+	}
+	staged := runRawGit(t, repo, "diff", "--cached", "--name-only")
+	if staged != "" {
+		t.Fatalf("failed Commit leaked staged files into index: %q", staged)
+	}
+}
+
+func checkCommitFlagLike(t *testing.T, repo string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := Commit(ctx, repo, CommitRequest{Message: "- add flag-like file", Paths: []string{"-weird.txt"}}); err != nil {
+		t.Fatalf("Commit -weird.txt failed: %v", err)
+	}
+	committedFiles := runRawGit(t, repo, "show", "--name-only", "--pretty=format:", "HEAD")
+	if strings.TrimSpace(committedFiles) != "-weird.txt" {
+		t.Fatalf("committed files = %q, want -weird.txt", committedFiles)
+	}
+	headMsg := runRawGit(t, repo, "log", "-1", "--pretty=format:%s")
+	if headMsg != "- add flag-like file" {
+		t.Fatalf("HEAD message = %q, want %q", headMsg, "- add flag-like file")
+	}
+}
+
+func checkLogCounts(t *testing.T, repo string) {
+	t.Helper()
+	ctx := context.Background()
+	logDefault, err := Log(ctx, repo, 0, true, "")
+	if err != nil {
+		t.Fatalf("Log default count: %v", err)
+	}
+	if lines := strings.Split(strings.TrimSpace(logDefault), "\n"); len(lines) != 10 {
+		t.Fatalf("Log(count=0) returned %d lines, want 10", len(lines))
+	}
+	logMax, err := Log(ctx, repo, 200, true, "")
+	if err != nil {
+		t.Fatalf("Log max clamp: %v", err)
+	}
+	if lines := strings.Split(strings.TrimSpace(logMax), "\n"); len(lines) != 50 {
+		t.Fatalf("Log(count=200) returned %d lines, want 50", len(lines))
+	}
+	logWeird, err := Log(ctx, repo, 10, true, "-weird.txt")
+	if err != nil {
+		t.Fatalf("Log(-weird.txt): %v", err)
+	}
+	if lines := strings.Split(strings.TrimSpace(logWeird), "\n"); len(lines) != 1 || !strings.Contains(lines[0], "- add flag-like file") {
+		t.Fatalf("Log(-weird.txt) unexpected:\n%s", logWeird)
+	}
+	logFull, err := Log(ctx, repo, 1, false, "")
+	if err != nil {
+		t.Fatalf("Log(oneline=false): %v", err)
+	}
+	if !strings.Contains(logFull, "Author:") || !strings.Contains(logFull, "commit ") {
+		t.Fatalf("Log(oneline=false) missing full format:\n%s", logFull)
+	}
+}
+
 func TestStatusLogCommitAndPathSafety(t *testing.T) {
 	t.Parallel()
 	// Property: Status/Log/Commit honor path filters, count bounds [1,50], flag-like filenames,
@@ -232,158 +330,56 @@ func TestStatusLogCommitAndPathSafety(t *testing.T) {
 	writeFile(t, filepath.Join(repo, "-weird.txt"), "flag-like filename\n")
 	writeFile(t, filepath.Join(repo, "sub", "nested.txt"), "nested\n")
 
-	// Status unfiltered and filtered.
-	stAll, err := Status(ctx, repo, "")
-	if err != nil {
-		t.Fatalf("Status unfiltered: %v", err)
-	}
-	if !strings.Contains(stAll, "README.md") || !strings.Contains(stAll, "-weird.txt") {
-		t.Fatalf("unexpected unfiltered status:\n%s", stAll)
-	}
-
-	stWeird, err := Status(ctx, repo, "-weird.txt")
-	if err != nil {
-		t.Fatalf("Status on flag-like file: %v", err)
-	}
-	if !strings.Contains(stWeird, "-weird.txt") || strings.Contains(stWeird, "README.md") {
-		t.Fatalf("filtered status did not isolate -weird.txt:\n%s", stWeird)
-	}
-
-	// Path escape attacks on Status and Log.
-	outsideFile := filepath.Join(t.TempDir(), "outside.txt")
-	writeFile(t, outsideFile, "secret\n")
-	for _, badPath := range []string{"../outside", "sub/../../outside", outsideFile, "bad\x00name"} {
-		if _, err := Status(ctx, repo, badPath); !errors.Is(err, ErrInvalidPath) {
-			t.Fatalf("Status(%q) err = %v, want ErrInvalidPath", badPath, err)
-		}
-		if _, err := Log(ctx, repo, 5, true, badPath); !errors.Is(err, ErrInvalidPath) {
-			t.Fatalf("Log(%q) err = %v, want ErrInvalidPath", badPath, err)
-		}
-	}
-
-	if _, err := Commit(ctx, repo, CommitRequest{Message: "   ", StageAll: true}); !errors.Is(err, ErrEmptyCommitMessage) {
-		t.Fatalf("Commit empty msg err = %v, want ErrEmptyCommitMessage", err)
-	}
-
-	// Commit rejects escape path atomically before staging earlier valid paths.
-	if _, err := Commit(ctx, repo, CommitRequest{
-		Message: "should fail",
-		Paths:   []string{"README.md", "../outside"},
-	}); !errors.Is(err, ErrInvalidPath) {
-		t.Fatalf("Commit escape path err = %v, want ErrInvalidPath", err)
-	}
-	staged := runRawGit(t, repo, "diff", "--cached", "--name-only")
-	if staged != "" {
-		t.Fatalf("failed Commit leaked staged files into index: %q", staged)
-	}
-
-	// Commit flag-like filename with message starting with '-'.
-	if _, err := Commit(ctx, repo, CommitRequest{
-		Message: "- add flag-like file",
-		Paths:   []string{"-weird.txt"},
-	}); err != nil {
-		t.Fatalf("Commit -weird.txt failed: %v", err)
-	}
-	committedFiles := runRawGit(t, repo, "show", "--name-only", "--pretty=format:", "HEAD")
-	if strings.TrimSpace(committedFiles) != "-weird.txt" {
-		t.Fatalf("committed files = %q, want -weird.txt", committedFiles)
-	}
-	headMsg := runRawGit(t, repo, "log", "-1", "--pretty=format:%s")
-	if headMsg != "- add flag-like file" {
-		t.Fatalf("HEAD message = %q, want %q", headMsg, "- add flag-like file")
-	}
-
-	// Commit remaining files via StageAll and create enough commits to test Log clamping.
-	if _, err := Commit(ctx, repo, CommitRequest{
-		Message:  "stage all",
-		StageAll: true,
-	}); err != nil {
+	checkStatusFilters(t, repo)
+	checkPathEscapes(t, repo)
+	checkCommitGuards(t, repo)
+	checkCommitFlagLike(t, repo)
+	if _, err := Commit(ctx, repo, CommitRequest{Message: "stage all", StageAll: true}); err != nil {
 		t.Fatalf("Commit StageAll failed: %v", err)
 	}
-
 	for i := range 55 {
 		writeFile(t, filepath.Join(repo, "counter.txt"), fmt.Sprintf("n=%d\n", i))
 		runRawGit(t, repo, "add", "counter.txt")
 		runRawGit(t, repo, "commit", "-m", fmt.Sprintf("commit-%02d", i))
 	}
-
-	// count <= 0 defaults to 10.
-	logDefault, err := Log(ctx, repo, 0, true, "")
-	if err != nil {
-		t.Fatalf("Log default count: %v", err)
-	}
-	if lines := strings.Split(strings.TrimSpace(logDefault), "\n"); len(lines) != 10 {
-		t.Fatalf("Log(count=0) returned %d lines, want 10", len(lines))
-	}
-
-	// count > 50 clamps to 50.
-	logMax, err := Log(ctx, repo, 200, true, "")
-	if err != nil {
-		t.Fatalf("Log max clamp: %v", err)
-	}
-	if lines := strings.Split(strings.TrimSpace(logMax), "\n"); len(lines) != 50 {
-		t.Fatalf("Log(count=200) returned %d lines, want 50", len(lines))
-	}
-
-	// Log with pathFilter isolates -weird.txt.
-	logWeird, err := Log(ctx, repo, 10, true, "-weird.txt")
-	if err != nil {
-		t.Fatalf("Log(-weird.txt): %v", err)
-	}
-	if lines := strings.Split(strings.TrimSpace(logWeird), "\n"); len(lines) != 1 || !strings.Contains(lines[0], "- add flag-like file") {
-		t.Fatalf("Log(-weird.txt) unexpected:\n%s", logWeird)
-	}
-
-	// Log non-oneline contains full commit header.
-	logFull, err := Log(ctx, repo, 1, false, "")
-	if err != nil {
-		t.Fatalf("Log(oneline=false): %v", err)
-	}
-	if !strings.Contains(logFull, "Author:") || !strings.Contains(logFull, "commit ") {
-		t.Fatalf("Log(oneline=false) missing full format:\n%s", logFull)
-	}
+	checkLogCounts(t, repo)
 }
 
-func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
-	t.Parallel()
-	// Property: Synthetic snapshots never mutate .git/index or .git/objects, include untracked files,
-	// accurately track project_open/last_diff/git_head checkpoints with advance=true/false,
-	// and spill oversized patches losslessly to artifact://N.
-	// Fault detected: Real repo index/object pollution, ignored untracked files, broken advance=false,
-	// or unspilled oversized patch.
-	repo := initTestRepo(t)
-	ctx := context.Background()
+type checkpointFixture struct {
+	repo          string
+	cm            *CheckpointManager
+	store         *artifact.Store
+	indexBefore   []byte
+	objectsBefore map[string][]byte
+}
 
+func setupCheckpointFixture(t *testing.T) checkpointFixture {
+	t.Helper()
+	ctx := context.Background()
+	repo := initTestRepo(t)
 	writeFile(t, filepath.Join(repo, "tracked.txt"), "line1\nline2\n")
 	runRawGit(t, repo, "add", "tracked.txt")
 	runRawGit(t, repo, "commit", "-m", "base")
-
-	// Dirty the tree BEFORE opening project to verify project_open vs git_head separation.
 	writeFile(t, filepath.Join(repo, "pre_dirty.txt"), "user dirty file\n")
-
-	// Capture exact pre-snapshot state of .git/index and .git/objects.
 	indexBefore, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
 	if err != nil {
 		t.Fatalf("read .git/index: %v", err)
 	}
 	objectsBefore := snapshotDirTree(t, filepath.Join(repo, ".git", "objects"))
-
-	artStore := artifact.NewStore(t.TempDir())
-	cm := NewCheckpointManager(artStore)
-
+	store := artifact.NewStore(t.TempDir())
+	cm := NewCheckpointManager(store)
 	if err := cm.EnsureProjectOpen(ctx, repo); err != nil {
 		t.Fatalf("EnsureProjectOpen: %v", err)
 	}
-
-	// Agent makes tracked modification + untracked file.
 	writeFile(t, filepath.Join(repo, "tracked.txt"), "line1\nline2-edited\n")
 	writeFile(t, filepath.Join(repo, "untracked_new.txt"), "brand new untracked\n")
+	return checkpointFixture{repo: repo, cm: cm, store: store, indexBefore: indexBefore, objectsBefore: objectsBefore}
+}
 
-	// 1. ShowDiff(since=last_diff, advance=false) sees both changes and does NOT advance.
-	d1, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
-		Since:   SinceLastDiff,
-		Advance: new(false),
-	})
+func checkLastDiffAdvance(t *testing.T, f checkpointFixture) {
+	t.Helper()
+	ctx := context.Background()
+	d1, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Since: SinceLastDiff, Advance: new(false)})
 	if err != nil {
 		t.Fatalf("ShowDiff d1: %v", err)
 	}
@@ -396,97 +392,75 @@ func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
 	if strings.Contains(d1.Text, "pre_dirty.txt") {
 		t.Fatalf("d1 should not include pre-existing dirty file from before project_open:\n%s", d1.Text)
 	}
-
-	// 2. Repeating with advance=true still sees the exact same changes, then advances.
-	d2, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
-		Since:   SinceLastDiff,
-		Advance: new(true),
-	})
+	d2, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Since: SinceLastDiff, Advance: new(true)})
 	if err != nil {
 		t.Fatalf("ShowDiff d2: %v", err)
 	}
 	if !d2.HasChanges || !d2.Advanced || !strings.Contains(d2.Text, "brand new untracked") {
 		t.Fatalf("d2 unexpected: HasChanges=%v Advanced=%v text:\n%s", d2.HasChanges, d2.Advanced, d2.Text)
 	}
-
-	// 3. Immediately calling since=last_diff again reports no changes.
-	d3, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{Since: SinceLastDiff})
+	d3, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Since: SinceLastDiff})
 	if err != nil {
 		t.Fatalf("ShowDiff d3: %v", err)
 	}
 	if d3.HasChanges {
 		t.Fatalf("d3 expected no changes after advance, got:\n%s", d3.Text)
 	}
+}
 
-	// 4. since=project_open still shows agent edits (tracked + untracked_new), NOT pre_dirty.
-	dOpen, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
-		Since:   SinceProjectOpen,
-		Advance: new(false),
-	})
+func checkOpenHeadDiffs(t *testing.T, f checkpointFixture) {
+	t.Helper()
+	ctx := context.Background()
+	dOpen, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Since: SinceProjectOpen, Advance: new(false)})
 	if err != nil {
 		t.Fatalf("ShowDiff project_open: %v", err)
 	}
 	if !dOpen.HasChanges || !strings.Contains(dOpen.Text, "untracked_new.txt") || strings.Contains(dOpen.Text, "pre_dirty.txt") {
 		t.Fatalf("project_open diff mismatch:\n%s", dOpen.Text)
 	}
-
-	// 5. since=git_head shows BOTH pre_dirty.txt and agent edits.
-	dHead, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
-		Since:   SinceGitHead,
-		Advance: new(false),
-	})
+	dHead, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Since: SinceGitHead, Advance: new(false)})
 	if err != nil {
 		t.Fatalf("ShowDiff git_head: %v", err)
 	}
 	if !strings.Contains(dHead.Text, "pre_dirty.txt") || !strings.Contains(dHead.Text, "untracked_new.txt") {
 		t.Fatalf("git_head diff missing expected files:\n%s", dHead.Text)
 	}
+}
 
-	// 6. IncludePatch=false returns stat only, no unified hunks.
-	dStatOnly, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
-		Since:        SinceGitHead,
-		Advance:      new(false),
-		IncludePatch: new(false),
-	})
+func checkStatPathDiffs(t *testing.T, f checkpointFixture) {
+	t.Helper()
+	ctx := context.Background()
+	dStatOnly, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Since: SinceGitHead, Advance: new(false), IncludePatch: new(false)})
 	if err != nil {
 		t.Fatalf("ShowDiff stat only: %v", err)
 	}
 	if dStatOnly.Patch != "" || strings.Contains(dStatOnly.Text, "@@ ") || !strings.Contains(dStatOnly.Text, "tracked.txt") {
 		t.Fatalf("IncludePatch=false unexpected output:\n%s", dStatOnly.Text)
 	}
-
-	// 7. Path filter isolates single file and rejects escape.
-	dFiltered, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
-		Since:   SinceGitHead,
-		Advance: new(false),
-		Path:    "tracked.txt",
-	})
+	dFiltered, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Since: SinceGitHead, Advance: new(false), Path: "tracked.txt"})
 	if err != nil {
 		t.Fatalf("ShowDiff filtered: %v", err)
 	}
 	if !strings.Contains(dFiltered.Text, "line2-edited") || strings.Contains(dFiltered.Text, "untracked_new.txt") {
 		t.Fatalf("path filter did not isolate tracked.txt:\n%s", dFiltered.Text)
 	}
-	if _, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{Path: "../escape"}); !errors.Is(err, ErrInvalidPath) {
+	if _, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Path: "../escape"}); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("ShowDiff escape err = %v, want ErrInvalidPath", err)
 	}
+}
 
-	// 8. Invalid Since rejected.
-	if _, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{Since: "invalid_mode"}); !errors.Is(err, ErrInvalidSince) {
+func checkDiffSpill(t *testing.T, f checkpointFixture) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Since: "invalid_mode"}); !errors.Is(err, ErrInvalidSince) {
 		t.Fatalf("ShowDiff invalid since err = %v, want ErrInvalidSince", err)
 	}
-
-	// 9. Oversized patch (> 16 KiB / > 200 lines) spills losslessly to artifact://N.
 	var big strings.Builder
 	for i := range 350 {
 		fmt.Fprintf(&big, "oversized-line-%04d: %s\n", i, strings.Repeat("x", 60))
 	}
-	writeFile(t, filepath.Join(repo, "big.txt"), big.String())
-
-	dBig, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
-		Since:     SinceLastDiff,
-		SessionID: "test-session",
-	})
+	writeFile(t, filepath.Join(f.repo, "big.txt"), big.String())
+	dBig, err := f.cm.ShowDiff(ctx, f.repo, ShowDiffRequest{Since: SinceLastDiff, SessionID: "test-session"})
 	if err != nil {
 		t.Fatalf("ShowDiff big: %v", err)
 	}
@@ -496,36 +470,36 @@ func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
 	if !strings.Contains(dBig.Text, "[raw: "+dBig.Artifact.URI+"]") {
 		t.Fatalf("spilled diff text missing artifact ref %q:\n%s", dBig.Artifact.URI, dBig.Text)
 	}
-	spilledBytes, err := artStore.Read(dBig.Artifact.ID)
+	spilledBytes, err := f.store.Read(dBig.Artifact.ID)
 	if err != nil {
 		t.Fatalf("read spilled artifact %d: %v", dBig.Artifact.ID, err)
 	}
 	if !strings.Contains(string(spilledBytes), "oversized-line-0000") || !strings.Contains(string(spilledBytes), "oversized-line-0349") {
 		t.Fatalf("spilled artifact missing full patch content")
 	}
+}
 
-	// Verify ZERO pollution to real .git/index and .git/objects!
-	indexAfter, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+func checkZeroPollution(t *testing.T, f checkpointFixture) {
+	t.Helper()
+	indexAfter, err := os.ReadFile(filepath.Join(f.repo, ".git", "index"))
 	if err != nil {
 		t.Fatalf("read .git/index after: %v", err)
 	}
-	if !bytes.Equal(indexBefore, indexAfter) {
+	if !bytes.Equal(f.indexBefore, indexAfter) {
 		t.Fatalf(".git/index was mutated by synthetic snapshot operations")
 	}
-	objectsAfter := snapshotDirTree(t, filepath.Join(repo, ".git", "objects"))
-	assertDirTreesEqual(t, ".git/objects", objectsBefore, objectsAfter)
-
-	// Verify Close() cleans up temp object directories.
+	objectsAfter := snapshotDirTree(t, filepath.Join(f.repo, ".git", "objects"))
+	assertDirTreesEqual(t, ".git/objects", f.objectsBefore, objectsAfter)
 	var tempDirs []string
-	cm.mu.RLock()
-	for _, st := range cm.repos {
+	f.cm.mu.RLock()
+	for _, st := range f.cm.repos {
 		tempDirs = append(tempDirs, st.tempObjDir)
 	}
-	cm.mu.RUnlock()
+	f.cm.mu.RUnlock()
 	if len(tempDirs) == 0 {
 		t.Fatalf("expected at least one temp object dir tracked by CheckpointManager")
 	}
-	if err := cm.Close(); err != nil {
+	if err := f.cm.Close(); err != nil {
 		t.Fatalf("Close(): %v", err)
 	}
 	for _, td := range tempDirs {
@@ -533,6 +507,21 @@ func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
 			t.Fatalf("temp object dir %q still exists after Close()", td)
 		}
 	}
+}
+
+func TestShowDiffCheckpointsZeroPollutionAndSpill(t *testing.T) {
+	t.Parallel()
+	// Property: Synthetic snapshots never mutate .git/index or .git/objects, include untracked files,
+	// accurately track project_open/last_diff/git_head checkpoints with advance=true/false,
+	// and spill oversized patches losslessly to artifact://N.
+	// Fault detected: Real repo index/object pollution, ignored untracked files, broken advance=false,
+	// or unspilled oversized patch.
+	f := setupCheckpointFixture(t)
+	checkLastDiffAdvance(t, f)
+	checkOpenHeadDiffs(t, f)
+	checkStatPathDiffs(t, f)
+	checkDiffSpill(t, f)
+	checkZeroPollution(t, f)
 }
 
 func TestShowDiffUnbornHeadAndConcurrency(t *testing.T) {
@@ -565,17 +554,12 @@ func TestShowDiffUnbornHeadAndConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, callErr := cm.ShowDiff(ctx, repo, ShowDiffRequest{
-				Since:   SinceGitHead,
-				Advance: new(false),
-			})
+		wg.Go(func() {
+			_, callErr := cm.ShowDiff(ctx, repo, ShowDiffRequest{Since: SinceGitHead, Advance: new(false)})
 			if callErr != nil {
 				errs <- callErr
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -762,6 +746,45 @@ func TestSymlinkDirEscapeRejected(t *testing.T) {
 	}
 }
 
+func envLookup(env []string, key string) (string, bool) {
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		if k == key {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func checkGitEnv(t *testing.T, env []string) {
+	t.Helper()
+	promptCount := 0
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		if k == "GIT_TERMINAL_PROMPT" {
+			promptCount++
+			if v != "0" {
+				t.Fatalf("GIT_TERMINAL_PROMPT = %q, want 0", v)
+			}
+		}
+	}
+	for _, secret := range []string{"WEBJJONKU_PIN", "WEBJJONKU_IPC_TOKEN", "WEBJJONKU_OAUTH_SECRET"} {
+		if _, ok := envLookup(env, secret); ok {
+			t.Fatalf("internal env var %q leaked into git env", secret)
+		}
+	}
+	if promptCount != 1 {
+		t.Fatalf("expected exactly 1 GIT_TERMINAL_PROMPT entry, got %d", promptCount)
+	}
+	normalVal, normalOK := envLookup(env, "NORMAL_DEV_VAR")
+	seenNormal := normalOK && normalVal == "keep-me"
+	customVal, customOK := envLookup(env, "CUSTOM_GIT_VAR")
+	seenCustom := customOK && customVal == "ok"
+	if !seenNormal || !seenCustom {
+		t.Fatalf("expected NORMAL_DEV_VAR=%v and CUSTOM_GIT_VAR=%v to be preserved", seenNormal, seenCustom)
+	}
+}
+
 func TestBuildGitEnvScrubsInternalVarsAndDisablesPrompts(t *testing.T) {
 	// Not parallel because t.Setenv mutates process environment.
 	// Property: buildGitEnv strips WEBJJONKU_* internal vars and enforces GIT_TERMINAL_PROMPT=0.
@@ -773,35 +796,7 @@ func TestBuildGitEnvScrubsInternalVarsAndDisablesPrompts(t *testing.T) {
 	t.Setenv("NORMAL_DEV_VAR", "keep-me")
 
 	env := buildGitEnv(context.Background(), []string{"CUSTOM_GIT_VAR=ok"})
-	seenPrompt := 0
-	seenNormal := false
-	seenCustom := false
-	for _, kv := range env {
-		k, v, _ := strings.Cut(kv, "=")
-		switch k {
-		case "WEBJJONKU_PIN", "WEBJJONKU_IPC_TOKEN", "WEBJJONKU_OAUTH_SECRET":
-			t.Fatalf("internal env var %q leaked into git env", k)
-		case "GIT_TERMINAL_PROMPT":
-			seenPrompt++
-			if v != "0" {
-				t.Fatalf("GIT_TERMINAL_PROMPT = %q, want 0", v)
-			}
-		case "NORMAL_DEV_VAR":
-			if v == "keep-me" {
-				seenNormal = true
-			}
-		case "CUSTOM_GIT_VAR":
-			if v == "ok" {
-				seenCustom = true
-			}
-		}
-	}
-	if seenPrompt != 1 {
-		t.Fatalf("expected exactly 1 GIT_TERMINAL_PROMPT entry, got %d", seenPrompt)
-	}
-	if !seenNormal || !seenCustom {
-		t.Fatalf("expected NORMAL_DEV_VAR=%v and CUSTOM_GIT_VAR=%v to be preserved", seenNormal, seenCustom)
-	}
+	checkGitEnv(t, env)
 }
 
 func TestShowDiffNoUserIdentityDeletionRecordPreMutationAndClose(t *testing.T) {
@@ -883,6 +878,48 @@ func TestCreateDetachedWorktreeCleanAndMixedCaseFilters(t *testing.T) {
 	}
 }
 
+type repoRootCase struct {
+	name string
+	dir  string
+}
+
+func checkRepoRootPath(t *testing.T, cm *CheckpointManager, realRepo string, rp repoRootCase, idx int, rootPath string) {
+	t.Helper()
+	ctx := context.Background()
+	fileName := fmt.Sprintf("root_%s_%d.txt", rp.name, idx)
+	content := fmt.Sprintf("content-%s-%d\n", rp.name, idx)
+	writeFile(t, filepath.Join(rp.dir, fileName), content)
+	st, err := Status(ctx, rp.dir, rootPath)
+	if err != nil {
+		t.Fatalf("[%s] Status(path=%q) failed: %v", rp.name, rootPath, err)
+	}
+	if !strings.Contains(st, fileName) {
+		t.Fatalf("[%s] Status(path=%q) missing %s:\n%s", rp.name, rootPath, fileName, st)
+	}
+	logOut, err := Log(ctx, rp.dir, 20, true, rootPath)
+	if err != nil {
+		t.Fatalf("[%s] Log(path=%q) failed: %v", rp.name, rootPath, err)
+	}
+	if !strings.Contains(logOut, "initial root commit") {
+		t.Fatalf("[%s] Log(path=%q) missing initial commit:\n%s", rp.name, rootPath, logOut)
+	}
+	diffRes, err := cm.ShowDiff(ctx, rp.dir, ShowDiffRequest{Since: SinceGitHead, Advance: new(false), Path: rootPath})
+	if err != nil {
+		t.Fatalf("[%s] ShowDiff(path=%q) failed: %v", rp.name, rootPath, err)
+	}
+	if !diffRes.HasChanges || !strings.Contains(diffRes.Text, fileName) {
+		t.Fatalf("[%s] ShowDiff(path=%q) missing %s:\n%s", rp.name, rootPath, fileName, diffRes.Text)
+	}
+	commitMsg := fmt.Sprintf("commit root via %s (%d)", rp.name, idx)
+	if _, err := Commit(ctx, rp.dir, CommitRequest{Message: commitMsg, Paths: []string{rootPath}}); err != nil {
+		t.Fatalf("[%s] Commit(Paths=[%q]) failed: %v", rp.name, rootPath, err)
+	}
+	committed := runRawGit(t, realRepo, "show", "--name-only", "--pretty=format:", "HEAD")
+	if !strings.Contains(committed, fileName) {
+		t.Fatalf("[%s] Commit(Paths=[%q]) did not commit %s; got %q", rp.name, rootPath, fileName, committed)
+	}
+}
+
 func TestRepoRootPathAcceptedAcrossGitOps(t *testing.T) {
 	t.Parallel()
 	// Property: Valid repository-root pathspecs (".", "./", absRepoDir, and absRepoDir with trailing slash)
@@ -890,88 +927,26 @@ func TestRepoRootPathAcceptedAcrossGitOps(t *testing.T) {
 	// including when repoDir is accessed via a symlink.
 	// Fault detected: validateRepoPath stepping above canonRepo via filepath.Dir(candidate) when rel == ".".
 	realRepo := initTestRepo(t)
-	ctx := context.Background()
-
 	writeFile(t, filepath.Join(realRepo, "base.txt"), "base\n")
 	runRawGit(t, realRepo, "add", "base.txt")
 	runRawGit(t, realRepo, "commit", "-m", "initial root commit")
-
-	// Also create a symlink alias to the repo root on POSIX systems.
-	repoPaths := []struct {
-		name string
-		dir  string
-	}{
-		{name: "direct_repo", dir: realRepo},
-	}
+	repoPaths := []repoRootCase{{name: "direct_repo", dir: realRepo}}
 	if runtime.GOOS != "windows" {
 		linkDir := filepath.Join(t.TempDir(), "repo-link")
 		if err := os.Symlink(realRepo, linkDir); err != nil {
 			t.Fatalf("symlink repo: %v", err)
 		}
-		repoPaths = append(repoPaths, struct {
-			name string
-			dir  string
-		}{name: "symlinked_repo", dir: linkDir})
+		repoPaths = append(repoPaths, repoRootCase{name: "symlinked_repo", dir: linkDir})
 	}
-
 	cm := NewCheckpointManager(nil)
 	defer func() { _ = cm.Close() }()
-
 	for _, rp := range repoPaths {
-		rootInputs := []string{
-			".",
-			"./",
-			rp.dir,
-			rp.dir + string(filepath.Separator),
-		}
+		rootInputs := []string{".", "./", rp.dir, rp.dir + string(filepath.Separator)}
 		if rp.dir != realRepo {
 			rootInputs = append(rootInputs, realRepo)
 		}
 		for i, rootPath := range rootInputs {
-			fileName := fmt.Sprintf("root_%s_%d.txt", rp.name, i)
-			content := fmt.Sprintf("content-%s-%d\n", rp.name, i)
-			writeFile(t, filepath.Join(rp.dir, fileName), content)
-
-			st, err := Status(ctx, rp.dir, rootPath)
-			if err != nil {
-				t.Fatalf("[%s] Status(path=%q) failed: %v", rp.name, rootPath, err)
-			}
-			if !strings.Contains(st, fileName) {
-				t.Fatalf("[%s] Status(path=%q) missing %s:\n%s", rp.name, rootPath, fileName, st)
-			}
-
-			logOut, err := Log(ctx, rp.dir, 20, true, rootPath)
-			if err != nil {
-				t.Fatalf("[%s] Log(path=%q) failed: %v", rp.name, rootPath, err)
-			}
-			if !strings.Contains(logOut, "initial root commit") {
-				t.Fatalf("[%s] Log(path=%q) missing initial commit:\n%s", rp.name, rootPath, logOut)
-			}
-
-			diffRes, err := cm.ShowDiff(ctx, rp.dir, ShowDiffRequest{
-				Since:   SinceGitHead,
-				Advance: new(false),
-				Path:    rootPath,
-			})
-			if err != nil {
-				t.Fatalf("[%s] ShowDiff(path=%q) failed: %v", rp.name, rootPath, err)
-			}
-			if !diffRes.HasChanges || !strings.Contains(diffRes.Text, fileName) {
-				t.Fatalf("[%s] ShowDiff(path=%q) missing %s:\n%s", rp.name, rootPath, fileName, diffRes.Text)
-			}
-
-			commitMsg := fmt.Sprintf("commit root via %s (%d)", rp.name, i)
-			if _, err := Commit(ctx, rp.dir, CommitRequest{
-				Message: commitMsg,
-				Paths:   []string{rootPath},
-			}); err != nil {
-				t.Fatalf("[%s] Commit(Paths=[%q]) failed: %v", rp.name, rootPath, err)
-			}
-
-			committed := runRawGit(t, realRepo, "show", "--name-only", "--pretty=format:", "HEAD")
-			if !strings.Contains(committed, fileName) {
-				t.Fatalf("[%s] Commit(Paths=[%q]) did not commit %s; got %q", rp.name, rootPath, fileName, committed)
-			}
+			checkRepoRootPath(t, cm, realRepo, rp, i, rootPath)
 		}
 	}
 }
@@ -995,10 +970,6 @@ func TestShowDiffSanitizesArbitrarySessionIDForSpill(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(repo, "oversized.txt"), big.String())
 
-	artStore := artifact.NewStore(t.TempDir())
-	cm := NewCheckpointManager(artStore)
-	defer func() { _ = cm.Close() }()
-
 	sessionIDs := []struct {
 		name string
 		raw  string
@@ -1019,6 +990,10 @@ func TestShowDiffSanitizesArbitrarySessionIDForSpill(t *testing.T) {
 
 	for _, tc := range sessionIDs {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			artStore := artifact.NewStore(t.TempDir())
+			cm := NewCheckpointManager(artStore)
+			defer func() { _ = cm.Close() }()
 			res, err := cm.ShowDiff(ctx, repo, ShowDiffRequest{
 				Since:     SinceGitHead,
 				Advance:   new(false),

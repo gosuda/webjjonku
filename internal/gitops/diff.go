@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -224,6 +225,48 @@ func (m *CheckpointManager) CreateSyntheticSnapshot(ctx context.Context, repoDir
 	return m.createSnapshotLocked(ctx, st)
 }
 
+type showDiffPlan struct {
+	since        string
+	sessionID    string
+	pathSpec     string
+	advance      bool
+	includePatch bool
+	baseOID      string
+	currentOID   string
+}
+
+func normalizeShowDiff(dir string, req ShowDiffRequest) (showDiffPlan, error) {
+	since := req.Since
+	if since == "" {
+		since = SinceLastDiff
+	}
+	switch since {
+	case SinceLastDiff, SinceProjectOpen, SinceGitHead:
+	default:
+		return showDiffPlan{}, fmt.Errorf("%w: %q", ErrInvalidSince, since)
+	}
+	plan := showDiffPlan{
+		since:        since,
+		sessionID:    sanitizeDiffSessionID(req.SessionID),
+		advance:      true,
+		includePatch: true,
+	}
+	if req.Path != "" {
+		pathSpec, err := validateRepoPath(dir, req.Path)
+		if err != nil {
+			return showDiffPlan{}, err
+		}
+		plan.pathSpec = pathSpec
+	}
+	if req.Advance != nil {
+		plan.advance = *req.Advance
+	}
+	if req.IncludePatch != nil {
+		plan.includePatch = *req.IncludePatch
+	}
+	return plan, nil
+}
+
 // ShowDiff computes a diff between the selected baseline (`last_diff`,
 // `project_open`, or `git_head`) and a fresh synthetic snapshot of the current
 // working tree.
@@ -232,57 +275,41 @@ func (m *CheckpointManager) ShowDiff(ctx context.Context, repoDir string, req Sh
 	if err != nil {
 		return ShowDiffResult{}, err
 	}
-
-	since := req.Since
-	if since == "" {
-		since = SinceLastDiff
+	plan, err := normalizeShowDiff(dir, req)
+	if err != nil {
+		return ShowDiffResult{}, err
 	}
-	switch since {
-	case SinceLastDiff, SinceProjectOpen, SinceGitHead:
-	default:
-		return ShowDiffResult{}, fmt.Errorf("%w: %q", ErrInvalidSince, since)
-	}
-
-	var pathSpec string
-	if req.Path != "" {
-		pathSpec, err = validateRepoPath(dir, req.Path)
-		if err != nil {
-			return ShowDiffResult{}, err
-		}
-	}
-
-	advance := true
-	if req.Advance != nil {
-		advance = *req.Advance
-	}
-	includePatch := true
-	if req.IncludePatch != nil {
-		includePatch = *req.IncludePatch
-	}
-	sessionID := sanitizeDiffSessionID(req.SessionID)
-
 	st, err := m.getOrCreateState(dir)
 	if err != nil {
 		return ShowDiffResult{}, err
 	}
-
 	st.opMu.Lock()
 	defer st.opMu.Unlock()
 	if st.closed {
 		return ShowDiffResult{}, ErrManagerClosed
 	}
-
-	currentOID, err := m.createSnapshotLocked(ctx, st)
+	plan.currentOID, err = m.createSnapshotLocked(ctx, st)
 	if err != nil {
 		return ShowDiffResult{}, err
 	}
-
-	baseOID, err := m.resolveBaseOIDLocked(ctx, st, since, sessionID)
+	plan.baseOID, err = m.resolveBaseOIDLocked(ctx, st, plan.since, plan.sessionID)
 	if err != nil {
 		return ShowDiffResult{}, err
 	}
-
 	objEnv := snapshotObjectEnv(st.tempObjDir, st.realObjDir)
+	stat, patch, err := m.runShowDiffGit(ctx, st, objEnv, plan)
+	if err != nil {
+		return ShowDiffResult{}, err
+	}
+	res := m.assembleShowDiffResult(plan, stat, patch, req.MaxTokens)
+	if plan.advance {
+		st.setLastDiffOIDLocked(plan.sessionID, plan.currentOID)
+		res.Advanced = true
+	}
+	return res, nil
+}
+
+func (m *CheckpointManager) runShowDiffGit(ctx context.Context, st *repoCheckpointState, objEnv []string, plan showDiffPlan) (string, string, error) {
 	diffBaseArgs := []string{
 		"diff",
 		"--no-ext-diff",
@@ -290,65 +317,57 @@ func (m *CheckpointManager) ShowDiff(ctx context.Context, repoDir string, req Sh
 		"--diff-algorithm=histogram",
 		"--find-renames",
 	}
-
-	statArgs := append(append([]string(nil), diffBaseArgs...), "--stat", baseOID, currentOID)
-	if pathSpec != "" {
-		statArgs = append(statArgs, "--", pathSpec)
-	}
-	statRes, err := runGit(ctx, st.repoDir, gitRunOpts{
+	runOpts := gitRunOpts{
 		topArgs:  []string{"--literal-pathspecs"},
 		extraEnv: objEnv,
-	}, statArgs...)
+	}
+	statArgs := append(slices.Clone(diffBaseArgs), "--stat", plan.baseOID, plan.currentOID)
+	if plan.pathSpec != "" {
+		statArgs = append(statArgs, "--", plan.pathSpec)
+	}
+	statRes, err := runGit(ctx, st.repoDir, runOpts, statArgs...)
 	if err != nil {
-		return ShowDiffResult{}, fmt.Errorf("git diff --stat: %w", err)
+		return "", "", fmt.Errorf("git diff --stat: %w", err)
 	}
 	stat := strings.TrimRight(statRes.stdout, "\r\n")
-
-	var patch string
-	if includePatch {
-		patchArgs := append(append([]string(nil), diffBaseArgs...), baseOID, currentOID)
-		if pathSpec != "" {
-			patchArgs = append(patchArgs, "--", pathSpec)
-		}
-		patchRes, err := runGit(ctx, st.repoDir, gitRunOpts{
-			topArgs:  []string{"--literal-pathspecs"},
-			extraEnv: objEnv,
-		}, patchArgs...)
-		if err != nil {
-			return ShowDiffResult{}, fmt.Errorf("git diff: %w", err)
-		}
-		patch = strings.TrimRight(patchRes.stdout, "\r\n")
+	if !plan.includePatch {
+		return stat, "", nil
 	}
+	patchArgs := append(slices.Clone(diffBaseArgs), plan.baseOID, plan.currentOID)
+	if plan.pathSpec != "" {
+		patchArgs = append(patchArgs, "--", plan.pathSpec)
+	}
+	patchRes, err := runGit(ctx, st.repoDir, runOpts, patchArgs...)
+	if err != nil {
+		return "", "", fmt.Errorf("git diff: %w", err)
+	}
+	return stat, strings.TrimRight(patchRes.stdout, "\r\n"), nil
+}
 
+func (m *CheckpointManager) assembleShowDiffResult(plan showDiffPlan, stat, patch string, maxTokens int) ShowDiffResult {
 	hasChanges := strings.TrimSpace(stat) != "" || strings.TrimSpace(patch) != ""
 	res := ShowDiffResult{
-		Since:      since,
-		BaseOID:    baseOID,
-		CurrentOID: currentOID,
+		Since:      plan.since,
+		BaseOID:    plan.baseOID,
+		CurrentOID: plan.currentOID,
 		Stat:       stat,
 		HasChanges: hasChanges,
 	}
-
-	if !hasChanges {
+	switch {
+	case !hasChanges:
 		res.Text = "No changes."
-	} else if !includePatch {
+	case !plan.includePatch:
 		res.Text = stat
-	} else if exceedsInlinePatch(patch) {
-		res.Text, res.Patch, res.Spilled, res.Artifact = m.formatOversizedPatch(sessionID, stat, patch, req.MaxTokens)
-	} else {
+	case exceedsInlinePatch(patch):
+		res.Text, res.Patch, res.Spilled, res.Artifact = m.formatOversizedPatch(plan.sessionID, stat, patch, maxTokens)
+	default:
 		res.Patch = patch
+		res.Text = patch
 		if stat != "" {
 			res.Text = stat + "\n\n" + patch
-		} else {
-			res.Text = patch
 		}
 	}
-
-	if advance {
-		st.setLastDiffOIDLocked(sessionID, currentOID)
-		res.Advanced = true
-	}
-	return res, nil
+	return res
 }
 
 func (m *CheckpointManager) formatOversizedPatch(sessionID, stat, patch string, maxTokens int) (text, outPatch string, spilled bool, ref *artifact.ArtifactRef) {
@@ -565,6 +584,13 @@ func exceedsInlinePatch(patch string) bool {
 	return lines > artifact.InlineMaxLines
 }
 
+func isDiffSessionByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		c == '.' || c == '_' || c == '-'
+}
+
 func sanitizeDiffSessionID(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -576,11 +602,7 @@ func sanitizeDiffSessionID(raw string) string {
 	hasAllowed := false
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
-		allowed := (c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			c == '.' || c == '_' || c == '-'
-		if allowed {
+		if isDiffSessionByte(c) {
 			hasAllowed = true
 			b.WriteByte(c)
 		} else {
