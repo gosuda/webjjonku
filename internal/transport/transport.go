@@ -155,32 +155,11 @@ func NewServer(cfg Config) (*Server, error) {
 		s.mcpServer.Store(cfg.InitialMCPServer)
 	}
 
-	port := cfg.BoundPort
-	if port == 0 && cfg.Addr != "" {
-		if _, pStr, err := net.SplitHostPort(cfg.Addr); err == nil {
-			if p, convErr := strconv.Atoi(pStr); convErr == nil && p > 0 {
-				port = p
-			}
-		}
-	}
-	s.boundPort.Store(int32(port))
+	s.boundPort.Store(int32(configBoundPort(cfg)))
 
-	baseURL := normalizePublicBase(cfg.PublicBaseURL)
-	if baseURL == "" {
-		baseURL = normalizePublicBase(cfg.Auth.PublicBaseURL())
-	} else {
-		cfg.Auth.SetPublicBaseURL(baseURL)
-	}
-	s.publicBaseURL.Store(baseURL)
+	applyPublicBaseURL(s, cfg)
 
-	getServerFn := func(r *http.Request) *mcp.Server {
-		if s.getMCPServer != nil {
-			return s.getMCPServer(r)
-		}
-		return s.mcpServer.Load()
-	}
-
-	s.streamableHandler = mcp.NewStreamableHTTPHandler(getServerFn, &mcp.StreamableHTTPOptions{
+	s.streamableHandler = mcp.NewStreamableHTTPHandler(s.currentMCPServer, &mcp.StreamableHTTPOptions{
 		Stateless:                  true,
 		JSONResponse:               true,
 		DisableLocalhostProtection: true,
@@ -190,33 +169,57 @@ func NewServer(cfg Config) (*Server, error) {
 
 	s.handler = http.HandlerFunc(s.serveHTTP)
 
-	readHeaderTimeout := cfg.ReadHeaderTimeout
-	if readHeaderTimeout <= 0 {
-		readHeaderTimeout = defaultReadHeaderTimeout
-	}
-	readTimeout := cfg.ReadTimeout
-	if readTimeout <= 0 {
-		readTimeout = defaultReadTimeout
-	}
-	writeTimeout := cfg.WriteTimeout
-	if writeTimeout <= 0 {
-		writeTimeout = defaultWriteTimeout
-	}
-	idleTimeout := cfg.IdleTimeout
-	if idleTimeout <= 0 {
-		idleTimeout = defaultIdleTimeout
-	}
-
-	s.httpServer = &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           s.handler,
-		ReadHeaderTimeout: readHeaderTimeout,
-		ReadTimeout:       readTimeout,
-		WriteTimeout:      writeTimeout,
-		IdleTimeout:       idleTimeout,
-	}
+	s.httpServer = newHTTPServer(cfg, s.handler)
 
 	return s, nil
+}
+
+func configBoundPort(cfg Config) int {
+	if cfg.BoundPort != 0 {
+		return cfg.BoundPort
+	}
+	if cfg.Addr != "" {
+		if _, pStr, err := net.SplitHostPort(cfg.Addr); err == nil {
+			if p, convErr := strconv.Atoi(pStr); convErr == nil && p > 0 {
+				return p
+			}
+		}
+	}
+	return 0
+}
+
+func applyPublicBaseURL(s *Server, cfg Config) {
+	baseURL := normalizePublicBase(cfg.PublicBaseURL)
+	if baseURL == "" {
+		baseURL = normalizePublicBase(cfg.Auth.PublicBaseURL())
+	} else {
+		cfg.Auth.SetPublicBaseURL(baseURL)
+	}
+	s.publicBaseURL.Store(baseURL)
+}
+
+func (s *Server) currentMCPServer(r *http.Request) *mcp.Server {
+	if s.getMCPServer != nil {
+		return s.getMCPServer(r)
+	}
+	return s.mcpServer.Load()
+}
+
+func newHTTPServer(cfg Config, handler http.Handler) *http.Server {
+	pick := func(v, def time.Duration) time.Duration {
+		if v > 0 {
+			return v
+		}
+		return def
+	}
+	return &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           handler,
+		ReadHeaderTimeout: pick(cfg.ReadHeaderTimeout, defaultReadHeaderTimeout),
+		ReadTimeout:       pick(cfg.ReadTimeout, defaultReadTimeout),
+		WriteTimeout:      pick(cfg.WriteTimeout, defaultWriteTimeout),
+		IdleTimeout:       pick(cfg.IdleTimeout, defaultIdleTimeout),
+	}
 }
 
 // Handler returns the root HTTP handler for testing, reverse proxies, or relay serving.
@@ -384,24 +387,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Unlock()
 
 	var errs []error
-	if len(extras) > 0 {
-		errCh := make(chan error, len(extras))
-		var wg sync.WaitGroup
-		for _, extra := range extras {
-			wg.Add(1)
-			go func(es *http.Server) {
-				defer wg.Done()
-				errCh <- es.Shutdown(ctx)
-			}(extra)
-		}
-		wg.Wait()
-		close(errCh)
-		for e := range errCh {
-			if e != nil {
-				errs = append(errs, e)
-			}
-		}
-	}
+	errs = append(errs, shutdownExtraServers(ctx, extras)...)
 
 	if started {
 		if err := srv.Shutdown(ctx); err != nil {
@@ -416,6 +402,30 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func shutdownExtraServers(ctx context.Context, extras []*http.Server) []error {
+	if len(extras) == 0 {
+		return nil
+	}
+	errCh := make(chan error, len(extras))
+	var wg sync.WaitGroup
+	for _, extra := range extras {
+		wg.Add(1)
+		go func(es *http.Server) {
+			defer wg.Done()
+			errCh <- es.Shutdown(ctx)
+		}(extra)
+	}
+	wg.Wait()
+	close(errCh)
+	var errs []error
+	for e := range errCh {
+		if e != nil {
+			errs = append(errs, e)
+		}
+	}
+	return errs
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -461,25 +471,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dispatchHTTP(w http.ResponseWriter, r *http.Request) {
-	rawPath := r.URL.Path
 	boundPort := int(s.boundPort.Load())
-	authCfg := s.auth.Config()
+	oauthEnabled := s.auth.Config().OAuthEnabled
 
-	// RFC 9728 root-level discovery compatibility when a reverse proxy forwards
-	// /.well-known/oauth-protected-resource<basePath>/mcp to this server.
-	if s.basePath != "" && authCfg.OAuthEnabled &&
-		(rawPath == "/.well-known/oauth-protected-resource"+s.basePath+"/mcp" ||
-			rawPath == "/.well-known/oauth-protected-resource"+s.basePath) {
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		s.auth.ServeProtectedResource(w, r)
+	if s.dispatchRootProtected(w, r, boundPort, oauthEnabled) {
 		return
 	}
 
-	path := rawPath
+	path := r.URL.Path
 	if s.basePath != "" {
 		if !strings.HasPrefix(path, s.basePath+"/") {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
@@ -488,144 +487,156 @@ func (s *Server) dispatchHTTP(w http.ResponseWriter, r *http.Request) {
 		path = path[len(s.basePath):]
 	}
 
-	// Magic Link MCP route: /m/<secret>/mcp (POST-only JSON-RPC; GET returns 404).
-	if strings.HasPrefix(path, "/m/") && strings.HasSuffix(path, "/mcp") {
-		keyPart := path[len("/m/") : len(path)-len("/mcp")]
-		if keyPart != "" && !strings.Contains(keyPart, "/") {
-			s.serveMagicMCP(w, r, boundPort, keyPart)
-			return
-		}
+	if s.dispatchMagicMCP(w, r, path, boundPort) {
+		return
 	}
 
-	switch path {
-	case "/healthz":
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	if s.dispatchHealth(w, r, path, boundPort) {
+		return
+	}
+	if s.dispatchWellKnown(w, r, path, boundPort, oauthEnabled) {
+		return
+	}
+	if s.dispatchOAuth(w, r, path, boundPort, oauthEnabled) {
+		return
+	}
 
-	case "/readyz":
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
-			return
-		}
-		if s.readyCheck != nil && !s.readyCheck() {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
-
-	case "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp":
-		if !authCfg.OAuthEnabled {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
-			return
-		}
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		s.auth.ServeProtectedResource(w, r)
-
-	case "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp", "/.well-known/openid-configuration":
-		if !authCfg.OAuthEnabled {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
-			return
-		}
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		s.auth.ServeAuthServerMetadata(w, r)
-
-	case "/oauth/register":
-		if !authCfg.OAuthEnabled {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
-			return
-		}
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if !s.checkRateLimit(w, r, s.registerLimiter) {
-			return
-		}
-		s.auth.ServeRegister(w, r)
-
-	case "/oauth/authorize":
-		if !authCfg.OAuthEnabled {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
-			return
-		}
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if !s.checkRateLimit(w, r, s.authorizeLimiter) {
-			return
-		}
-		s.auth.ServeAuthorize(w, r)
-
-	case "/oauth/token":
-		if !authCfg.OAuthEnabled {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
-			return
-		}
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if !s.checkRateLimit(w, r, s.tokenLimiter) {
-			return
-		}
-		s.auth.ServeToken(w, r)
-
-	case "/oauth/revoke":
-		if !authCfg.OAuthEnabled {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
-			return
-		}
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if !s.checkRateLimit(w, r, s.tokenLimiter) {
-			return
-		}
-		s.auth.ServeRevoke(w, r)
-
-	case "/mcp":
-		maybeCors(w, r, boundPort)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
+	if path == "/mcp" {
+		if handleCORSPreflight(w, r, boundPort) {
 			return
 		}
 		if !s.checkRateLimit(w, r, s.mcpLimiter) {
 			return
 		}
 		s.serveMCP(w, r)
-
-	default:
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
 	}
+
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+}
+
+func handleCORSPreflight(w http.ResponseWriter, r *http.Request, boundPort int) bool {
+	maybeCors(w, r, boundPort)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
+}
+
+func (s *Server) dispatchRootProtected(w http.ResponseWriter, r *http.Request, boundPort int, oauthEnabled bool) bool {
+	if s.basePath == "" || !oauthEnabled {
+		return false
+	}
+
+	// RFC 9728 root-level discovery compatibility when a reverse proxy forwards
+	// /.well-known/oauth-protected-resource<basePath>/mcp to this server.
+	if r.URL.Path != "/.well-known/oauth-protected-resource"+s.basePath &&
+		r.URL.Path != "/.well-known/oauth-protected-resource"+s.basePath+"/mcp" {
+		return false
+	}
+	if handleCORSPreflight(w, r, boundPort) {
+		return true
+	}
+	s.auth.ServeProtectedResource(w, r)
+	return true
+}
+
+func (s *Server) dispatchHealth(w http.ResponseWriter, r *http.Request, path string, boundPort int) bool {
+	if path != "/healthz" && path != "/readyz" {
+		return false
+	}
+	if handleCORSPreflight(w, r, boundPort) {
+		return true
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+		return true
+	}
+	if path == "/healthz" {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return true
+	}
+	if s.readyCheck != nil && !s.readyCheck() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
+		return true
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	return true
+}
+
+func (s *Server) dispatchWellKnown(w http.ResponseWriter, r *http.Request, path string, boundPort int, oauthEnabled bool) bool {
+	switch path {
+	case "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp":
+		if !oauthEnabled {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return true
+		}
+		if handleCORSPreflight(w, r, boundPort) {
+			return true
+		}
+		s.auth.ServeProtectedResource(w, r)
+		return true
+	case "/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp", "/.well-known/openid-configuration":
+		if !oauthEnabled {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return true
+		}
+		if handleCORSPreflight(w, r, boundPort) {
+			return true
+		}
+		s.auth.ServeAuthServerMetadata(w, r)
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) dispatchOAuth(w http.ResponseWriter, r *http.Request, path string, boundPort int, oauthEnabled bool) bool {
+	var limiter *keyedLimiter
+	var handler func(http.ResponseWriter, *http.Request)
+	switch path {
+	case "/oauth/register":
+		limiter = s.registerLimiter
+		handler = s.auth.ServeRegister
+	case "/oauth/authorize":
+		limiter = s.authorizeLimiter
+		handler = s.auth.ServeAuthorize
+	case "/oauth/token":
+		limiter = s.tokenLimiter
+		handler = s.auth.ServeToken
+	case "/oauth/revoke":
+		limiter = s.tokenLimiter
+		handler = s.auth.ServeRevoke
+	default:
+		return false
+	}
+	if !oauthEnabled {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return true
+	}
+	if handleCORSPreflight(w, r, boundPort) {
+		return true
+	}
+	if !s.checkRateLimit(w, r, limiter) {
+		return true
+	}
+	handler(w, r)
+	return true
+}
+
+func (s *Server) dispatchMagicMCP(w http.ResponseWriter, r *http.Request, path string, boundPort int) bool {
+	// Magic Link MCP route: /m/<secret>/mcp (POST-only JSON-RPC; GET returns 404).
+	if !strings.HasPrefix(path, "/m/") || !strings.HasSuffix(path, "/mcp") {
+		return false
+	}
+	keyPart := path[len("/m/") : len(path)-len("/mcp")]
+	if keyPart == "" || strings.Contains(keyPart, "/") {
+		return false
+	}
+	s.serveMagicMCP(w, r, boundPort, keyPart)
+	return true
 }
 
 func (s *Server) serveMagicMCP(w http.ResponseWriter, r *http.Request, boundPort int, key string) {
@@ -727,7 +738,7 @@ func normalizeMCPAccept(r *http.Request) *http.Request {
 
 	hasJSON := false
 	hasEventStreamOrWildcard := false
-	for _, part := range strings.Split(combined, ",") {
+	for part := range strings.SplitSeq(combined, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -790,10 +801,7 @@ func (w *statusCaptureWriter) Write(p []byte) (int, error) {
 		w.wroteHeader = true
 	}
 	if w.status >= 400 && w.errBuf.Len() < 512 {
-		rem := 512 - w.errBuf.Len()
-		if len(p) < rem {
-			rem = len(p)
-		}
+		rem := min(512-w.errBuf.Len(), len(p))
 		_, _ = w.errBuf.Write(p[:rem])
 	}
 	n, err := w.ResponseWriter.Write(p)
@@ -823,62 +831,71 @@ func peekJSONRPCMeta(r *http.Request) (method, chatID string) {
 	const maxPeek = 4096
 	buf := make([]byte, maxPeek)
 	n, err := io.ReadFull(r.Body, buf)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		r.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(buf[:n]), r.Body), Closer: r.Body}
-		return "", ""
-	}
 	prefix := buf[:n]
 	r.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix), r.Body), Closer: r.Body}
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", ""
+	}
 
 	var env struct {
 		Method string          `json:"method"`
 		Params json.RawMessage `json:"params"`
 	}
 	if json.Unmarshal(prefix, &env) == nil {
-		if env.Method == "tools/call" && len(env.Params) > 0 {
-			var params struct {
-				Arguments struct {
-					ChatID string `json:"chat_id"`
-				} `json:"arguments"`
-			}
-			if json.Unmarshal(env.Params, &params) == nil {
-				chatID = sanitizePeekChatID(params.Arguments.ChatID)
-			}
-		}
-		return env.Method, chatID
+		return env.Method, peekCallChatID(env.Method, env.Params)
 	}
-	// Fallback token scan when a valid JSON-RPC payload exceeds 4 KiB.
-	dec := json.NewDecoder(bytes.NewReader(prefix))
-	tok, err := dec.Token()
-	if err == nil && tok == json.Delim('{') {
-		for dec.More() {
-			keyTok, err := dec.Token()
-			if err != nil {
-				break
-			}
-			key, ok := keyTok.(string)
-			if !ok {
-				break
-			}
-			if key == "method" {
-				valTok, err := dec.Token()
-				if err == nil {
-					if m, ok := valTok.(string); ok {
-						method = m
-					}
-				}
-				break
-			}
-			var skip json.RawMessage
-			if err := dec.Decode(&skip); err != nil {
-				break
-			}
-		}
-	}
+	method = scanPeekMethod(prefix)
 	if method == "tools/call" {
 		chatID = sanitizePeekChatID(peekJSONStringField(prefix, "chat_id"))
 	}
 	return method, chatID
+}
+
+func peekCallChatID(method string, params json.RawMessage) string {
+	if method != "tools/call" || len(params) == 0 {
+		return ""
+	}
+	var callParams struct {
+		Arguments struct {
+			ChatID string `json:"chat_id"`
+		} `json:"arguments"`
+	}
+	if json.Unmarshal(params, &callParams) != nil {
+		return ""
+	}
+	return sanitizePeekChatID(callParams.Arguments.ChatID)
+}
+
+// Fallback token scan when a valid JSON-RPC payload exceeds 4 KiB.
+func scanPeekMethod(prefix []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return ""
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return ""
+		}
+		if key == "method" {
+			valTok, err := dec.Token()
+			if err != nil {
+				return ""
+			}
+			method, _ := valTok.(string)
+			return method
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return ""
+		}
+	}
+	return ""
 }
 
 func sanitizePeekChatID(raw string) string {
