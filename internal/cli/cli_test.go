@@ -151,6 +151,7 @@ func TestWorkspaceBannerWarnings(t *testing.T) {
 }
 
 func TestDoctorHealthyAndDegraded(t *testing.T) {
+	t.Setenv(hub.ProfileEnvVar, hub.DefaultProfile)
 	tmpDir := t.TempDir()
 	out, _, err := execCLI(t, "doctor", "--json", "--config-dir", tmpDir)
 	if err != nil {
@@ -162,6 +163,11 @@ func TestDoctorHealthyAndDegraded(t *testing.T) {
 	}
 	if report["status"] != "healthy" {
 		t.Fatalf("expected healthy status, got %v", report["status"])
+	}
+	text, _, err := execCLI(t, "doctor", "--config-dir", tmpDir)
+	if err != nil || report["hub_running"] != false || !strings.Contains(text, "healthy") ||
+		!strings.Contains(text, "offline") || !strings.Contains(text, "webjjonku up") {
+		t.Fatalf("a valid offline profile needs a start command, got %v: %s", err, text)
 	}
 
 	// Corrupt config.json must flip doctor status to degraded (never hardcoded healthy).
@@ -315,6 +321,11 @@ func TestLiveHubStatusRotateConfigAndDown(t *testing.T) {
 	}
 	if !strings.Contains(out, `"running": true`) || !strings.Contains(out, "/personal/m/") {
 		t.Fatalf("unexpected live status output:\n%s", out)
+	}
+
+	diagnosis, _, err := execCLI(t, "--config-dir", base, "--profile", "personal", "doctor")
+	if err != nil || !strings.Contains(diagnosis, "Hub: running") || !strings.Contains(diagnosis, strconv.Itoa(h.Status().Port)) || strings.Contains(diagnosis, "webjjonku up") {
+		t.Fatalf("doctor must report the live port without telling users to start a second Hub: %v: %s", err, diagnosis)
 	}
 
 	// Live config patch via CLI.
