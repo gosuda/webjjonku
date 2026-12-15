@@ -76,12 +76,13 @@ type ExecLiveMeta struct {
 
 // GitLiveMeta holds internal live-log metadata for git tools.
 type GitLiveMeta struct {
-	RepoRoot string
-	Paths    []string
-	Remote   string
-	Branch   string
-	Since    string
-	Count    int
+	RepoRoot   string
+	PathFilter string
+	Paths      []string
+	Remote     string
+	Branch     string
+	Since      string
+	Count      int
 }
 
 // LSPLiveMeta holds internal live-log metadata for lsp calls.

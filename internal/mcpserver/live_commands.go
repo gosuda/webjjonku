@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -267,19 +268,18 @@ func (ev *liveEventBuilder) populateGitLog() {
 }
 
 func (ev *liveEventBuilder) populateShowDiff() {
-	ev.TargetPath = ev.Workspace
-	since := "last_diff"
-	if gm, ok := ev.outcome.LiveMeta.(tools.GitLiveMeta); ok {
-		if gm.RepoRoot != "" {
-			ev.TargetPath = gm.RepoRoot
-		}
-		if gm.Since != "" {
-			since = gm.Since
+	gm, ok := ev.gitMetaTarget()
+	if gm.PathFilter != "" {
+		ev.TargetPath = filepath.Join(gm.RepoRoot, filepath.FromSlash(gm.PathFilter))
+	} else if !ok && ev.runtime != nil && ev.runtime.workspace != nil {
+		workspaceRef, _ := ev.args["workspace"].(string)
+		path, _ := ev.args["path"].(string)
+		ev.TargetPath = ""
+		if resolved, err := ev.runtime.workspace.ResolvePathInWorkspaceFor(ev.ChatID, workspaceRef, cmp.Or(path, ".")); err == nil {
+			ev.TargetPath = resolved.AbsPath
 		}
 	}
-	if p, ok := ev.args["path"].(string); ok && strings.TrimSpace(p) != "" {
-		ev.TargetPath, _ = ev.resolvePath(p)
-	}
+	since := cmp.Or(gm.Since, "last_diff")
 	ev.addMeta("since", since)
 	if ev.outcome.IsError {
 		return
