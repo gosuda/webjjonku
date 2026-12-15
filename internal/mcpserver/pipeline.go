@@ -309,8 +309,20 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 		}
 		r.emitSSE("audit", ev)
 
-		liveEv := buildToolLiveEvent(r, nowUTC, callID, loggedChatID, def.Name, status, durationMs, activeRoot, parsedArgs, outcome, diagLines, errField, cfg.ShieldSecrets)
-		r.emitSSE("tool_live", liveEv)
+		live := liveEventBuilder{
+			Time:          ev.Timestamp,
+			CallID:        ev.CallID,
+			ChatID:        ev.ChatID,
+			Tool:          ev.Tool,
+			Status:        ev.Status,
+			DurationMs:    ev.DurationMs,
+			Workspace:     ev.Workspace,
+			runtime:       r,
+			shieldSecrets: cfg.ShieldSecrets,
+			args:          parsedArgs,
+			outcome:       &outcome,
+		}
+		r.emitSSE("tool_live", live.render(ev.Error, diagLines))
 
 		return &mcp.CallToolResult{
 			Content:           contentList,
@@ -383,17 +395,14 @@ func isSuccessfulMutation(toolName string, outcome tools.ToolOutcome) bool {
 		// Aborted or no-op edit calls did not mutate workspace state.
 		return len(outcome.ModifiedFiles) > 0 || len(outcome.Diffs) > 0
 	case "exec_command", "write_stdin":
-		switch res := outcome.Structured.(type) {
+		var res *execmgr.ExecResult
+		switch value := outcome.Structured.(type) {
 		case execmgr.ExecResult:
-			if res.Exited && res.ExitCode != nil && *res.ExitCode != 0 {
-				return false
-			}
+			res = &value
 		case *execmgr.ExecResult:
-			if res != nil && res.Exited && res.ExitCode != nil && *res.ExitCode != 0 {
-				return false
-			}
+			res = value
 		}
-		return true
+		return res == nil || !res.Exited || res.ExitCode == nil || *res.ExitCode == 0
 	default:
 		return true
 	}

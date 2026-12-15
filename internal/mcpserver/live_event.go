@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -83,631 +84,517 @@ type ToolLiveEvent struct {
 	Diffs       []hashline.FileDiff
 }
 
-func buildToolLiveEvent(
-	r *Runtime,
-	ts time.Time,
-	callID, chatID, toolName, status string,
-	durationMs int64,
-	activeRoot string,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	diagLines []string,
-	errField string,
-	shieldSecrets bool,
-) ToolLiveEvent {
-	mask := func(s string) string {
-		if !shieldSecrets || s == "" {
-			return s
-		}
-		if r != nil && r.vault != nil {
-			m, _ := r.vault.MaskString(s)
-			return m
-		}
-		m, _ := secretshield.MaskString(s)
+type liveEventBuilder struct {
+	ToolLiveEvent
+	runtime       *Runtime
+	shieldSecrets bool
+	args          map[string]any
+	outcome       *tools.ToolOutcome
+}
+
+func (ev *liveEventBuilder) maskText(s string) string {
+	if !ev.shieldSecrets || s == "" {
+		return s
+	}
+	if ev.runtime != nil && ev.runtime.vault != nil {
+		m, _ := ev.runtime.vault.MaskString(s)
 		return m
 	}
-	maskForPath := func(filePath, s string) string {
-		if !shieldSecrets || s == "" {
-			return s
-		}
-		if r != nil && r.vault != nil {
-			m, _ := r.vault.MaskStringForPath(filePath, s)
-			return m
-		}
-		m, _ := secretshield.MaskStringForPath(filePath, s)
+	m, _ := secretshield.MaskString(s)
+	return m
+}
+
+func (ev *liveEventBuilder) maskForPath(filePath, s string) string {
+	if !ev.shieldSecrets || s == "" {
+		return s
+	}
+	if ev.runtime != nil && ev.runtime.vault != nil {
+		m, _ := ev.runtime.vault.MaskStringForPath(filePath, s)
 		return m
 	}
+	m, _ := secretshield.MaskStringForPath(filePath, s)
+	return m
+}
 
-	ev := ToolLiveEvent{
-		Time:       ts,
-		CallID:     callID,
-		ChatID:     chatID,
-		Tool:       toolName,
-		Status:     status,
-		DurationMs: durationMs,
-		Workspace:  activeRoot,
-		Error:      mask(firstLineCompact(errField, 140)),
+func (ev *liveEventBuilder) resolvePath(raw string) (absPath, extra string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
 	}
+	if strings.HasPrefix(raw, "artifact://") {
+		return "", raw
+	}
+	base, sel := splitReadSelector(raw)
+	if ev.runtime.workspace != nil {
+		if resolved, err := ev.runtime.workspace.ResolvePathFor(ev.ChatID, base); err == nil && resolved.AbsPath != "" {
+			return resolved.AbsPath, sel
+		}
+	}
+	if filepath.IsAbs(base) {
+		return filepath.Clean(base), sel
+	}
+	if ev.Workspace != "" {
+		return filepath.Clean(filepath.Join(ev.Workspace, base)), sel
+	}
+	return "", raw
+}
 
-	if wsArg, ok := parsedArgs["workspace"].(string); ok && strings.TrimSpace(wsArg) != "" && r.workspace != nil {
-		if resolved, err := r.workspace.ResolvePathFor(chatID, strings.TrimSpace(wsArg)); err == nil && resolved.Root != "" {
+func (ev *liveEventBuilder) addMeta(k, v string) {
+	if k == "" || v == "" {
+		return
+	}
+	ev.Meta = append(ev.Meta, LiveKV{Key: k, Value: ev.maskText(v)})
+}
+
+var liveToolCards = map[string]func(*liveEventBuilder){
+	"read_file":          (*liveEventBuilder).populateReadFile,
+	"batch_read":         (*liveEventBuilder).populateBatchRead,
+	"write_file":         (*liveEventBuilder).populateWriteFile,
+	"edit":               (*liveEventBuilder).populateEdit,
+	"grep":               (*liveEventBuilder).populateGrep,
+	"glob":               (*liveEventBuilder).populateGlob,
+	"list_directory":     (*liveEventBuilder).populateListDir,
+	"tree":               (*liveEventBuilder).populateTree,
+	"exec_command":       (*liveEventBuilder).populateExec,
+	"write_stdin":        (*liveEventBuilder).populateWriteStdin,
+	"git_status":         (*liveEventBuilder).populateGitStatus,
+	"git_log":            (*liveEventBuilder).populateGitLog,
+	"show_diff":          (*liveEventBuilder).populateShowDiff,
+	"git_commit":         (*liveEventBuilder).populateGitCommit,
+	"git_push":           (*liveEventBuilder).populateGitPush,
+	"lsp":                (*liveEventBuilder).populateLSP,
+	"remember":           (*liveEventBuilder).populateMemoryNote,
+	"update_memory_note": (*liveEventBuilder).populateMemoryNote,
+	"forget_memory_note": (*liveEventBuilder).populateMemoryNote,
+	"recall":             (*liveEventBuilder).populateWorkspaceLines,
+	"get_environment":    (*liveEventBuilder).populateWorkspaceLines,
+	"update_plan":        (*liveEventBuilder).populateUpdatePlan,
+	"session_handoff":    (*liveEventBuilder).populateWorkspaceText,
+	"get_agent_brief":    (*liveEventBuilder).populateWorkspaceText,
+	"get_project_doc":    (*liveEventBuilder).populateWorkspaceText,
+	"list_projects":      (*liveEventBuilder).populateListProjects,
+	"set_project_root":   (*liveEventBuilder).populateProjectSelection,
+	"skills_list":        (*liveEventBuilder).populateSkillsList,
+	"skills_read":        (*liveEventBuilder).populateSkillsRead,
+	"view_image":         (*liveEventBuilder).populateViewImage,
+	"pack_to_frames":     (*liveEventBuilder).populatePackToFrames,
+	"clock_curr_time":    (*liveEventBuilder).populateClock,
+}
+
+func (ev *liveEventBuilder) render(errField string, diagLines []string) ToolLiveEvent {
+	outcome := ev.outcome
+	ev.Error = ev.maskText(firstLineCompact(errField, 140))
+
+	if wsArg, ok := ev.args["workspace"].(string); ok && strings.TrimSpace(wsArg) != "" && ev.runtime.workspace != nil {
+		if resolved, err := ev.runtime.workspace.ResolvePathFor(ev.ChatID, strings.TrimSpace(wsArg)); err == nil && resolved.Root != "" {
 			ev.Workspace = resolved.Root
 		}
 	}
 
-	resolveArgPath := func(raw string) (absPath, extra string) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			return "", ""
-		}
-		if strings.HasPrefix(raw, "artifact://") {
-			return "", raw
-		}
-		base, sel := splitReadSelector(raw)
-		if r.workspace != nil {
-			if resolved, err := r.workspace.ResolvePathFor(chatID, base); err == nil && resolved.AbsPath != "" {
-				return resolved.AbsPath, sel
-			}
-		}
-		if filepath.IsAbs(base) {
-			return filepath.Clean(base), sel
-		}
-		if ev.Workspace != "" {
-			return filepath.Clean(filepath.Join(ev.Workspace, base)), sel
-		}
-		return "", raw
+	if populate := liveToolCards[ev.Tool]; populate != nil {
+		populate(ev)
+	} else if !outcome.IsError && strings.TrimSpace(outcome.Text) != "" {
+		ev.textBody(ev.Tool, ev.TargetPath, " (%d lines)")
 	}
 
-	addMeta := func(k, v string) {
-		if k == "" || v == "" {
-			return
-		}
-		ev.Meta = append(ev.Meta, LiveKV{Key: k, Value: mask(v)})
-	}
-
-	switch toolName {
-	case "read_file":
-		if p, ok := parsedArgs["path"].(string); ok {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		}
-		if !outcome.IsError {
-			populateReadFileLive(&ev, outcome, maskForPath, addMeta)
-		}
-
-	case "batch_read":
-		populateBatchReadLive(&ev, parsedArgs, outcome, resolveArgPath, mask, maskForPath, addMeta)
-
-	case "write_file":
-		if p, ok := parsedArgs["path"].(string); ok {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		}
-		if !outcome.IsError {
-			if len(outcome.Diffs) > 0 {
-				d := outcome.Diffs[0]
-				if d.AbsPath != "" {
-					ev.TargetPath = d.AbsPath
-				}
-				if d.Created {
-					addMeta("mode", "new")
-				} else {
-					addMeta("mode", "overwrite")
-				}
-			}
-			if len(outcome.ModifiedFiles) > 0 {
-				content := outcome.ModifiedFiles[0].Content
-				addMeta("lines", strconv.Itoa(len(splitRawLines(content))))
-				addMeta("bytes", formatHumanBytes(int64(len(content))))
-			}
-		}
-
-	case "edit":
-		if len(outcome.Diffs) > 0 {
-			ev.TargetPath = outcome.Diffs[0].AbsPath
-			if outcome.Diffs[0].MoveAbsPath != "" {
-				ev.TargetPath = outcome.Diffs[0].MoveAbsPath
-			}
-			if len(outcome.Diffs) > 1 {
-				ev.Count = len(outcome.Diffs)
-				ev.TargetExtra = fmt.Sprintf("+%d files", len(outcome.Diffs)-1)
-				for _, d := range outcome.Diffs {
-					p := d.AbsPath
-					if d.MoveAbsPath != "" {
-						p = d.MoveAbsPath
-					}
-					detail := formatEditEntryDetail(d)
-					ev.Entries = append(ev.Entries, LiveEntry{
-						Path:   p,
-						Detail: detail,
-					})
-				}
-			}
-		} else {
-			if rawInput, ok := parsedArgs["input"].(string); ok {
-				if firstHeaderPath := extractFirstPatchHeaderPath(rawInput); firstHeaderPath != "" {
-					ev.TargetPath, _ = resolveArgPath(firstHeaderPath)
-				}
-			}
-			if !outcome.IsError && strings.TrimSpace(outcome.Text) != "" {
-				ev.Entries = append(ev.Entries, LiveEntry{
-					Badge: "noop",
-					Tone:  "dim",
-					Label: mask(firstLineCompact(outcome.Text, 140)),
-				})
-			}
-		}
-		if !outcome.IsError {
-			for _, ln := range splitNonEmptyLines(outcome.Text) {
-				trimmed := strings.TrimSpace(ln)
-				if strings.HasPrefix(trimmed, "- dropped ") {
-					ev.Entries = append(ev.Entries, LiveEntry{
-						Badge: "drop",
-						Tone:  "yellow",
-						Label: mask(truncateRunes(strings.TrimPrefix(trimmed, "- "), 140)),
-					})
-				}
-			}
-		}
-		if len(outcome.Warnings) > 0 {
-			addMeta("warn", strconv.Itoa(len(outcome.Warnings)))
-			for _, w := range outcome.Warnings {
-				if strings.Contains(w, "BOUNDARY WARNING") {
-					ev.Entries = append(ev.Entries, LiveEntry{
-						Badge: "warn",
-						Tone:  "yellow",
-						Label: mask(truncateRunes(w, 140)),
-					})
-				}
-			}
-		}
-
-	case "grep":
-		populateGrepLive(&ev, parsedArgs, outcome, resolveArgPath, mask, maskForPath, addMeta)
-
-	case "glob":
-		populateGlobLive(&ev, parsedArgs, outcome, resolveArgPath, mask, addMeta)
-
-	case "list_directory":
-		populateListDirLive(&ev, parsedArgs, outcome, resolveArgPath, mask, addMeta)
-
-	case "tree":
-		populateTreeLive(&ev, parsedArgs, outcome, resolveArgPath, mask, addMeta)
-
-	case "exec_command":
-		populateExecLive(&ev, parsedArgs, outcome, durationMs, mask, addMeta)
-
-	case "write_stdin":
-		populateWriteStdinLive(&ev, parsedArgs, outcome, durationMs, mask, addMeta)
-
-	case "git_status":
-		populateGitStatusLive(&ev, parsedArgs, outcome, resolveArgPath, mask, addMeta)
-
-	case "git_log":
-		populateGitLogLive(&ev, parsedArgs, outcome, resolveArgPath, mask, addMeta)
-
-	case "show_diff":
-		populateShowDiffLive(&ev, parsedArgs, outcome, resolveArgPath, mask, addMeta)
-
-	case "git_commit":
-		populateGitCommitLive(&ev, parsedArgs, outcome, resolveArgPath, mask, addMeta)
-
-	case "git_push":
-		populateGitPushLive(&ev, parsedArgs, outcome, resolveArgPath, mask, addMeta)
-
-	case "lsp":
-		populateLSPLive(&ev, parsedArgs, outcome, resolveArgPath, mask, addMeta)
-
-	case "remember", "update_memory_note":
-		key := ""
-		if k, ok := parsedArgs["key"].(string); ok && strings.TrimSpace(k) != "" {
-			key = strings.TrimSpace(k)
-			ev.TargetExtra = key
-			addMeta("key", key)
-		}
-		if v, ok := parsedArgs["value"].(string); ok && strings.TrimSpace(v) != "" {
-			maskedVal := mask(v)
-			valLines, total := capLiveLines(splitRawLines(maskedVal))
-			if total > 1 || len(maskedVal) > 120 {
-				addMeta("lines", strconv.Itoa(total))
-				ev.Body = &LiveBody{
-					Title:      toolName + ": " + key,
-					TitleExtra: fmt.Sprintf(" (%d lines)", total),
-					Kind:       "text",
-					Lines:      valLines,
-					TotalLines: total,
-				}
-			} else {
-				badge := "save"
-				tone := "green"
-				if toolName == "update_memory_note" {
-					badge = "update"
-					tone = "yellow"
-				}
-				ev.Entries = append(ev.Entries, LiveEntry{
-					Badge: badge,
-					Tone:  tone,
-					Label: fmt.Sprintf("%q", firstLineCompact(maskedVal, 120)),
-				})
-			}
-		}
-
-	case "forget_memory_note":
-		if k, ok := parsedArgs["key"].(string); ok && strings.TrimSpace(k) != "" {
-			key := strings.TrimSpace(k)
-			ev.TargetExtra = key
-			addMeta("key", key)
-			if !outcome.IsError {
-				ev.Entries = append(ev.Entries, LiveEntry{
-					Badge: "del",
-					Tone:  "red",
-					Label: key,
-				})
-			}
-		}
-
-	case "recall":
-		ev.TargetPath = ev.Workspace
-		if !outcome.IsError {
-			populateRecallLive(&ev, outcome.Text, mask, addMeta)
-		}
-
-	case "update_plan":
-		populateUpdatePlanLive(&ev, parsedArgs, mask, addMeta)
-
-	case "session_handoff":
-		ev.TargetPath = ev.Workspace
-		if !outcome.IsError {
-			lines, total := capLiveLines(splitRawLines(mask(outcome.Text)))
-			addMeta("lines", strconv.Itoa(total))
-			ev.Body = &LiveBody{
-				Title:      "session_handoff",
-				TitleExtra: fmt.Sprintf("(%d lines)", total),
-				Kind:       "text",
-				Lines:      lines,
-				TotalLines: total,
-			}
-		}
-
-	case "list_projects":
-		if meta, ok := outcome.LiveMeta.(tools.ProjectListLiveMeta); ok && !outcome.IsError {
-			populateListProjectsLive(&ev, meta, mask, addMeta)
-		}
-
-	case "set_project_root":
-		populateProjectSelectionLive(&ev, parsedArgs, outcome, resolveArgPath, addMeta)
-
-	case "get_environment":
-		ev.TargetPath = ev.Workspace
-		if !outcome.IsError {
-			for _, ln := range splitNonEmptyLines(mask(outcome.Text)) {
-				ev.Entries = append(ev.Entries, LiveEntry{Label: truncateRunes(ln, 140)})
-			}
-		}
-
-	case "get_agent_brief":
-		ev.TargetPath = ev.Workspace
-		if !outcome.IsError {
-			lines, total := capLiveLines(splitRawLines(mask(outcome.Text)))
-			addMeta("lines", strconv.Itoa(total))
-			ev.Body = &LiveBody{
-				Title:      "agent_brief",
-				TitleExtra: fmt.Sprintf("(%d lines)", total),
-				Kind:       "text",
-				Lines:      lines,
-				TotalLines: total,
-			}
-		}
-
-	case "get_project_doc":
-		ev.TargetPath = ev.Workspace
-		if !outcome.IsError {
-			lines, total := capLiveLines(splitRawLines(mask(outcome.Text)))
-			addMeta("lines", strconv.Itoa(total))
-			docTitle := "project_doc"
-			for _, ln := range lines {
-				trimmed := strings.TrimSpace(ln)
-				var src string
-				switch {
-				case strings.HasPrefix(trimmed, "File: "):
-					src = strings.TrimSpace(strings.TrimPrefix(trimmed, "File: "))
-					if idx := strings.Index(src, " ("); idx > 0 {
-						src = strings.TrimSpace(src[:idx])
-					}
-				case strings.HasPrefix(trimmed, "<!-- source:") && strings.HasSuffix(trimmed, "-->"):
-					src = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, "<!-- source:"), "-->"))
-				}
-				if src != "" {
-					addMeta("source", src)
-					docTitle = "project_doc: " + src
-					break
-				}
-			}
-			ev.Body = &LiveBody{
-				Title:      docTitle,
-				TitleExtra: fmt.Sprintf(" (%d lines)", total),
-				Kind:       "text",
-				Lines:      lines,
-				TotalLines: total,
-			}
-		}
-
-	case "skills_list":
-		if !outcome.IsError {
-			populateSkillsListLive(&ev, outcome.Text, mask)
-		}
-
-	case "skills_read":
-		if name, ok := parsedArgs["name"].(string); ok {
-			ev.TargetExtra = strings.TrimSpace(name)
-		}
-		resName := ""
-		if res, ok := parsedArgs["resource"].(string); ok && strings.TrimSpace(res) != "" {
-			resName = strings.TrimSpace(res)
-			addMeta("resource", resName)
-		}
-		if off, ok := numericArg(parsedArgs["offset"]); ok && off > 0 {
-			addMeta("offset", strconv.Itoa(off))
-		}
-		if lim, ok := numericArg(parsedArgs["limit"]); ok && lim > 0 {
-			addMeta("limit", strconv.Itoa(lim))
-		}
-		if !outcome.IsError {
-			lines, total := capLiveLines(splitRawLines(mask(outcome.Text)))
-			addMeta("lines", strconv.Itoa(total))
-			title := "skill"
-			if ev.TargetExtra != "" {
-				title = "skill: " + ev.TargetExtra
-				if resName != "" {
-					title += "/" + resName
-				}
-			}
-			ev.Body = &LiveBody{
-				Title:      title,
-				TitleExtra: fmt.Sprintf(" (%d lines)", total),
-				Kind:       "text",
-				Lines:      lines,
-				TotalLines: total,
-			}
-		}
-
-	case "view_image":
-		if p, ok := parsedArgs["path"].(string); ok {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-		}
-		if im, ok := outcome.LiveMeta.(tools.ImageLiveMeta); ok {
-			if im.AbsPath != "" {
-				ev.TargetPath = im.AbsPath
-			}
-			addMeta("size", fmt.Sprintf("%dx%d", im.Width, im.Height))
-			addMeta("bytes", formatHumanBytes(int64(im.Bytes)))
-			if im.MIMEType != "" {
-				addMeta("mime", im.MIMEType)
-			}
-			dimDetail := fmt.Sprintf("%dx%d", im.Width, im.Height)
-			if im.OriginalWidth > 0 && im.OriginalHeight > 0 && (im.OriginalWidth != im.Width || im.OriginalHeight != im.Height) {
-				dimDetail = fmt.Sprintf("%dx%d -> %dx%d", im.OriginalWidth, im.OriginalHeight, im.Width, im.Height)
-			}
-			ev.Entries = append(ev.Entries, LiveEntry{
-				Badge:  "img",
-				Tone:   "cyan",
-				Path:   ev.TargetPath,
-				Detail: fmt.Sprintf("(%s · %s · %s)", dimDetail, im.MIMEType, formatHumanBytes(int64(im.Bytes))),
-			})
-		}
-
-	case "pack_to_frames":
-		if pm, ok := outcome.LiveMeta.(tools.PackLiveMeta); ok {
-			addMeta("sources", strconv.Itoa(len(pm.Sources)))
-			if pm.Mode != "" {
-				addMeta("mode", pm.Mode)
-			}
-			if pm.Skipped {
-				addMeta("skipped", pm.SkipReason)
-			} else {
-				addMeta("frames", strconv.Itoa(pm.FrameCount))
-				if pm.Width > 0 && pm.Height > 0 {
-					addMeta("size", fmt.Sprintf("%dx%d", pm.Width, pm.Height))
-				}
-			}
-			for _, src := range pm.Sources {
-				ev.Entries = append(ev.Entries, LiveEntry{
-					Badge: "src",
-					Tone:  "cyan",
-					Label: mask(src),
-				})
-			}
-			for i, sp := range pm.SavedPaths {
-				ev.Entries = append(ev.Entries, LiveEntry{
-					Badge: fmt.Sprintf("frame %d", i+1),
-					Tone:  "green",
-					Path:  sp,
-				})
-			}
-			if !outcome.IsError {
-				if first := firstLineCompact(mask(outcome.Text), 140); first != "" {
-					tone := "dim"
-					if pm.Skipped {
-						tone = "yellow"
-					}
-					ev.Entries = append(ev.Entries, LiveEntry{
-						Badge: "info",
-						Tone:  tone,
-						Label: first,
-					})
-				}
-			}
-		}
-
-	case "clock_curr_time":
-		if !outcome.IsError {
-			for _, ln := range splitNonEmptyLines(outcome.Text) {
-				if after, ok := strings.CutPrefix(ln, "Local:"); ok {
-					addMeta("value", strings.TrimSpace(after))
-				}
-				ev.Entries = append(ev.Entries, LiveEntry{
-					Badge: "time",
-					Tone:  "cyan",
-					Label: truncateRunes(ln, 140),
-				})
-			}
-		}
-
-	default:
-		if !outcome.IsError && strings.TrimSpace(outcome.Text) != "" {
-			lines, total := capLiveLines(splitRawLines(mask(outcome.Text)))
-			addMeta("lines", strconv.Itoa(total))
-			ev.Body = &LiveBody{
-				Title:      toolName,
-				TitlePath:  ev.TargetPath,
-				TitleExtra: fmt.Sprintf(" (%d lines)", total),
-				Kind:       "text",
-				Lines:      lines,
-				TotalLines: total,
-			}
-		}
-	}
-
-	// Universal detailed error card whenever any tool fails with multi-line or long output.
 	if outcome.IsError && ev.Body == nil && strings.TrimSpace(outcome.Text) != "" {
-		maskedErr := maskForPath(ev.TargetPath, outcome.Text)
-		errLines, total := capLiveLines(splitRawLines(maskedErr))
-		if total > 1 || len(maskedErr) > 120 {
-			errTitleExtra := ev.TargetExtra
-			if errTitleExtra != "" && !strings.HasPrefix(errTitleExtra, ":") && !strings.HasPrefix(errTitleExtra, " ") {
-				errTitleExtra = " (" + errTitleExtra + ")"
-			}
-			ev.Body = &LiveBody{
-				Title:      toolName + " error",
-				TitlePath:  ev.TargetPath,
-				TitleExtra: errTitleExtra,
-				Badge:      "error",
-				BadgeTone:  "red",
-				Kind:       "error",
-				Lines:      errLines,
-				TotalLines: total,
-			}
-		}
+		ev.errorBody()
 	}
-
 	if len(diagLines) > 0 {
 		ev.Diagnostics = make([]string, len(diagLines))
 		for i, line := range diagLines {
-			ev.Diagnostics[i] = mask(line)
+			ev.Diagnostics[i] = ev.maskText(line)
 		}
 	}
-
 	if len(outcome.Diffs) > 0 {
-		ev.Diffs = make([]hashline.FileDiff, len(outcome.Diffs))
-		for i, d := range outcome.Diffs {
-			cp := d
-			diffPath := d.AbsPath
-			if diffPath == "" {
-				diffPath = d.RelPath
-			}
-			if len(d.Hunks) > 0 {
-				cp.Hunks = make([]hashline.DiffHunk, len(d.Hunks))
-				for hi, h := range d.Hunks {
-					hc := h
-					hc.Context = maskForPath(diffPath, h.Context)
-					if len(h.Lines) > 0 {
-						hc.Lines = make([]hashline.DiffLine, len(h.Lines))
-						for li, ln := range h.Lines {
-							lc := ln
-							lc.Text = maskForPath(diffPath, ln.Text)
-							hc.Lines[li] = lc
-						}
-					}
-					cp.Hunks[hi] = hc
-				}
-			}
-			ev.Diffs[i] = cp
-		}
+		ev.copyDiffs()
 	}
-
-	return ev
+	return ev.ToolLiveEvent
 }
 
-func populateReadFileLive(ev *ToolLiveEvent, outcome tools.ToolOutcome, maskForPath func(string, string) string, addMeta func(string, string)) {
-	var bodyText string
-	var tag string
-	var fromCache, folded, truncated bool
-	if res, ok := outcome.LiveMeta.(search.ReadResult); ok {
+func (ev *liveEventBuilder) errorBody() {
+	masked := ev.maskForPath(ev.TargetPath, ev.outcome.Text)
+	lines, total := capLiveLines(splitRawLines(masked))
+	if total <= 1 && len(masked) <= 120 {
+		return
+	}
+	extra := ev.TargetExtra
+	if extra != "" && !strings.HasPrefix(extra, ":") && !strings.HasPrefix(extra, " ") {
+		extra = " (" + extra + ")"
+	}
+	ev.Body = &LiveBody{
+		Title:      ev.Tool + " error",
+		TitlePath:  ev.TargetPath,
+		TitleExtra: extra,
+		Badge:      "error",
+		BadgeTone:  "red",
+		Kind:       "error",
+		Lines:      lines,
+		TotalLines: total,
+	}
+}
+
+func (ev *liveEventBuilder) copyDiffs() {
+	ev.Diffs = make([]hashline.FileDiff, len(ev.outcome.Diffs))
+	for i, d := range ev.outcome.Diffs {
+		ev.Diffs[i] = d
+		if len(d.Hunks) == 0 {
+			continue
+		}
+		path := d.AbsPath
+		if path == "" {
+			path = d.RelPath
+		}
+		hunks := make([]hashline.DiffHunk, len(d.Hunks))
+		ev.Diffs[i].Hunks = hunks
+		for j, h := range d.Hunks {
+			hunks[j] = h
+			hunks[j].Context = ev.maskForPath(path, h.Context)
+			if len(h.Lines) == 0 {
+				continue
+			}
+			lines := make([]hashline.DiffLine, len(h.Lines))
+			hunks[j].Lines = lines
+			for k, line := range h.Lines {
+				line.Text = ev.maskForPath(path, line.Text)
+				lines[k] = line
+			}
+		}
+	}
+}
+
+func (ev *liveEventBuilder) populateWriteFile() {
+	ev.setTargetPath("")
+	if ev.outcome.IsError {
+		return
+	}
+	if len(ev.outcome.Diffs) > 0 {
+		d := &ev.outcome.Diffs[0]
+		if d.AbsPath != "" {
+			ev.TargetPath = d.AbsPath
+		}
+		if d.Created {
+			ev.addMeta("mode", "new")
+		} else {
+			ev.addMeta("mode", "overwrite")
+		}
+	}
+	if len(ev.outcome.ModifiedFiles) > 0 {
+		content := ev.outcome.ModifiedFiles[0].Content
+		ev.addMeta("lines", strconv.Itoa(len(splitRawLines(content))))
+		ev.addMeta("bytes", formatHumanBytes(int64(len(content))))
+	}
+}
+
+func editTarget(d *hashline.FileDiff) string {
+	if d.MoveAbsPath != "" {
+		return d.MoveAbsPath
+	}
+	return d.AbsPath
+}
+
+func (ev *liveEventBuilder) populateEdit() {
+	diffs := ev.outcome.Diffs
+	if len(diffs) > 0 {
+		ev.TargetPath = editTarget(&diffs[0])
+		if len(diffs) > 1 {
+			ev.Count = len(diffs)
+			ev.TargetExtra = fmt.Sprintf("+%d files", len(diffs)-1)
+			ev.Entries = make([]LiveEntry, len(diffs))
+			for i := range diffs {
+				ev.Entries[i] = LiveEntry{Path: editTarget(&diffs[i]), Detail: formatEditEntryDetail(diffs[i])}
+			}
+		}
+	} else {
+		rawInput, _ := ev.args["input"].(string)
+		if path := extractFirstPatchHeaderPath(rawInput); path != "" {
+			ev.TargetPath, _ = ev.resolvePath(path)
+		}
+		if !ev.outcome.IsError && strings.TrimSpace(ev.outcome.Text) != "" {
+			ev.Entries = append(ev.Entries, LiveEntry{
+				Badge: "noop",
+				Tone:  "dim",
+				Label: ev.maskText(firstLineCompact(ev.outcome.Text, 140)),
+			})
+		}
+	}
+	ev.addEditNotices()
+}
+
+func (ev *liveEventBuilder) addEditNotices() {
+	if !ev.outcome.IsError {
+		for _, ln := range splitNonEmptyLines(ev.outcome.Text) {
+			if detail, ok := strings.CutPrefix(strings.TrimSpace(ln), "- "); ok && strings.HasPrefix(detail, "dropped ") {
+				ev.Entries = append(ev.Entries, LiveEntry{
+					Badge: "drop",
+					Tone:  "yellow",
+					Label: ev.maskText(truncateRunes(detail, 140)),
+				})
+			}
+		}
+	}
+	if len(ev.outcome.Warnings) == 0 {
+		return
+	}
+	ev.addMeta("warn", strconv.Itoa(len(ev.outcome.Warnings)))
+	for _, w := range ev.outcome.Warnings {
+		if strings.Contains(w, "BOUNDARY WARNING") {
+			ev.Entries = append(ev.Entries, LiveEntry{
+				Badge: "warn",
+				Tone:  "yellow",
+				Label: ev.maskText(truncateRunes(w, 140)),
+			})
+		}
+	}
+}
+
+func (ev *liveEventBuilder) populateMemoryNote() {
+	key, _ := ev.args["key"].(string)
+	key = strings.TrimSpace(key)
+	ev.TargetExtra = key
+	ev.addMeta("key", key)
+	if ev.Tool == "forget_memory_note" {
+		if key != "" && !ev.outcome.IsError {
+			ev.Entries = append(ev.Entries, LiveEntry{Badge: "del", Tone: "red", Label: key})
+		}
+		return
+	}
+	value, _ := ev.args["value"].(string)
+	if strings.TrimSpace(value) == "" {
+		return
+	}
+	masked := ev.maskText(value)
+	lines, total := capLiveLines(splitRawLines(masked))
+	if total > 1 || len(masked) > 120 {
+		ev.addMeta("lines", strconv.Itoa(total))
+		ev.Body = &LiveBody{
+			Title:      ev.Tool + ": " + key,
+			TitleExtra: fmt.Sprintf(" (%d lines)", total),
+			Kind:       "text",
+			Lines:      lines,
+			TotalLines: total,
+		}
+		return
+	}
+	badge, tone := "save", "green"
+	if ev.Tool == "update_memory_note" {
+		badge, tone = "update", "yellow"
+	}
+	ev.Entries = append(ev.Entries, LiveEntry{
+		Badge: badge,
+		Tone:  tone,
+		Label: fmt.Sprintf("%q", firstLineCompact(masked, 120)),
+	})
+}
+
+func (ev *liveEventBuilder) textBody(title, path, lineFormat string) {
+	lines, total := capLiveLines(splitRawLines(ev.maskText(ev.outcome.Text)))
+	ev.addMeta("lines", strconv.Itoa(total))
+	ev.Body = &LiveBody{
+		Title:      title,
+		TitlePath:  path,
+		TitleExtra: fmt.Sprintf(lineFormat, total),
+		Kind:       "text",
+		Lines:      lines,
+		TotalLines: total,
+	}
+}
+
+func (ev *liveEventBuilder) populateWorkspaceText() {
+	ev.TargetPath = ev.Workspace
+	if ev.outcome.IsError {
+		return
+	}
+	title := strings.TrimPrefix(ev.Tool, "get_")
+	if ev.Tool != "get_project_doc" {
+		ev.textBody(title, "", "(%d lines)")
+		return
+	}
+	ev.textBody(title, "", " (%d lines)")
+	for _, ln := range ev.Body.Lines {
+		trimmed := strings.TrimSpace(ln)
+		var src string
+		if file, ok := strings.CutPrefix(trimmed, "File: "); ok {
+			src, _, _ = strings.Cut(strings.TrimSpace(file), " (")
+			src = strings.TrimSpace(src)
+		} else if source, ok := strings.CutPrefix(trimmed, "<!-- source:"); ok {
+			if source, ok := strings.CutSuffix(source, "-->"); ok {
+				src = strings.TrimSpace(source)
+			}
+		}
+		if src != "" {
+			ev.addMeta("source", src)
+			ev.Body.Title = "project_doc: " + src
+			return
+		}
+	}
+}
+
+func (ev *liveEventBuilder) populateSkillsRead() {
+	name, _ := ev.args["name"].(string)
+	ev.TargetExtra = strings.TrimSpace(name)
+	resource, _ := ev.args["resource"].(string)
+	resource = strings.TrimSpace(resource)
+	ev.addMeta("resource", resource)
+	if off, ok := numericArg(ev.args["offset"]); ok && off > 0 {
+		ev.addMeta("offset", strconv.Itoa(off))
+	}
+	if lim, ok := numericArg(ev.args["limit"]); ok && lim > 0 {
+		ev.addMeta("limit", strconv.Itoa(lim))
+	}
+	if ev.outcome.IsError {
+		return
+	}
+	title := "skill"
+	if ev.TargetExtra != "" {
+		title = "skill: " + ev.TargetExtra
+		if resource != "" {
+			title += "/" + resource
+		}
+	}
+	ev.textBody(title, "", " (%d lines)")
+}
+
+func (ev *liveEventBuilder) populateViewImage() {
+	ev.setTargetPath("")
+	im, ok := ev.outcome.LiveMeta.(tools.ImageLiveMeta)
+	if !ok {
+		return
+	}
+	if im.AbsPath != "" {
+		ev.TargetPath = im.AbsPath
+	}
+	size := fmt.Sprintf("%dx%d", im.Width, im.Height)
+	byteSize := formatHumanBytes(int64(im.Bytes))
+	ev.addMeta("size", size)
+	ev.addMeta("bytes", byteSize)
+	ev.addMeta("mime", im.MIMEType)
+	if im.OriginalWidth > 0 && im.OriginalHeight > 0 && (im.OriginalWidth != im.Width || im.OriginalHeight != im.Height) {
+		size = fmt.Sprintf("%dx%d -> %s", im.OriginalWidth, im.OriginalHeight, size)
+	}
+	ev.Entries = append(ev.Entries, LiveEntry{
+		Badge:  "img",
+		Tone:   "cyan",
+		Path:   ev.TargetPath,
+		Detail: fmt.Sprintf("(%s · %s · %s)", size, im.MIMEType, byteSize),
+	})
+}
+
+func (ev *liveEventBuilder) populatePackToFrames() {
+	pm, ok := ev.outcome.LiveMeta.(tools.PackLiveMeta)
+	if !ok {
+		return
+	}
+	ev.addMeta("sources", strconv.Itoa(len(pm.Sources)))
+	ev.addMeta("mode", pm.Mode)
+	if pm.Skipped {
+		ev.addMeta("skipped", pm.SkipReason)
+	} else {
+		ev.addMeta("frames", strconv.Itoa(pm.FrameCount))
+		if pm.Width > 0 && pm.Height > 0 {
+			ev.addMeta("size", fmt.Sprintf("%dx%d", pm.Width, pm.Height))
+		}
+	}
+	for _, src := range pm.Sources {
+		ev.Entries = append(ev.Entries, LiveEntry{Badge: "src", Tone: "cyan", Label: ev.maskText(src)})
+	}
+	for i, path := range pm.SavedPaths {
+		ev.Entries = append(ev.Entries, LiveEntry{Badge: fmt.Sprintf("frame %d", i+1), Tone: "green", Path: path})
+	}
+	if ev.outcome.IsError {
+		return
+	}
+	if first := firstLineCompact(ev.maskText(ev.outcome.Text), 140); first != "" {
+		tone := "dim"
+		if pm.Skipped {
+			tone = "yellow"
+		}
+		ev.Entries = append(ev.Entries, LiveEntry{Badge: "info", Tone: tone, Label: first})
+	}
+}
+
+func (ev *liveEventBuilder) populateClock() {
+	if ev.outcome.IsError {
+		return
+	}
+	for _, ln := range splitNonEmptyLines(ev.outcome.Text) {
+		if after, ok := strings.CutPrefix(ln, "Local:"); ok {
+			ev.addMeta("value", strings.TrimSpace(after))
+		}
+		ev.Entries = append(ev.Entries, LiveEntry{Badge: "time", Tone: "cyan", Label: truncateRunes(ln, 140)})
+	}
+}
+
+func (ev *liveEventBuilder) setTargetPath(fallback string) {
+	p, _ := ev.args["path"].(string)
+	if strings.TrimSpace(p) == "" {
+		ev.TargetPath = fallback
+		return
+	}
+	ev.TargetPath, ev.TargetExtra = ev.resolvePath(p)
+}
+
+func (ev *liveEventBuilder) populateReadFile() {
+	ev.setTargetPath("")
+	if ev.outcome.IsError {
+		return
+	}
+	res, ok := ev.outcome.LiveMeta.(search.ReadResult)
+	bodyText := ev.outcome.Text
+	if ok {
+		bodyText = res.Output
 		if res.CanonicalPath != "" {
 			ev.TargetPath = res.CanonicalPath
 		}
-		tag = res.Tag
-		fromCache = res.FromCache
-		folded = res.Folded
-		truncated = res.Truncated
-		bodyText = res.Output
-	} else {
-		bodyText = outcome.Text
 	}
 
-	bodyText = maskForPath(ev.TargetPath, bodyText)
+	bodyText = ev.maskForPath(ev.TargetPath, bodyText)
 	rawLines := stripHashlineHeaderLine(splitRawLines(bodyText))
 	lines, total := capLiveLines(rawLines)
 
-	addMeta("lines", strconv.Itoa(total))
-	if fromCache {
-		addMeta("cached", "true")
+	ev.addMeta("lines", strconv.Itoa(total))
+	badge, badgeTone := "", ""
+	if res.FromCache {
+		ev.addMeta("cached", "true")
+		badge, badgeTone = "cached", "dim"
 	}
-	if folded {
-		addMeta("folded", "true")
+	if res.Folded {
+		ev.addMeta("folded", "true")
 	}
-	if truncated {
-		addMeta("truncated", "true")
+	if res.Truncated {
+		ev.addMeta("truncated", "true")
 	}
 
 	var extraParts []string
 	if ev.TargetExtra != "" && ev.TargetPath != "" {
 		extraParts = append(extraParts, ev.TargetExtra)
 	}
-	if tag != "" {
-		extraParts = append(extraParts, "[#"+tag+"]")
+	if res.Tag != "" {
+		extraParts = append(extraParts, "[#"+res.Tag+"]")
 	}
 	extraParts = append(extraParts, fmt.Sprintf("(%d lines · %s)", total, formatHumanBytes(int64(len(bodyText)))))
-	if folded {
+	if res.Folded {
 		extraParts = append(extraParts, "[folded]")
 	}
-	if truncated {
+	if res.Truncated {
 		extraParts = append(extraParts, "[truncated]")
-	}
-
-	badge := ""
-	badgeTone := ""
-	if fromCache {
-		badge = "cached"
-		badgeTone = "dim"
 	}
 
 	title := ""
 	titlePath := ev.TargetPath
 	if titlePath == "" {
-		title = ev.TargetExtra
-		if title == "" {
-			title = "read_file"
-		}
+		title = cmp.Or(ev.TargetExtra, "read_file")
 	}
 
 	titleExtra := strings.Join(extraParts, " ")
-	if titlePath != "" && strings.HasPrefix(titleExtra, ":") {
-		// Keep ":45-62" attached directly to path without leading space.
-		ev.Body = &LiveBody{
-			Title:      title,
-			TitlePath:  titlePath,
-			TitleExtra: titleExtra,
-			Badge:      badge,
-			BadgeTone:  badgeTone,
-			Kind:       "code",
-			Lines:      lines,
-			TotalLines: total,
-		}
-		return
+	// Keep ":45-62" attached directly to path without leading space.
+	if titlePath == "" || !strings.HasPrefix(titleExtra, ":") {
+		titleExtra = " " + titleExtra
 	}
 	ev.Body = &LiveBody{
 		Title:      title,
 		TitlePath:  titlePath,
-		TitleExtra: " " + titleExtra,
+		TitleExtra: titleExtra,
 		Badge:      badge,
 		BadgeTone:  badgeTone,
 		Kind:       "code",
@@ -716,261 +603,193 @@ func populateReadFileLive(ev *ToolLiveEvent, outcome tools.ToolOutcome, maskForP
 	}
 }
 
-func populateBatchReadLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	maskForPath func(string, string) string,
-	addMeta func(string, string),
-) {
-	reqs, _ := parsedArgs["requests"].([]any)
-	res, hasRes := outcome.LiveMeta.(search.BatchReadResult)
-
-	totalItems := len(reqs)
-	if hasRes && len(res.Items) > totalItems {
-		totalItems = len(res.Items)
+func (ev *liveEventBuilder) populateBatchRead() {
+	reqs, _ := ev.args["requests"].([]any)
+	res, _ := ev.outcome.LiveMeta.(search.BatchReadResult)
+	ev.Count = max(len(reqs), len(res.Items))
+	if ev.Count == 0 {
+		return
 	}
-	ev.Count = totalItems
-	if totalItems > 0 {
-		addMeta("items", strconv.Itoa(totalItems))
-	}
-
-	for i := 0; i < totalItems; i++ {
-		var rawReq map[string]any
+	ev.addMeta("items", strconv.Itoa(ev.Count))
+	ev.Entries = make([]LiveEntry, ev.Count)
+	for i := range ev.Count {
+		var req map[string]any
 		if i < len(reqs) {
-			rawReq, _ = reqs[i].(map[string]any)
+			req, _ = reqs[i].(map[string]any)
 		}
 		var item search.BatchItemResult
-		if hasRes && i < len(res.Items) {
+		if i < len(res.Items) {
 			item = res.Items[i]
 		}
-		kind := item.Kind
-		if kind == "" && rawReq != nil {
-			kind, _ = rawReq["kind"].(string)
+		if item.Kind == "" {
+			item.Kind, _ = req["kind"].(string)
 		}
-		badge := fmt.Sprintf("[%d/%d] %s", i+1, totalItems, kind)
-
-		entry := LiveEntry{
-			Badge: badge,
-			Tone:  "cyan",
-		}
-		if item.Error != "" {
-			entry.Tone = "red"
-		} else if item.Deduplicated {
-			entry.Tone = "dim"
-		} else if item.Truncated {
-			entry.Tone = "yellow"
-		}
-
-		switch kind {
+		entry := &ev.Entries[i]
+		entry.Badge = fmt.Sprintf("[%d/%d] %s", i+1, ev.Count, item.Kind)
+		entry.Tone = batchTone(&item)
+		var details []string
+		switch item.Kind {
 		case "read":
-			rawPath, _ := rawReq["path"].(string)
-			absP, sel := resolveArgPath(rawPath)
-			if item.ReadMeta != nil && item.ReadMeta.CanonicalPath != "" {
-				absP = item.ReadMeta.CanonicalPath
-			}
-			entry.Path = absP
-			if absP == "" {
-				entry.Label = mask(rawPath)
-			} else if sel != "" {
-				entry.Label = sel
-			}
-
-			var details []string
-			if item.ReadMeta != nil {
-				if item.ReadMeta.Tag != "" {
-					details = append(details, "[#"+item.ReadMeta.Tag+"]")
-				}
-				if item.ReadMeta.FromCache {
-					details = append(details, "(cached)")
-				}
-			}
-			bodyLines := stripHashlineHeaderLine(splitRawLines(maskForPath(absP, item.Output)))
-			if len(bodyLines) > 0 && item.Error == "" && !item.Deduplicated {
-				details = append(details, fmt.Sprintf("(%d lines)", len(bodyLines)))
-				entry.Snippet = previewBatchReadLines(bodyLines, batchReadPreviewLine)
-			}
-			if item.Deduplicated {
-				details = append(details, fmt.Sprintf("(dup of #%d)", item.DuplicateOf))
-			}
-			if item.Truncated {
-				details = append(details, "[truncated]")
-			}
-			if item.Error != "" {
-				details = append(details, "[error: "+mask(firstLineCompact(item.Error, 80))+"]")
-			}
-			entry.Detail = strings.Join(details, " ")
-
+			details = ev.batchFile(entry, req, &item)
 		case "grep":
-			entry.Tone = "magenta"
-			if item.Error != "" {
-				entry.Tone = "red"
-			}
-			pat, _ := rawReq["pattern"].(string)
-			subPath, _ := rawReq["path"].(string)
-			incGlob, _ := rawReq["include_glob"].(string)
-			label := fmt.Sprintf("%q", mask(truncateRunes(strings.TrimSpace(pat), 60)))
-			if strings.TrimSpace(subPath) != "" {
-				if absP, _ := resolveArgPath(subPath); absP != "" {
-					entry.Path = absP
-					label += " in"
-				} else {
-					label += " in " + strings.TrimSpace(subPath)
-				}
-			}
-			entry.Label = label
-
-			var details []string
-			if strings.TrimSpace(incGlob) != "" {
-				details = append(details, fmt.Sprintf("[glob=%s]", strings.TrimSpace(incGlob)))
-			}
-			if item.GrepMeta != nil {
-				details = append(details, fmt.Sprintf("(%d matches · %d files)", item.GrepMeta.MatchCount, item.GrepMeta.FileCount))
-				for _, f := range item.GrepMeta.Files {
-					child := LiveEntry{
-						Path:   f.AbsPath,
-						Detail: fmt.Sprintf("(%d)", f.MatchCount),
-					}
-					if f.IsArtifact || f.AbsPath == "" {
-						child.Path = ""
-						child.Label = f.DisplayPath
-					}
-					for mi, m := range f.Matches {
-						if mi >= batchGrepPreviewLine {
-							break
-						}
-						child.Snippet = append(child.Snippet, fmt.Sprintf("%d: %s", m.Line, maskForPath(f.AbsPath, truncateRunes(strings.TrimSpace(m.Text), maxLiveSnippetRunes))))
-					}
-					entry.Children = append(entry.Children, child)
-				}
-			}
-			if item.Deduplicated {
-				details = append(details, fmt.Sprintf("(dup of #%d)", item.DuplicateOf))
-			}
-			if item.Truncated {
-				details = append(details, "[truncated]")
-			}
-			if item.Error != "" {
-				details = append(details, "[error: "+mask(firstLineCompact(item.Error, 80))+"]")
-			}
-			entry.Detail = strings.Join(details, " ")
-
+			details = ev.batchGrep(entry, req, item.GrepMeta)
 		case "glob":
-			pat, _ := rawReq["pattern"].(string)
-			subPath, _ := rawReq["path"].(string)
-			label := fmt.Sprintf("%q", mask(truncateRunes(strings.TrimSpace(pat), 60)))
-			if strings.TrimSpace(subPath) != "" {
-				if absP, _ := resolveArgPath(subPath); absP != "" {
-					entry.Path = absP
-					label += " in"
-				} else {
-					label += " in " + strings.TrimSpace(subPath)
-				}
+			entry.Label, entry.Path = ev.batchScopedLabel(req)
+			if meta := item.GlobMeta; meta != nil {
+				details = append(details, fmt.Sprintf("(%d files)", len(meta.Matches)))
+				entry.Children = globEntries(meta)
 			}
-			entry.Label = label
-
-			var details []string
-			if item.GlobMeta != nil {
-				details = append(details, fmt.Sprintf("(%d files)", len(item.GlobMeta.Matches)))
-				for _, m := range item.GlobMeta.Matches {
-					absMatch := m
-					if item.GlobMeta.RootAbs != "" && !filepath.IsAbs(m) {
-						absMatch = filepath.Join(item.GlobMeta.RootAbs, filepath.FromSlash(m))
-					}
-					entry.Children = append(entry.Children, LiveEntry{Path: absMatch})
-				}
-			}
-			if item.Deduplicated {
-				details = append(details, fmt.Sprintf("(dup of #%d)", item.DuplicateOf))
-			}
-			if item.Error != "" {
-				details = append(details, "[error: "+mask(firstLineCompact(item.Error, 80))+"]")
-			}
-			entry.Detail = strings.Join(details, " ")
-
 		default:
-			entry.Label = mask(item.Label)
-			if item.Error != "" {
-				entry.Detail = "[error: " + mask(firstLineCompact(item.Error, 80)) + "]"
-			}
+			entry.Label = ev.maskText(item.Label)
 		}
-
-		ev.Entries = append(ev.Entries, entry)
+		entry.Detail = ev.batchDetail(&item, details)
 	}
 }
 
-func populateGrepLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	maskForPath func(string, string) string,
-	addMeta func(string, string),
-) {
-	if pat, ok := parsedArgs["pattern"].(string); ok {
-		ev.Pattern = mask(truncateRunes(strings.TrimSpace(pat), 80))
+func batchTone(item *search.BatchItemResult) string {
+	switch {
+	case item.Error != "":
+		return "red"
+	case item.Kind == "grep":
+		return "magenta"
+	case item.Deduplicated:
+		return "dim"
+	case item.Truncated:
+		return "yellow"
+	default:
+		return "cyan"
 	}
-	if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-		ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
+}
+
+func (ev *liveEventBuilder) batchGrep(entry *LiveEntry, req map[string]any, meta *search.GrepResult) []string {
+	entry.Label, entry.Path = ev.batchScopedLabel(req)
+	var details []string
+	incGlob, _ := req["include_glob"].(string)
+	if glob := strings.TrimSpace(incGlob); glob != "" {
+		details = append(details, fmt.Sprintf("[glob=%s]", glob))
+	}
+	if meta == nil {
+		return details
+	}
+	details = append(details, fmt.Sprintf("(%d matches · %d files)", meta.MatchCount, meta.FileCount))
+	for i := range meta.Files {
+		f := &meta.Files[i]
+		matches := f.Matches[:min(len(f.Matches), batchGrepPreviewLine)]
+		entry.Children = append(entry.Children, ev.grepEntry(f, fmt.Sprintf("(%d)", f.MatchCount), matches))
+	}
+	return details
+}
+
+func (ev *liveEventBuilder) batchFile(entry *LiveEntry, req map[string]any, item *search.BatchItemResult) []string {
+	rawPath, _ := req["path"].(string)
+	absP, sel := ev.resolvePath(rawPath)
+	var details []string
+	if meta := item.ReadMeta; meta != nil {
+		if meta.CanonicalPath != "" {
+			absP = meta.CanonicalPath
+		}
+		if meta.Tag != "" {
+			details = append(details, "[#"+meta.Tag+"]")
+		}
+		if meta.FromCache {
+			details = append(details, "(cached)")
+		}
+	}
+	entry.Path = absP
+	if absP == "" {
+		entry.Label = ev.maskText(rawPath)
 	} else {
-		ev.TargetPath = ev.Workspace
+		entry.Label = sel
 	}
+	bodyLines := stripHashlineHeaderLine(splitRawLines(ev.maskForPath(absP, item.Output)))
+	if len(bodyLines) > 0 && item.Error == "" && !item.Deduplicated {
+		details = append(details, fmt.Sprintf("(%d lines)", len(bodyLines)))
+		entry.Snippet = previewBatchReadLines(bodyLines, batchReadPreviewLine)
+	}
+	return details
+}
+
+func (ev *liveEventBuilder) batchScopedLabel(req map[string]any) (label, path string) {
+	pattern, _ := req["pattern"].(string)
+	label = fmt.Sprintf("%q", ev.maskText(truncateRunes(strings.TrimSpace(pattern), 60)))
+	raw, _ := req["path"].(string)
+	scope := strings.TrimSpace(raw)
+	if scope == "" {
+		return label, ""
+	}
+	if abs, _ := ev.resolvePath(scope); abs != "" {
+		return label + " in", abs
+	}
+	return label + " in " + scope, ""
+}
+
+func (ev *liveEventBuilder) batchDetail(item *search.BatchItemResult, details []string) string {
+	switch item.Kind {
+	case "read", "grep", "glob":
+		if item.Deduplicated {
+			details = append(details, fmt.Sprintf("(dup of #%d)", item.DuplicateOf))
+		}
+		if item.Kind != "glob" && item.Truncated {
+			details = append(details, "[truncated]")
+		}
+	}
+	if item.Error != "" {
+		details = append(details, "[error: "+ev.maskText(firstLineCompact(item.Error, 80))+"]")
+	}
+	return strings.Join(details, " ")
+}
+
+func (ev *liveEventBuilder) searchPattern() string {
+	pat, _ := ev.args["pattern"].(string)
+	return ev.maskText(truncateRunes(strings.TrimSpace(pat), 80))
+}
+
+func (ev *liveEventBuilder) populateGrep() {
+	ev.Pattern = ev.searchPattern()
+	ev.setTargetPath(ev.Workspace)
 
 	var opts []string
-	if g, ok := parsedArgs["include_glob"].(string); ok && strings.TrimSpace(g) != "" {
+	if g, ok := ev.args["include_glob"].(string); ok && strings.TrimSpace(g) != "" {
 		opts = append(opts, "glob="+strings.TrimSpace(g))
 	}
-	if ic, ok := parsedArgs["ignore_case"].(bool); ok && ic {
+	if ic, ok := ev.args["ignore_case"].(bool); ok && ic {
 		opts = append(opts, "-i")
 	}
-	if c, ok := numericArg(parsedArgs["context"]); ok && c > 0 {
+	if c, ok := numericArg(ev.args["context"]); ok && c > 0 {
 		opts = append(opts, fmt.Sprintf("-C%d", c))
 	}
-	filesOnly, _ := parsedArgs["files_only"].(bool)
+	filesOnly, _ := ev.args["files_only"].(bool)
 	if filesOnly {
 		opts = append(opts, "files_only")
 	}
-	if sk, ok := numericArg(parsedArgs["skip"]); ok && sk > 0 {
+	if sk, ok := numericArg(ev.args["skip"]); ok && sk > 0 {
 		opts = append(opts, fmt.Sprintf("skip=%d", sk))
 	}
 
-	if res, ok := outcome.LiveMeta.(search.GrepResult); ok && !outcome.IsError {
+	if res, ok := ev.outcome.LiveMeta.(search.GrepResult); ok && !ev.outcome.IsError {
 		if res.UsedRipgrep {
 			opts = append(opts, "rg")
 		} else {
 			opts = append(opts, "go")
 		}
-		if len(opts) > 0 {
-			addMeta("opts", strings.Join(opts, " "))
-		}
-		addMeta("matches", strconv.Itoa(res.MatchCount))
-		addMeta("files", strconv.Itoa(res.FileCount))
+		ev.addMeta("opts", strings.Join(opts, " "))
+		ev.addMeta("matches", strconv.Itoa(res.MatchCount))
+		ev.addMeta("files", strconv.Itoa(res.FileCount))
 		if res.Truncated {
-			addMeta("truncated", "true")
+			ev.addMeta("truncated", "true")
 		}
 
-		for _, f := range res.Files {
+		for i := range res.Files {
+			f := &res.Files[i]
 			detail := fmt.Sprintf("(%d match)", f.MatchCount)
 			if f.MatchCount != 1 {
 				detail = fmt.Sprintf("(%d matches)", f.MatchCount)
 			}
-			entry := LiveEntry{
-				Path:   f.AbsPath,
-				Detail: detail,
+			matches := f.Matches
+			if filesOnly {
+				matches = nil
 			}
-			if f.IsArtifact || f.AbsPath == "" {
-				entry.Path = ""
-				entry.Label = f.DisplayPath
-			}
-			if !filesOnly && len(f.Matches) > 0 {
-				for _, m := range f.Matches {
-					entry.Snippet = append(entry.Snippet, fmt.Sprintf("%d: %s", m.Line, maskForPath(f.AbsPath, truncateRunes(strings.TrimSpace(m.Text), maxLiveSnippetRunes))))
-				}
-			}
-			ev.Entries = append(ev.Entries, entry)
+			ev.Entries = append(ev.Entries, ev.grepEntry(f, detail, matches))
 		}
 		if len(res.Files) == 0 {
 			ev.Entries = append(ev.Entries, LiveEntry{
@@ -981,46 +800,25 @@ func populateGrepLive(
 		return
 	}
 
-	if len(opts) > 0 {
-		addMeta("opts", strings.Join(opts, " "))
-	}
+	ev.addMeta("opts", strings.Join(opts, " "))
 }
 
-func populateGlobLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	addMeta func(string, string),
-) {
-	if pat, ok := parsedArgs["pattern"].(string); ok {
-		ev.Pattern = mask(truncateRunes(strings.TrimSpace(pat), 80))
-	}
-	if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-		ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-	} else {
-		ev.TargetPath = ev.Workspace
-	}
+func (ev *liveEventBuilder) populateGlob() {
+	ev.Pattern = ev.searchPattern()
+	ev.setTargetPath(ev.Workspace)
 
-	if res, ok := outcome.LiveMeta.(search.GlobResult); ok && !outcome.IsError {
+	if res, ok := ev.outcome.LiveMeta.(search.GlobResult); ok && !ev.outcome.IsError {
 		if res.BaseAbs != "" {
 			ev.TargetPath = res.BaseAbs
 		}
-		addMeta("files", strconv.Itoa(len(res.Matches)))
+		ev.addMeta("files", strconv.Itoa(len(res.Matches)))
 		if res.Total > len(res.Matches) {
-			addMeta("total", strconv.Itoa(res.Total))
+			ev.addMeta("total", strconv.Itoa(res.Total))
 		}
 		if res.Partial {
-			addMeta("partial", "true")
+			ev.addMeta("partial", "true")
 		}
-		for _, m := range res.Matches {
-			absMatch := m
-			if res.RootAbs != "" && !filepath.IsAbs(m) {
-				absMatch = filepath.Join(res.RootAbs, filepath.FromSlash(m))
-			}
-			ev.Entries = append(ev.Entries, LiveEntry{Path: absMatch})
-		}
+		ev.Entries = globEntries(&res)
 		if len(res.Matches) == 0 {
 			ev.Entries = append(ev.Entries, LiveEntry{
 				Tone:  "dim",
@@ -1030,38 +828,51 @@ func populateGlobLive(
 	}
 }
 
-func populateListDirLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	addMeta func(string, string),
-) {
-	if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-		ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-	} else {
-		ev.TargetPath = ev.Workspace
+func (ev *liveEventBuilder) grepEntry(f *search.GrepFileSummary, detail string, matches []search.GrepMatchPreview) LiveEntry {
+	entry := LiveEntry{Path: f.AbsPath, Detail: detail}
+	if f.IsArtifact || f.AbsPath == "" {
+		entry.Path = ""
+		entry.Label = f.DisplayPath
 	}
-	if hidden, ok := parsedArgs["include_hidden"].(bool); ok && hidden {
-		addMeta("hidden", "true")
+	for _, m := range matches {
+		text := ev.maskForPath(f.AbsPath, truncateRunes(strings.TrimSpace(m.Text), maxLiveSnippetRunes))
+		entry.Snippet = append(entry.Snippet, fmt.Sprintf("%d: %s", m.Line, text))
+	}
+	return entry
+}
+
+func globEntries(res *search.GlobResult) []LiveEntry {
+	var entries []LiveEntry
+	for _, m := range res.Matches {
+		if res.RootAbs != "" && !filepath.IsAbs(m) {
+			m = filepath.Join(res.RootAbs, filepath.FromSlash(m))
+		}
+		entries = append(entries, LiveEntry{Path: m})
+	}
+	return entries
+}
+
+func (ev *liveEventBuilder) populateListDir() {
+	ev.setTargetPath(ev.Workspace)
+	if hidden, ok := ev.args["include_hidden"].(bool); ok && hidden {
+		ev.addMeta("hidden", "true")
 	}
 
-	if res, ok := outcome.LiveMeta.(search.ListDirResult); ok && !outcome.IsError {
+	if res, ok := ev.outcome.LiveMeta.(search.ListDirResult); ok && !ev.outcome.IsError {
 		if res.AbsPath != "" {
 			ev.TargetPath = res.AbsPath
 		}
-		addMeta("dirs", strconv.Itoa(res.Dirs))
-		addMeta("files", strconv.Itoa(res.Files))
+		ev.addMeta("dirs", strconv.Itoa(res.Dirs))
+		ev.addMeta("files", strconv.Itoa(res.Files))
 		if res.Truncated {
-			addMeta("total", strconv.Itoa(res.Total))
+			ev.addMeta("total", strconv.Itoa(res.Total))
 		}
 		for _, ent := range res.Entries {
 			if ent.IsDir {
 				ev.Entries = append(ev.Entries, LiveEntry{
 					Badge: "dir",
 					Tone:  "cyan",
-					Label: mask(ent.Name) + "/",
+					Label: ev.maskText(ent.Name) + "/",
 				})
 				continue
 			}
@@ -1070,7 +881,7 @@ func populateListDirLive(
 				detail = "(" + formatHumanBytes(ent.Size) + ")"
 			}
 			ev.Entries = append(ev.Entries, LiveEntry{
-				Label:  mask(ent.Name),
+				Label:  ev.maskText(ent.Name),
 				Detail: detail,
 			})
 		}
@@ -1083,30 +894,19 @@ func populateListDirLive(
 	}
 }
 
-func populateTreeLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	addMeta func(string, string),
-) {
-	if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-		ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-	} else {
-		ev.TargetPath = ev.Workspace
-	}
+func (ev *liveEventBuilder) populateTree() {
+	ev.setTargetPath(ev.Workspace)
 
-	if res, ok := outcome.LiveMeta.(search.TreeResult); ok && !outcome.IsError {
+	if res, ok := ev.outcome.LiveMeta.(search.TreeResult); ok && !ev.outcome.IsError {
 		if res.AbsPath != "" {
 			ev.TargetPath = res.AbsPath
 		}
-		addMeta("depth", strconv.Itoa(res.Depth))
-		addMeta("entries", strconv.Itoa(res.Nodes))
+		ev.addMeta("depth", strconv.Itoa(res.Depth))
+		ev.addMeta("entries", strconv.Itoa(res.Nodes))
 		if res.Truncated {
-			addMeta("truncated", "true")
+			ev.addMeta("truncated", "true")
 		}
-		lines, total := capLiveLines(splitRawLines(mask(res.Output)))
+		lines, total := capLiveLines(splitRawLines(ev.maskText(res.Output)))
 		ev.Body = &LiveBody{
 			Title:      "tree",
 			TitlePath:  ev.TargetPath,
@@ -1118,46 +918,28 @@ func populateTreeLive(
 	}
 }
 
-func populateExecLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	durationMs int64,
-	mask func(string) string,
-	addMeta func(string, string),
-) {
-	rawCmd, _ := parsedArgs["cmd"].(string)
-	maskedCmd := mask(strings.TrimSpace(rawCmd))
+func (ev *liveEventBuilder) populateExec() {
+	rawCmd, _ := ev.args["cmd"].(string)
+	maskedCmd := ev.maskText(strings.TrimSpace(rawCmd))
 	if maskedCmd != "" {
 		ev.Command = firstLineCompact(maskedCmd, 120)
 	}
-	if sh, ok := parsedArgs["shell"].(string); ok && strings.TrimSpace(sh) != "" {
-		addMeta("shell", strings.TrimSpace(sh))
+	if sh, ok := ev.args["shell"].(string); ok && strings.TrimSpace(sh) != "" {
+		ev.addMeta("shell", strings.TrimSpace(sh))
 	}
-	if rawMode, ok := parsedArgs["raw"].(bool); ok && rawMode {
-		addMeta("raw", "true")
+	if rawMode, ok := ev.args["raw"].(bool); ok && rawMode {
+		ev.addMeta("raw", "true")
 	}
 	ev.TargetPath = ev.Workspace
 
-	var execRes execmgr.ExecResult
-	hasExec := false
-	if em, ok := outcome.LiveMeta.(tools.ExecLiveMeta); ok {
-		if em.Workdir != "" {
-			ev.TargetPath = em.Workdir
-		}
-		execRes = em.Result
-		hasExec = true
-	} else if r, ok := outcome.Structured.(execmgr.ExecResult); ok {
-		execRes = r
-		hasExec = true
-	}
+	execRes, hasExec := ev.execResult()
 
-	if !hasExec || outcome.IsError {
+	if !hasExec || ev.outcome.IsError {
 		return
 	}
 
-	badge, badgeTone := formatExecBadge(execRes, durationMs, addMeta)
-	rawOut := mask(execRes.Output)
+	badge, badgeTone := ev.execBadge(execRes)
+	rawOut := ev.maskText(execRes.Output)
 	outLines := splitRawLines(rawOut)
 	if len(outLines) == 0 {
 		outLines = []string{"(no output)"}
@@ -1185,49 +967,34 @@ func populateExecLive(
 	}
 }
 
-func populateWriteStdinLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	durationMs int64,
-	mask func(string) string,
-	addMeta func(string, string),
-) {
+func (ev *liveEventBuilder) populateWriteStdin() {
 	sidStr := ""
-	if sid, ok := numericArg(parsedArgs["session_id"]); ok && sid > 0 {
+	if sid, ok := numericArg(ev.args["session_id"]); ok && sid > 0 {
 		sidStr = strconv.Itoa(sid)
 		ev.TargetExtra = "s_" + sidStr
-		addMeta("session", "s_"+sidStr)
+		ev.addMeta("session", "s_"+sidStr)
 	}
-	chars, _ := parsedArgs["chars"].(string)
+	chars, _ := ev.args["chars"].(string)
 	if chars != "" {
-		addMeta("input", strconv.Quote(truncateRunes(mask(chars), 40)))
+		ev.addMeta("input", strconv.Quote(truncateRunes(ev.maskText(chars), 40)))
 	}
-	if fk, ok := parsedArgs["force_kill"].(bool); ok && fk {
-		addMeta("force_kill", "true")
+	if fk, ok := ev.args["force_kill"].(bool); ok && fk {
+		ev.addMeta("force_kill", "true")
 	}
 
-	var execRes execmgr.ExecResult
-	hasExec := false
-	if em, ok := outcome.LiveMeta.(tools.ExecLiveMeta); ok {
-		execRes = em.Result
-		hasExec = true
-	} else if r, ok := outcome.Structured.(execmgr.ExecResult); ok {
-		execRes = r
-		hasExec = true
-	}
-	if !hasExec || outcome.IsError {
+	execRes, hasExec := ev.execResult()
+	if !hasExec || ev.outcome.IsError {
 		return
 	}
 
-	badge, badgeTone := formatExecBadge(execRes, durationMs, addMeta)
+	badge, badgeTone := ev.execBadge(execRes)
 	title := "stdin -> s_" + sidStr
 	if chars != "" {
-		title += fmt.Sprintf(" (%s)", strconv.Quote(truncateRunes(mask(chars), 40)))
+		title += fmt.Sprintf(" (%s)", strconv.Quote(truncateRunes(ev.maskText(chars), 40)))
 	} else {
 		title += " (poll)"
 	}
-	lines, total := capLiveLines(splitRawLines(mask(execRes.Output)))
+	lines, total := capLiveLines(splitRawLines(ev.maskText(execRes.Output)))
 	if total == 0 {
 		lines = []string{"(no new output)"}
 		total = 1
@@ -1242,47 +1009,55 @@ func populateWriteStdinLive(
 	}
 }
 
-func formatExecBadge(res execmgr.ExecResult, durationMs int64, addMeta func(string, string)) (badge, tone string) {
+func (ev *liveEventBuilder) execResult() (execmgr.ExecResult, bool) {
+	if em, ok := ev.outcome.LiveMeta.(tools.ExecLiveMeta); ok {
+		if ev.Tool == "exec_command" && em.Workdir != "" {
+			ev.TargetPath = em.Workdir
+		}
+		return em.Result, true
+	}
+	res, ok := ev.outcome.Structured.(execmgr.ExecResult)
+	return res, ok
+}
+
+func (ev *liveEventBuilder) execBadge(res execmgr.ExecResult) (badge, tone string) {
 	if res.Exited {
 		code := 0
 		if res.ExitCode != nil {
 			code = *res.ExitCode
 		}
-		addMeta("exit", strconv.Itoa(code))
+		ev.addMeta("exit", strconv.Itoa(code))
 		if code == 0 {
-			return fmt.Sprintf("exit 0 · %dms", durationMs), "green"
+			return fmt.Sprintf("exit 0 · %dms", ev.DurationMs), "green"
 		}
-		return fmt.Sprintf("exit %d · %dms", code, durationMs), "red"
+		return fmt.Sprintf("exit %d · %dms", code, ev.DurationMs), "red"
 	}
-	addMeta("state", "running")
+	ev.addMeta("state", "running")
 	if res.SessionID > 0 {
-		addMeta("sid", fmt.Sprintf("s_%d", res.SessionID))
+		ev.addMeta("sid", fmt.Sprintf("s_%d", res.SessionID))
 		return fmt.Sprintf("running · s_%d", res.SessionID), "yellow"
 	}
 	return "running", "yellow"
 }
 
-func populateGitStatusLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	addMeta func(string, string),
-) {
+func (ev *liveEventBuilder) setGitTarget() {
 	ev.TargetPath = ev.Workspace
-	if gm, ok := outcome.LiveMeta.(tools.GitLiveMeta); ok && gm.RepoRoot != "" {
+	if gm, ok := ev.outcome.LiveMeta.(tools.GitLiveMeta); ok && gm.RepoRoot != "" {
 		ev.TargetPath = gm.RepoRoot
-	} else if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-		ev.TargetPath, _ = resolveArgPath(p)
+	} else if p, ok := ev.args["path"].(string); ok && strings.TrimSpace(p) != "" {
+		ev.TargetPath, _ = ev.resolvePath(p)
 	}
-	if outcome.IsError {
+}
+
+func (ev *liveEventBuilder) populateGitStatus() {
+	ev.setGitTarget()
+	if ev.outcome.IsError {
 		return
 	}
 
 	branch := ""
 	dirty := 0
-	for _, raw := range splitRawLines(mask(outcome.Text)) {
+	for _, raw := range splitRawLines(ev.maskText(ev.outcome.Text)) {
 		line := strings.TrimRight(raw, "\r")
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -1319,12 +1094,12 @@ func populateGitStatusLive(
 		}
 	}
 	if branch != "" {
-		addMeta("branch", branch)
+		ev.addMeta("branch", branch)
 	}
 	if dirty > 0 {
-		addMeta("dirty", strconv.Itoa(dirty))
+		ev.addMeta("dirty", strconv.Itoa(dirty))
 	} else {
-		addMeta("clean", "true")
+		ev.addMeta("clean", "true")
 		label := "working tree clean"
 		if branch != "" {
 			label += " (" + branch + ")"
@@ -1337,32 +1112,20 @@ func populateGitStatusLive(
 	}
 }
 
-func populateGitLogLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	addMeta func(string, string),
-) {
-	ev.TargetPath = ev.Workspace
-	if gm, ok := outcome.LiveMeta.(tools.GitLiveMeta); ok && gm.RepoRoot != "" {
-		ev.TargetPath = gm.RepoRoot
-	} else if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-		ev.TargetPath, _ = resolveArgPath(p)
-	}
-	if outcome.IsError {
+func (ev *liveEventBuilder) populateGitLog() {
+	ev.setGitTarget()
+	if ev.outcome.IsError {
 		return
 	}
 
 	oneline := true
-	if ol, ok := parsedArgs["oneline"].(bool); ok {
+	if ol, ok := ev.args["oneline"].(bool); ok {
 		oneline = ol
 	}
-	raw := mask(outcome.Text)
 	if oneline {
+		raw := ev.maskText(ev.outcome.Text)
 		lines := splitNonEmptyLines(raw)
-		addMeta("count", strconv.Itoa(len(lines)))
+		ev.addMeta("count", strconv.Itoa(len(lines)))
 		for _, ln := range lines {
 			fields := strings.SplitN(ln, " ", 2)
 			if len(fields) == 2 && len(fields[0]) >= 6 && len(fields[0]) <= 12 {
@@ -1380,29 +1143,13 @@ func populateGitLogLive(
 		}
 		return
 	}
-	lines, total := capLiveLines(splitRawLines(raw))
-	addMeta("lines", strconv.Itoa(total))
-	ev.Body = &LiveBody{
-		Title:      "git_log",
-		TitlePath:  ev.TargetPath,
-		TitleExtra: fmt.Sprintf(" (%d lines)", total),
-		Kind:       "text",
-		Lines:      lines,
-		TotalLines: total,
-	}
+	ev.textBody("git_log", ev.TargetPath, " (%d lines)")
 }
 
-func populateShowDiffLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	addMeta func(string, string),
-) {
+func (ev *liveEventBuilder) populateShowDiff() {
 	ev.TargetPath = ev.Workspace
 	since := "last_diff"
-	if gm, ok := outcome.LiveMeta.(tools.GitLiveMeta); ok {
+	if gm, ok := ev.outcome.LiveMeta.(tools.GitLiveMeta); ok {
 		if gm.RepoRoot != "" {
 			ev.TargetPath = gm.RepoRoot
 		}
@@ -1410,14 +1157,14 @@ func populateShowDiffLive(
 			since = gm.Since
 		}
 	}
-	if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-		ev.TargetPath, _ = resolveArgPath(p)
+	if p, ok := ev.args["path"].(string); ok && strings.TrimSpace(p) != "" {
+		ev.TargetPath, _ = ev.resolvePath(p)
 	}
-	addMeta("since", since)
-	if outcome.IsError {
+	ev.addMeta("since", since)
+	if ev.outcome.IsError {
 		return
 	}
-	rawLines := splitRawLines(mask(outcome.Text))
+	rawLines := splitRawLines(ev.maskText(ev.outcome.Text))
 	diffFiles := 0
 	for _, ln := range rawLines {
 		if strings.HasPrefix(ln, "diff --git ") {
@@ -1425,14 +1172,14 @@ func populateShowDiffLive(
 		}
 	}
 	if diffFiles > 0 {
-		addMeta("files", strconv.Itoa(diffFiles))
+		ev.addMeta("files", strconv.Itoa(diffFiles))
 	}
 	lines, total := capLiveLines(rawLines)
 	if total == 0 {
 		lines = []string{"(no changes)"}
 		total = 1
 	}
-	addMeta("lines", strconv.Itoa(total))
+	ev.addMeta("lines", strconv.Itoa(total))
 	ev.Body = &LiveBody{
 		Title:      "diff",
 		TitlePath:  ev.TargetPath,
@@ -1443,38 +1190,31 @@ func populateShowDiffLive(
 	}
 }
 
-func populateGitCommitLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	addMeta func(string, string),
-) {
+func (ev *liveEventBuilder) populateGitCommit() {
 	ev.TargetPath = ev.Workspace
 	var committedPaths []string
-	if gm, ok := outcome.LiveMeta.(tools.GitLiveMeta); ok {
+	if gm, ok := ev.outcome.LiveMeta.(tools.GitLiveMeta); ok {
 		if gm.RepoRoot != "" {
 			ev.TargetPath = gm.RepoRoot
 		}
 		committedPaths = gm.Paths
-	} else if wd, ok := parsedArgs["workdir"].(string); ok && strings.TrimSpace(wd) != "" {
-		ev.TargetPath, _ = resolveArgPath(wd)
+	} else if wd, ok := ev.args["workdir"].(string); ok && strings.TrimSpace(wd) != "" {
+		ev.TargetPath, _ = ev.resolvePath(wd)
 	}
-	if sa, ok := parsedArgs["stage_all"].(bool); ok && sa {
-		addMeta("stage_all", "true")
+	if sa, ok := ev.args["stage_all"].(bool); ok && sa {
+		ev.addMeta("stage_all", "true")
 	}
-	if msg, ok := parsedArgs["message"].(string); ok && strings.TrimSpace(msg) != "" {
-		ev.TargetExtra = mask(firstLineCompact(msg, 72))
+	if msg, ok := ev.args["message"].(string); ok && strings.TrimSpace(msg) != "" {
+		ev.TargetExtra = ev.maskText(firstLineCompact(msg, 72))
 	}
-	if outcome.IsError {
+	if ev.outcome.IsError {
 		return
 	}
-	if m := gitCommitHashRE.FindStringSubmatch(outcome.Text); len(m) == 2 {
-		addMeta("commit", m[1])
+	if m := gitCommitHashRE.FindStringSubmatch(ev.outcome.Text); len(m) == 2 {
+		ev.addMeta("commit", m[1])
 	}
 	if len(committedPaths) > 0 {
-		addMeta("files", strconv.Itoa(len(committedPaths)))
+		ev.addMeta("files", strconv.Itoa(len(committedPaths)))
 		for _, p := range committedPaths {
 			full := p
 			if ev.TargetPath != "" && !filepath.IsAbs(p) {
@@ -1483,7 +1223,7 @@ func populateGitCommitLive(
 			ev.Entries = append(ev.Entries, LiveEntry{Badge: "file", Tone: "green", Path: full})
 		}
 	}
-	for _, ln := range splitNonEmptyLines(mask(outcome.Text)) {
+	for _, ln := range splitNonEmptyLines(ev.maskText(ev.outcome.Text)) {
 		ev.Entries = append(ev.Entries, LiveEntry{
 			Badge: "git",
 			Tone:  "cyan",
@@ -1492,18 +1232,11 @@ func populateGitCommitLive(
 	}
 }
 
-func populateGitPushLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	addMeta func(string, string),
-) {
+func (ev *liveEventBuilder) populateGitPush() {
 	ev.TargetPath = ev.Workspace
 	remote := "origin"
 	branch := ""
-	if gm, ok := outcome.LiveMeta.(tools.GitLiveMeta); ok {
+	if gm, ok := ev.outcome.LiveMeta.(tools.GitLiveMeta); ok {
 		if gm.RepoRoot != "" {
 			ev.TargetPath = gm.RepoRoot
 		}
@@ -1512,22 +1245,22 @@ func populateGitPushLive(
 		}
 		branch = gm.Branch
 	} else {
-		if wd, ok := parsedArgs["workdir"].(string); ok && strings.TrimSpace(wd) != "" {
-			ev.TargetPath, _ = resolveArgPath(wd)
+		if wd, ok := ev.args["workdir"].(string); ok && strings.TrimSpace(wd) != "" {
+			ev.TargetPath, _ = ev.resolvePath(wd)
 		}
-		if rm, ok := parsedArgs["remote"].(string); ok && strings.TrimSpace(rm) != "" {
+		if rm, ok := ev.args["remote"].(string); ok && strings.TrimSpace(rm) != "" {
 			remote = strings.TrimSpace(rm)
 		}
-		if br, ok := parsedArgs["branch"].(string); ok && strings.TrimSpace(br) != "" {
+		if br, ok := ev.args["branch"].(string); ok && strings.TrimSpace(br) != "" {
 			branch = strings.TrimSpace(br)
 		}
 	}
-	addMeta("remote", remote)
+	ev.addMeta("remote", remote)
 	if branch != "" {
-		addMeta("branch", branch)
+		ev.addMeta("branch", branch)
 	}
-	if !outcome.IsError {
-		outLines := splitNonEmptyLines(mask(outcome.Text))
+	if !ev.outcome.IsError {
+		outLines := splitNonEmptyLines(ev.maskText(ev.outcome.Text))
 		for _, ln := range outLines {
 			ev.Entries = append(ev.Entries, LiveEntry{Badge: "git", Tone: "green", Label: truncateRunes(ln, 140)})
 		}
@@ -1541,43 +1274,34 @@ func populateGitPushLive(
 	}
 }
 
-func populateLSPLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	mask func(string) string,
-	addMeta func(string, string),
-) {
-	if act, ok := parsedArgs["action"].(string); ok {
+func (ev *liveEventBuilder) populateLSP() {
+	if act, ok := ev.args["action"].(string); ok {
 		ev.Action = strings.TrimSpace(act)
 	}
-	if p, ok := parsedArgs["path"].(string); ok && strings.TrimSpace(p) != "" {
-		ev.TargetPath, ev.TargetExtra = resolveArgPath(p)
-	}
-	if lm, ok := outcome.LiveMeta.(tools.LSPLiveMeta); ok && lm.AbsPath != "" {
+	ev.setTargetPath("")
+	if lm, ok := ev.outcome.LiveMeta.(tools.LSPLiveMeta); ok && lm.AbsPath != "" {
 		ev.TargetPath = lm.AbsPath
 	}
-	if lineNum, ok := numericArg(parsedArgs["line"]); ok && lineNum > 0 {
+	if lineNum, ok := numericArg(ev.args["line"]); ok && lineNum > 0 {
 		ev.TargetExtra = fmt.Sprintf(":%d", lineNum)
 	}
-	if sym, ok := parsedArgs["symbol"].(string); ok && strings.TrimSpace(sym) != "" {
-		addMeta("symbol", mask(strings.TrimSpace(sym)))
+	if sym, ok := ev.args["symbol"].(string); ok && strings.TrimSpace(sym) != "" {
+		ev.addMeta("symbol", ev.maskText(strings.TrimSpace(sym)))
 	}
-	if nn, ok := parsedArgs["new_name"].(string); ok && strings.TrimSpace(nn) != "" {
-		addMeta("new_name", mask(strings.TrimSpace(nn)))
+	if nn, ok := ev.args["new_name"].(string); ok && strings.TrimSpace(nn) != "" {
+		ev.addMeta("new_name", ev.maskText(strings.TrimSpace(nn)))
 	}
-	if q, ok := parsedArgs["query"].(string); ok && strings.TrimSpace(q) != "" {
-		addMeta("query", mask(strings.TrimSpace(q)))
+	if q, ok := ev.args["query"].(string); ok && strings.TrimSpace(q) != "" {
+		ev.addMeta("query", ev.maskText(strings.TrimSpace(q)))
 	}
-	if applyFlag, ok := parsedArgs["apply"].(bool); ok && applyFlag {
-		addMeta("apply", "true")
+	if applyFlag, ok := ev.args["apply"].(bool); ok && applyFlag {
+		ev.addMeta("apply", "true")
 	}
-	if outcome.IsError {
+	if ev.outcome.IsError {
 		return
 	}
 
-	raw := mask(outcome.Text)
+	raw := ev.maskText(ev.outcome.Text)
 	if ev.Action == "hover" {
 		lines, total := capLiveLines(splitRawLines(raw))
 		ev.Body = &LiveBody{
@@ -1591,14 +1315,14 @@ func populateLSPLive(
 		return
 	}
 
-	if len(outcome.Diffs) > 0 {
+	if len(ev.outcome.Diffs) > 0 {
 		// Rename/code_actions with apply=true already emit rich diff cards.
-		addMeta("applied", strconv.Itoa(len(outcome.Diffs)))
+		ev.addMeta("applied", strconv.Itoa(len(ev.outcome.Diffs)))
 		return
 	}
 
 	lines := splitNonEmptyLines(raw)
-	addMeta("results", strconv.Itoa(len(lines)))
+	ev.addMeta("results", strconv.Itoa(len(lines)))
 	for _, ln := range lines {
 		tone := ""
 		if ev.Action == "diagnostics" {
@@ -1619,23 +1343,29 @@ func populateLSPLive(
 	}
 }
 
-func populateRecallLive(ev *ToolLiveEvent, text string, mask func(string) string, addMeta func(string, string)) {
-	lines := splitNonEmptyLines(mask(text))
-	addMeta("lines", strconv.Itoa(len(lines)))
+func (ev *liveEventBuilder) populateWorkspaceLines() {
+	ev.TargetPath = ev.Workspace
+	if ev.outcome.IsError {
+		return
+	}
+	lines := splitNonEmptyLines(ev.maskText(ev.outcome.Text))
+	if ev.Tool == "recall" {
+		ev.addMeta("lines", strconv.Itoa(len(lines)))
+	}
 	for _, ln := range lines {
 		ev.Entries = append(ev.Entries, LiveEntry{Label: truncateRunes(ln, 140)})
 	}
 }
 
-func populateUpdatePlanLive(ev *ToolLiveEvent, parsedArgs map[string]any, mask func(string) string, addMeta func(string, string)) {
-	if expl, ok := parsedArgs["explanation"].(string); ok && strings.TrimSpace(expl) != "" {
+func (ev *liveEventBuilder) populateUpdatePlan() {
+	if expl, ok := ev.args["explanation"].(string); ok && strings.TrimSpace(expl) != "" {
 		ev.Entries = append(ev.Entries, LiveEntry{
 			Badge: "note",
 			Tone:  "cyan",
-			Label: mask(firstLineCompact(expl, 140)),
+			Label: ev.maskText(firstLineCompact(expl, 140)),
 		})
 	}
-	rawPlan, ok := parsedArgs["plan"].([]any)
+	rawPlan, ok := ev.args["plan"].([]any)
 	if !ok {
 		return
 	}
@@ -1664,30 +1394,22 @@ func populateUpdatePlanLive(ev *ToolLiveEvent, parsedArgs map[string]any, mask f
 		ev.Entries = append(ev.Entries, LiveEntry{
 			Badge: badge,
 			Tone:  tone,
-			Label: mask(firstLineCompact(step, 140)),
+			Label: ev.maskText(firstLineCompact(step, 140)),
 		})
 	}
-	addMeta("done", strconv.Itoa(done))
+	ev.addMeta("done", strconv.Itoa(done))
 	if inProg > 0 {
-		addMeta("in_progress", strconv.Itoa(inProg))
+		ev.addMeta("in_progress", strconv.Itoa(inProg))
 	}
 	if pend > 0 {
-		addMeta("pending", strconv.Itoa(pend))
+		ev.addMeta("pending", strconv.Itoa(pend))
 	}
 }
 
-func populateProjectSelectionLive(
-	ev *ToolLiveEvent,
-	parsedArgs map[string]any,
-	outcome tools.ToolOutcome,
-	resolveArgPath func(string) (string, string),
-	addMeta func(string, string),
-) {
-	info, ok := outcome.LiveMeta.(workspace.RootInfo)
-	if outcome.IsError || !ok {
-		if path, ok := parsedArgs["path"].(string); ok {
-			ev.TargetPath, ev.TargetExtra = resolveArgPath(path)
-		}
+func (ev *liveEventBuilder) populateProjectSelection() {
+	info, ok := ev.outcome.LiveMeta.(workspace.RootInfo)
+	if ev.outcome.IsError || !ok {
+		ev.setTargetPath("")
 		return
 	}
 
@@ -1695,17 +1417,21 @@ func populateProjectSelectionLive(
 	ev.TargetPath = info.Path
 	entry := LiveEntry{Badge: "root", Tone: "green", Path: info.Path}
 	if info.Worktree {
-		addMeta("worktree", "true")
+		ev.addMeta("worktree", "true")
 		entry.Detail = "(worktree)"
 	}
 	ev.Entries = append(ev.Entries, entry)
 }
 
-func populateListProjectsLive(ev *ToolLiveEvent, meta tools.ProjectListLiveMeta, mask func(string) string, addMeta func(string, string)) {
-	ev.Pattern = truncateRunes(mask(meta.Query), 80)
+func (ev *liveEventBuilder) populateListProjects() {
+	meta, ok := ev.outcome.LiveMeta.(tools.ProjectListLiveMeta)
+	if !ok || ev.outcome.IsError {
+		return
+	}
+	ev.Pattern = truncateRunes(ev.maskText(meta.Query), 80)
 	ev.Count = len(meta.Rows)
 	if meta.Truncated {
-		addMeta("truncated", "true")
+		ev.addMeta("truncated", "true")
 	}
 	if ev.Count == 0 {
 		ev.Entries = []LiveEntry{{Tone: "dim", Label: meta.EmptyLabel}}
@@ -1720,7 +1446,7 @@ func populateListProjectsLive(ev *ToolLiveEvent, meta tools.ProjectListLiveMeta,
 		ev.Entries[i] = LiveEntry{
 			Badge: badge,
 			Tone:  tone,
-			Label: truncateRunes(strings.TrimSpace(mask(row.Label)), 160),
+			Label: truncateRunes(strings.TrimSpace(ev.maskText(row.Label)), 160),
 		}
 	}
 }
@@ -1746,8 +1472,11 @@ func extractFirstPatchHeaderPath(input string) string {
 	return ""
 }
 
-func populateSkillsListLive(ev *ToolLiveEvent, text string, mask func(string) string) {
-	lines := splitNonEmptyLines(mask(text))
+func (ev *liveEventBuilder) populateSkillsList() {
+	if ev.outcome.IsError {
+		return
+	}
+	lines := splitNonEmptyLines(ev.maskText(ev.outcome.Text))
 	for _, ln := range lines {
 		trimmed := strings.TrimSpace(ln)
 		if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") {
