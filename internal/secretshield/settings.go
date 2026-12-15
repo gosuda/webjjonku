@@ -10,76 +10,93 @@ func findSecretSettingSpans(s string, initialInCode bool) []span {
 	inCode := initialInCode
 	offset := 0
 	for offset <= len(s) {
-		nlIdx := strings.IndexByte(s[offset:], '\n')
-		var lineEnd int
-		var nextOffset int
-		if nlIdx < 0 {
-			lineEnd = len(s)
-			nextOffset = len(s) + 1
-		} else {
-			lineEnd = offset + nlIdx
-			nextOffset = lineEnd + 1
-		}
-		line := s[offset:lineEnd]
-		line = strings.TrimSuffix(line, "\r")
-
+		line, nextOffset := nextRawLine(s, offset)
 		trimmed := strings.TrimSpace(line)
 		if secInCode, updated := detectSectionCodeContext(trimmed); updated {
 			inCode = secInCode
 		}
 		lineInCode := inCode || grepPrefixIsCodePath(line)
-
-		if !isTestPassLine(trimmed) {
-			prefixLen := stripDisplayPrefix(line)
-			effective := line[prefixLen:]
-			if !isTestPassLine(strings.TrimSpace(effective)) {
-				if m := reSettingLine.FindStringSubmatchIndex(effective); m != nil {
-					openQ := effective[m[4]:m[5]]
-					key := effective[m[6]:m[7]]
-					closeQ := effective[m[8]:m[9]]
-					if openQ == closeQ && isSecretKey(key) {
-						sepRaw := effective[m[10]:m[11]]
-						sepTrim := strings.TrimSpace(sepRaw)
-						valRelStart := m[12]
-						valRaw := effective[valRelStart:]
-						isGoShortDecl := false
-						if sepTrim == ":" && strings.HasPrefix(valRaw, "=") {
-							isGoShortDecl = true
-							trimAfter := strings.TrimLeft(valRaw[1:], " \t")
-							valRelStart += len(valRaw) - len(trimAfter)
-							valRaw = trimAfter
-						}
-						innerStart, innerEnd, quoted, ok := extractSettingValueSpan(valRaw)
-						if ok {
-							valStr := valRaw[innerStart:innerEnd]
-							if !quoted && (lineInCode || isGoShortDecl || looksLikeUnquotedCodeExpr(valStr) || looksLikeUnquotedCodeAssignment(key, sepRaw, valStr)) {
-								// Skip unquoted source-code expressions/identifiers such as "token = initialToken"
-								// or "cfg.Relay.Token = envTok". High-confidence token prefixes (sk-, ghp_, AKIA,
-								// eyJ, etc.) and quoted literals are still caught independently.
-							} else if !isPlaceholder(valStr) {
-								spans = append(spans, span{
-									start:       offset + prefixLen + valRelStart + innerStart,
-									end:         offset + prefixLen + valRelStart + innerEnd,
-									priority:    16,
-									ruleIdx:     ruleSecretSetting,
-									reversible:  true,
-									container:   true,
-									quoted:      quoted,
-									replacement: "[REDACTED: secret setting]",
-								})
-							}
-						}
-					}
-				}
-			}
+		if sp, ok := settingSpanForLine(line, offset, lineInCode); ok {
+			spans = append(spans, sp)
 		}
-
 		if nextOffset > len(s) {
 			break
 		}
 		offset = nextOffset
 	}
 	return spans
+}
+
+func nextRawLine(s string, offset int) (string, int) {
+	nlIdx := strings.IndexByte(s[offset:], '\n')
+	if nlIdx < 0 {
+		return strings.TrimSuffix(s[offset:], "\r"), len(s) + 1
+	}
+	lineEnd := offset + nlIdx
+	return strings.TrimSuffix(s[offset:lineEnd], "\r"), lineEnd + 1
+}
+
+func settingSpanForLine(line string, offset int, lineInCode bool) (span, bool) {
+	if isTestPassLine(strings.TrimSpace(line)) {
+		return span{}, false
+	}
+	prefixLen := stripDisplayPrefix(line)
+	effective := line[prefixLen:]
+	if isTestPassLine(strings.TrimSpace(effective)) {
+		return span{}, false
+	}
+	m := reSettingLine.FindStringSubmatchIndex(effective)
+	key, sepRaw, valRelStart, ok := parseSettingMatch(effective, m)
+	if !ok {
+		return span{}, false
+	}
+	valRaw := effective[valRelStart:]
+	valRelStart, valRaw, isGoShortDecl := adjustGoShortDecl(valRaw, strings.TrimSpace(sepRaw), valRelStart)
+	innerStart, innerEnd, quoted, ok := extractSettingValueSpan(valRaw)
+	if !ok {
+		return span{}, false
+	}
+	valStr := valRaw[innerStart:innerEnd]
+	// Skip unquoted source-code expressions/identifiers such as "token = initialToken"
+	// or "cfg.Relay.Token = envTok". High-confidence token prefixes (sk-, ghp_, AKIA,
+	// eyJ, etc.) and quoted literals are still caught independently.
+	if !quoted && (lineInCode || isGoShortDecl || looksLikeUnquotedCodeExpr(valStr) || looksLikeUnquotedCodeAssignment(key, sepRaw, valStr)) {
+		return span{}, false
+	}
+	if isPlaceholder(valStr) {
+		return span{}, false
+	}
+	return span{
+		start:       offset + prefixLen + valRelStart + innerStart,
+		end:         offset + prefixLen + valRelStart + innerEnd,
+		priority:    16,
+		ruleIdx:     ruleSecretSetting,
+		reversible:  true,
+		container:   true,
+		quoted:      quoted,
+		replacement: "[REDACTED: secret setting]",
+	}, true
+}
+
+func parseSettingMatch(effective string, m []int) (string, string, int, bool) {
+	if m == nil {
+		return "", "", 0, false
+	}
+	openQ := effective[m[4]:m[5]]
+	key := effective[m[6]:m[7]]
+	closeQ := effective[m[8]:m[9]]
+	if openQ != closeQ || !isSecretKey(key) {
+		return "", "", 0, false
+	}
+	return key, effective[m[10]:m[11]], m[12], true
+}
+
+func adjustGoShortDecl(valRaw string, sepTrim string, start int) (int, string, bool) {
+	if sepTrim != ":" || !strings.HasPrefix(valRaw, "=") {
+		return start, valRaw, false
+	}
+	trimAfter := strings.TrimLeft(valRaw[1:], " \t")
+	return start + len(valRaw) - len(trimAfter), trimAfter, true
 }
 
 // isQuotedStringCodePath reports whether path belongs to a programming language
@@ -184,20 +201,42 @@ func hasLowerASCII(s string) bool {
 	return false
 }
 
+func isLowerByte(c byte) bool {
+	return c >= 'a' && c <= 'z'
+}
+
+func isUpperByte(c byte) bool {
+	return c >= 'A' && c <= 'Z'
+}
+
+func isDigitByte(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+func isLetterByte(c byte) bool {
+	return isLowerByte(c) || isUpperByte(c)
+}
+
+func isIdentStart(c byte) bool {
+	return isLetterByte(c) || c == '_'
+}
+
+func isIdentPart(c byte) bool {
+	return isIdentStart(c) || isDigitByte(c)
+}
+
 func isSimpleCodeIdentifier(v string) bool {
 	if len(v) == 0 || len(v) > 40 {
 		return false
 	}
-	if !((v[0] >= 'a' && v[0] <= 'z') || (v[0] >= 'A' && v[0] <= 'Z') || v[0] == '_') {
+	if !isIdentStart(v[0]) {
 		return false
 	}
 	for i := 1; i < len(v); i++ {
-		c := v[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+		if !isIdentPart(v[i]) {
 			return false
 		}
 	}
-	// Reject long mixed-alpha-digit strings that could be random tokens/passwords.
 	if len(v) >= 10 && hasMixedAlphaDigit(strings.ToLower(v)) {
 		return false
 	}
@@ -208,7 +247,7 @@ func isPureAlphaCodeIdentifier(v string) bool {
 	if len(v) < 2 || len(v) > 40 {
 		return false
 	}
-	if !((v[0] >= 'a' && v[0] <= 'z') || (v[0] >= 'A' && v[0] <= 'Z') || v[0] == '_') {
+	if !isIdentStart(v[0]) {
 		return false
 	}
 	hasCamel := false
@@ -219,10 +258,10 @@ func isPureAlphaCodeIdentifier(v string) bool {
 			hasUnderscore = true
 			continue
 		}
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		if !isLetterByte(c) {
 			return false
 		}
-		if i > 0 && v[i-1] >= 'a' && v[i-1] <= 'z' && c >= 'A' && c <= 'Z' {
+		if i > 0 && isLowerByte(v[i-1]) && isUpperByte(c) {
 			hasCamel = true
 		}
 	}

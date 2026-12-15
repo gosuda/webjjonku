@@ -9,29 +9,15 @@ import (
 // (for example after partial read_file ranges or token-budget truncation).
 // Returns the byte length into rest to redact, or 0 if no real key body follows.
 func findTruncatedPEMEnd(rest string) int {
-	pos := 0
-	// Advance past optional line ending immediately after BEGIN header.
-	if strings.HasPrefix(rest, "\r\n") {
-		pos = 2
-	} else if strings.HasPrefix(rest, "\n") {
-		pos = 1
-	} else {
+	pos, ok := pemBodyStart(rest)
+	if !ok {
 		return 0
 	}
 
 	b64Chars := 0
 	lastKeyEnd := 0
 	for pos < len(rest) {
-		nl := strings.IndexByte(rest[pos:], '\n')
-		var line string
-		var nextPos int
-		if nl < 0 {
-			line = rest[pos:]
-			nextPos = len(rest)
-		} else {
-			line = rest[pos : pos+nl]
-			nextPos = pos + nl + 1
-		}
+		line, nextPos := nextPEMLine(rest, pos)
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			if b64Chars > 0 {
@@ -44,37 +30,62 @@ func findTruncatedPEMEnd(rest string) int {
 			break
 		}
 		// Allow PEM armor headers like "Proc-Type: 4,ENCRYPTED" or "DEK-Info: ..."
-		if b64Chars == 0 && (strings.HasPrefix(trimmed, "Proc-Type:") || strings.HasPrefix(trimmed, "DEK-Info:")) {
+		if b64Chars == 0 && isPEMArmorHeader(trimmed) {
 			lastKeyEnd = pos + len(strings.TrimRight(line, "\r"))
 			pos = nextPos
 			continue
 		}
 		// Strip optional display prefixes like "12:" from read_file line-numbered output.
-		candidate := trimmed
-		if colon := strings.IndexByte(candidate, ':'); colon > 0 && colon <= 8 {
-			allDigits := true
-			for i := 0; i < colon; i++ {
-				if candidate[i] < '0' || candidate[i] > '9' {
-					allDigits = false
-					break
-				}
-			}
-			if allDigits {
-				candidate = strings.TrimSpace(candidate[colon+1:])
-			}
+		candidate := stripNumericPrefix(trimmed)
+		if !isPEMBase64Line(candidate) {
+			break
 		}
-		if isPEMBase64Line(candidate) {
-			b64Chars += len(candidate)
-			lastKeyEnd = pos + len(strings.TrimRight(line, "\r"))
-			pos = nextPos
-			continue
-		}
-		break
+		b64Chars += len(candidate)
+		lastKeyEnd = pos + len(strings.TrimRight(line, "\r"))
+		pos = nextPos
 	}
 	if b64Chars < 16 {
 		return 0
 	}
 	return lastKeyEnd
+}
+
+func pemBodyStart(rest string) (int, bool) {
+	if strings.HasPrefix(rest, "\r\n") {
+		return 2, true
+	}
+	if strings.HasPrefix(rest, "\n") {
+		return 1, true
+	}
+	return 0, false
+}
+
+func nextPEMLine(rest string, pos int) (string, int) {
+	nl := strings.IndexByte(rest[pos:], '\n')
+	if nl < 0 {
+		return rest[pos:], len(rest)
+	}
+	return rest[pos : pos+nl], pos + nl + 1
+}
+
+func isPEMArmorHeader(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "Proc-Type:") || strings.HasPrefix(trimmed, "DEK-Info:")
+}
+
+func stripNumericPrefix(trimmed string) string {
+	if colon := strings.IndexByte(trimmed, ':'); colon > 0 && colon <= 8 {
+		allDigits := true
+		for i := range colon {
+			if trimmed[i] < '0' || trimmed[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return strings.TrimSpace(trimmed[colon+1:])
+		}
+	}
+	return trimmed
 }
 
 func isPEMBase64Line(s string) bool {

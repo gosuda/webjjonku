@@ -153,24 +153,31 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 		return nil
 	}
 
-	// Never scan inside existing reversible placeholders.
-	var protected [][2]int
-	if strings.Contains(s, "{{secret:") {
-		for _, m := range rePlaceholderGrammar.FindAllStringIndex(s, -1) {
-			protected = append(protected, [2]int{m[0], m[1]})
-		}
-	}
-	overlapsProtected := func(start, end int) bool {
-		for _, p := range protected {
-			if start < p[1] && p[0] < end {
-				return true
-			}
-		}
-		return false
-	}
+	protected := protectedRanges(s)
 
+	spans := pemSpans(s)
+
+	spans = append(spans, dynamicSpans(s)...)
+
+	spans = append(spans, knownSpans(s, extraKnown, protected)...)
+
+	spans = append(spans, tokenSpans(s)...)
+
+	spans = append(spans, headerSpans(s)...)
+
+	spans = append(spans, credentialURLSpans(s, protected)...)
+
+	spans = append(spans, querySpans(s)...)
+
+	spans = append(spans, cliFlagSpans(s)...)
+
+	// 13. Secret-named env/config settings (line-by-line with quote match, file-type context & PASS: exemption).
+	spans = append(spans, findSecretSettingSpans(s, initialInCode)...)
+	return acceptSpans(s, spans, protected)
+}
+
+func pemSpans(s string) []span {
 	var spans []span
-
 	// 1. PEM private keys (RE2 header + literal matching END scan; always non-reversible).
 	for _, m := range rePEMBegin.FindAllStringSubmatchIndex(s, -1) {
 		headStart, headEnd := m[0], m[1]
@@ -215,7 +222,11 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 			replacement: "[REDACTED: private key]",
 		})
 	}
+	return spans
+}
 
+func dynamicSpans(s string) []span {
+	var spans []span
 	// 1b. Live runtime dynamic secrets (Hub auth keys) are always non-reversible and high priority.
 	for _, dyn := range snapshotDynamicSecrets() {
 		searchFrom := 0
@@ -236,7 +247,11 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 			searchFrom = absStart + len(dyn)
 		}
 	}
+	return spans
+}
 
+func knownSpans(s string, extraKnown []knownSecret, protected [][2]int) []span {
+	var spans []span
 	// 1c. Previously vaulted known single-line secrets (>= 8 bytes, sorted longest-first)
 	// so secrets copied out of context still map back to their stable placeholder.
 	for _, ks := range extraKnown {
@@ -251,7 +266,7 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 			}
 			absStart := searchFrom + idx
 			absEnd := absStart + len(ks.raw)
-			if !overlapsProtected(absStart, absEnd) {
+			if !overlapsProtected(protected, absStart, absEnd) {
 				spans = append(spans, span{
 					start:            absStart,
 					end:              absEnd,
@@ -265,58 +280,76 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 			searchFrom = absEnd
 		}
 	}
+	return spans
+}
 
-	// 2. Anthropic key (matched before OpenAI).
-	for _, m := range reAnthropicKey.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 2, ruleIdx: ruleAnthropicKey, reversible: true, replacement: "[REDACTED: Anthropic key]"})
+func protectedRanges(s string) [][2]int {
+	// Never scan inside existing reversible placeholders.
+	if !strings.Contains(s, "{{secret:") {
+		return nil
 	}
+	matches := rePlaceholderGrammar.FindAllStringIndex(s, -1)
+	protected := make([][2]int, 0, len(matches))
+	for _, m := range matches {
+		protected = append(protected, [2]int{m[0], m[1]})
+	}
+	return protected
+}
 
-	// 3. OpenAI key (explicitly skipping sk-ant-).
-	for _, m := range reOpenAIKey.FindAllStringIndex(s, -1) {
-		if strings.HasPrefix(s[m[0]:m[1]], "sk-ant-") {
-			continue
+func overlapsProtected(protected [][2]int, start, end int) bool {
+	for _, p := range protected {
+		if start < p[1] && p[0] < end {
+			return true
 		}
-		spans = append(spans, span{start: m[0], end: m[1], priority: 3, ruleIdx: ruleOpenAIKey, reversible: true, replacement: "[REDACTED: OpenAI key]"})
 	}
+	return false
+}
 
-	// 4. GitHub token.
-	for _, m := range reGitHubToken.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 4, ruleIdx: ruleGitHubToken, reversible: true, replacement: "[REDACTED: GitHub token]"})
+func tokenSpans(s string) []span {
+	rules := []struct {
+		re          *regexp.Regexp
+		priority    int
+		ruleIdx     int
+		replacement string
+		skip        func([]int) bool
+	}{
+		// 2. Anthropic key (matched before OpenAI).
+		{re: reAnthropicKey, priority: 2, ruleIdx: ruleAnthropicKey, replacement: "[REDACTED: Anthropic key]"},
+		// 3. OpenAI key (explicitly skipping sk-ant-).
+		{re: reOpenAIKey, priority: 3, ruleIdx: ruleOpenAIKey, replacement: "[REDACTED: OpenAI key]", skip: func(m []int) bool {
+			return strings.HasPrefix(s[m[0]:m[1]], "sk-ant-")
+		}},
+		// 4. GitHub token.
+		{re: reGitHubToken, priority: 4, ruleIdx: ruleGitHubToken, replacement: "[REDACTED: GitHub token]"},
+		// 5. AWS access key.
+		{re: reAWSAccessKey, priority: 5, ruleIdx: ruleAWSAccessKey, replacement: "[REDACTED: AWS access key]"},
+		// 6. Stripe key.
+		{re: reStripeKey, priority: 6, ruleIdx: ruleStripeKey, replacement: "[REDACTED: Stripe key]"},
+		// 7. Slack token.
+		{re: reSlackToken, priority: 7, ruleIdx: ruleSlackToken, replacement: "[REDACTED: Slack token]"},
+		// 8. Google API key (exact 39-char boundary equivalent to (?![0-9A-Za-z_-])).
+		{re: reGoogleAPIKey, priority: 8, ruleIdx: ruleGoogleAPIKey, replacement: "[REDACTED: Google API key]", skip: func(m []int) bool {
+			return m[1]-m[0] != 39 || strings.HasPrefix(s[m[1]:], redactedPrefix)
+		}},
+		// 9. JWT.
+		{re: reJWT, priority: 9, ruleIdx: ruleJWT, replacement: "[REDACTED: JWT]"},
+		// 10. WebJjonku token regex (workspace fixtures/configs; dynamic live Hub keys handled above as non-reversible).
+		{re: reWebJjonkuTok, priority: 10, ruleIdx: ruleWebJjonkuTok, replacement: "[REDACTED: WebJjonku token]"},
 	}
-
-	// 5. AWS access key.
-	for _, m := range reAWSAccessKey.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 5, ruleIdx: ruleAWSAccessKey, reversible: true, replacement: "[REDACTED: AWS access key]"})
-	}
-
-	// 6. Stripe key.
-	for _, m := range reStripeKey.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 6, ruleIdx: ruleStripeKey, reversible: true, replacement: "[REDACTED: Stripe key]"})
-	}
-
-	// 7. Slack token.
-	for _, m := range reSlackToken.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 7, ruleIdx: ruleSlackToken, reversible: true, replacement: "[REDACTED: Slack token]"})
-	}
-
-	// 8. Google API key (exact 39-char boundary equivalent to (?![0-9A-Za-z_-])).
-	for _, m := range reGoogleAPIKey.FindAllStringIndex(s, -1) {
-		if m[1]-m[0] != 39 || strings.HasPrefix(s[m[1]:], redactedPrefix) {
-			continue
+	var spans []span
+	for _, rule := range rules {
+		for _, m := range rule.re.FindAllStringIndex(s, -1) {
+			if rule.skip != nil && rule.skip(m) {
+				continue
+			}
+			spans = append(spans, span{start: m[0], end: m[1], priority: rule.priority, ruleIdx: rule.ruleIdx, reversible: true, replacement: rule.replacement})
 		}
-		spans = append(spans, span{start: m[0], end: m[1], priority: 8, ruleIdx: ruleGoogleAPIKey, reversible: true, replacement: "[REDACTED: Google API key]"})
 	}
+	return spans
+}
 
-	// 9. JWT.
-	for _, m := range reJWT.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 9, ruleIdx: ruleJWT, reversible: true, replacement: "[REDACTED: JWT]"})
-	}
-
-	// 10. WebJjonku token regex (workspace fixtures/configs; dynamic live Hub keys handled above as non-reversible).
-	for _, m := range reWebJjonkuTok.FindAllStringIndex(s, -1) {
-		spans = append(spans, span{start: m[0], end: m[1], priority: 10, ruleIdx: ruleWebJjonkuTok, reversible: true, replacement: "[REDACTED: WebJjonku token]"})
-	}
-
+func headerSpans(s string) []span {
+	var spans []span
 	// 11. Authorization Bearer/Basic header and standalone Bearer token.
 	for _, m := range reAuthHeader.FindAllStringSubmatchIndex(s, -1) {
 		val := s[m[4]:m[5]]
@@ -332,7 +365,11 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 		}
 		spans = append(spans, span{start: m[4], end: m[5], priority: 12, ruleIdx: ruleBearerToken, reversible: true, container: true, replacement: "[REDACTED: Bearer token]"})
 	}
+	return spans
+}
 
+func credentialURLSpans(s string, protected [][2]int) []span {
+	var spans []span
 	// 12. Credentialed URL (https?://user:pass@).
 	for _, m := range reCredURL.FindAllStringSubmatchIndex(s, -1) {
 		user := s[m[4]:m[5]]
@@ -340,12 +377,16 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 		if (isPlaceholder(pass) && isPlaceholder(user)) ||
 			strings.Contains(user, redactedPrefix) ||
 			strings.Contains(pass, redactedPrefix) ||
-			overlapsProtected(m[4], m[7]) {
+			overlapsProtected(protected, m[4], m[7]) {
 			continue
 		}
 		spans = append(spans, span{start: m[4], end: m[7], priority: 13, ruleIdx: ruleURLCredential, reversible: true, container: true, replacement: "[REDACTED: URL credential]"})
 	}
+	return spans
+}
 
+func querySpans(s string) []span {
+	var spans []span
 	// 14a. Query-string signatures & secret query params.
 	for _, m := range reQuerySecret.FindAllStringSubmatchIndex(s, -1) {
 		val := s[m[4]:m[5]]
@@ -354,7 +395,11 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 		}
 		spans = append(spans, span{start: m[4], end: m[5], priority: 14, ruleIdx: ruleQuerySecret, reversible: true, container: true, replacement: "[REDACTED: query secret]"})
 	}
+	return spans
+}
 
+func cliFlagSpans(s string) []span {
+	var spans []span
 	// 14b. CLI secret flags (--api-key=, --token=, --password=).
 	for _, m := range reCLISecretFlag.FindAllStringSubmatchIndex(s, -1) {
 		valStart, valEnd := m[4], m[5]
@@ -366,10 +411,10 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 		}
 		spans = append(spans, span{start: innerStart, end: innerEnd, priority: 15, ruleIdx: ruleCLISecret, reversible: true, container: true, replacement: "[REDACTED: CLI secret]"})
 	}
+	return spans
+}
 
-	// 13. Secret-named env/config settings (line-by-line with quote match, file-type context & PASS: exemption).
-	spans = append(spans, findSecretSettingSpans(s, initialInCode)...)
-
+func acceptSpans(s string, spans []span, protected [][2]int) []span {
 	if len(spans) == 0 {
 		return nil
 	}
@@ -390,48 +435,19 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 
 	accepted := make([]span, 0, len(spans))
 	for _, cand := range spans {
-		if cand.start >= cand.end || overlapsProtected(cand.start, cand.end) {
+		if cand.start >= cand.end || overlapsProtected(protected, cand.start, cand.end) {
 			continue
 		}
-		var overlapping []span
-		fullyCovered := false
-		partiallyOutside := false
-		for _, prev := range accepted {
-			if cand.start < prev.end && prev.start < cand.end {
-				if prev.start <= cand.start && cand.end <= prev.end {
-					fullyCovered = true
-					break
-				}
-				if prev.start < cand.start || prev.end > cand.end {
-					partiallyOutside = true
-				}
-				overlapping = append(overlapping, prev)
-			}
-		}
+		overlapping, fullyCovered, partiallyOutside := candidateOverlaps(cand, accepted)
 		if fullyCovered {
 			continue
 		}
-		if len(overlapping) == 0 {
+		switch {
+		case len(overlapping) == 0:
 			accepted = append(accepted, cand)
-			continue
+		case cand.container && !partiallyOutside:
+			accepted = acceptContainer(s, cand, accepted, overlapping)
 		}
-		if !cand.container || partiallyOutside {
-			continue
-		}
-		sort.Slice(overlapping, func(i, j int) bool {
-			return overlapping[i].start < overlapping[j].start
-		})
-		if isHarmlessContainerUncovered(s, cand, overlapping) {
-			continue
-		}
-		filtered := accepted[:0]
-		for _, prev := range accepted {
-			if cand.start < prev.end && prev.start < cand.end {
-				continue
-			}
-			filtered = append(filtered, prev)
-		}
-		accepted = append(filtered, cand)
 	}
 
 	if len(accepted) == 0 {
@@ -444,6 +460,43 @@ func findAcceptedSpansWithContext(s string, extraKnown []knownSecret, initialInC
 	return accepted
 }
 
+func candidateOverlaps(cand span, accepted []span) ([]span, bool, bool) {
+	var overlapping []span
+	fullyCovered := false
+	partiallyOutside := false
+	for _, prev := range accepted {
+		if cand.start < prev.end && prev.start < cand.end {
+			if prev.start <= cand.start && cand.end <= prev.end {
+				fullyCovered = true
+				break
+			}
+			if prev.start < cand.start || prev.end > cand.end {
+				partiallyOutside = true
+			}
+			overlapping = append(overlapping, prev)
+		}
+	}
+	return overlapping, fullyCovered, partiallyOutside
+}
+
+func acceptContainer(s string, cand span, accepted, overlapping []span) []span {
+	sort.Slice(overlapping, func(i, j int) bool {
+		return overlapping[i].start < overlapping[j].start
+	})
+	if isHarmlessContainerUncovered(s, cand, overlapping) {
+		return accepted
+	}
+	filtered := make([]span, 0, len(accepted))
+	for _, prev := range accepted {
+		if cand.start < prev.end && prev.start < cand.end {
+			continue
+		}
+		filtered = append(filtered, prev)
+	}
+	filtered = append(filtered, cand)
+	return filtered
+}
+
 // MaskJSONValue recursively masks secrets in strings, slices, and maps.
 func MaskJSONValue(v any) (any, int) {
 	switch val := v.(type) {
@@ -452,60 +505,74 @@ func MaskJSONValue(v any) (any, int) {
 	case string:
 		return MaskString(val)
 	case []string:
-		out := make([]string, len(val))
-		total := 0
-		for i, item := range val {
-			m, n := MaskString(item)
-			out[i] = m
-			total += n
-		}
-		return out, total
+		return maskStringSlice(val)
 	case []any:
-		out := make([]any, len(val))
-		total := 0
-		for i, item := range val {
-			m, n := MaskJSONValue(item)
-			out[i] = m
-			total += n
-		}
-		return out, total
+		return maskAnySlice(val)
 	case map[string]string:
-		out := make(map[string]string, len(val))
-		total := 0
-		for k, item := range val {
-			m, n := MaskString(item)
-			if isSecretKey(k) && !isPlaceholder(item) && (n == 0 || !isCleanlyRedactedSecretValue(m)) {
-				out[k] = "[REDACTED: secret setting]"
-				total++
-			} else {
-				out[k] = m
-				total += n
-			}
-		}
-		return out, total
+		return maskStringMap(val)
 	case map[string]any:
-		out := make(map[string]any, len(val))
-		total := 0
-		for k, item := range val {
-			if str, ok := item.(string); ok {
-				m, n := MaskString(str)
-				if isSecretKey(k) && !isPlaceholder(str) && (n == 0 || !isCleanlyRedactedSecretValue(m)) {
-					out[k] = "[REDACTED: secret setting]"
-					total++
-				} else {
-					out[k] = m
-					total += n
-				}
-				continue
-			}
-			m, n := MaskJSONValue(item)
-			out[k] = m
-			total += n
-		}
-		return out, total
+		return maskAnyMap(val)
 	default:
 		return v, 0
 	}
+}
+
+func maskStringSlice(val []string) ([]string, int) {
+	out := make([]string, len(val))
+	total := 0
+	for i, item := range val {
+		m, n := MaskString(item)
+		out[i] = m
+		total += n
+	}
+	return out, total
+}
+
+func maskAnySlice(val []any) ([]any, int) {
+	out := make([]any, len(val))
+	total := 0
+	for i, item := range val {
+		m, n := MaskJSONValue(item)
+		out[i] = m
+		total += n
+	}
+	return out, total
+}
+
+func maskStringMap(val map[string]string) (map[string]string, int) {
+	out := make(map[string]string, len(val))
+	total := 0
+	for k, item := range val {
+		m, n := maskSecretValue(k, item)
+		out[k] = m
+		total += n
+	}
+	return out, total
+}
+
+func maskAnyMap(val map[string]any) (map[string]any, int) {
+	out := make(map[string]any, len(val))
+	total := 0
+	for k, item := range val {
+		if str, ok := item.(string); ok {
+			m, n := maskSecretValue(k, str)
+			out[k] = m
+			total += n
+			continue
+		}
+		m, n := MaskJSONValue(item)
+		out[k] = m
+		total += n
+	}
+	return out, total
+}
+
+func maskSecretValue(key, item string) (string, int) {
+	m, n := MaskString(item)
+	if isSecretKey(key) && !isPlaceholder(item) && (n == 0 || !isCleanlyRedactedSecretValue(m)) {
+		return "[REDACTED: secret setting]", 1
+	}
+	return m, n
 }
 
 // MaskError redacts secrets from err.Error(). If no secrets were found, err is

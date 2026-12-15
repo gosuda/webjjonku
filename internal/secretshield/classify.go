@@ -19,37 +19,40 @@ func isSecretKey(key string) bool {
 		return false
 	}
 	norm := strings.NewReplacer("-", "_", ".", "_").Replace(upper)
-
-	// Explicitly exempt non-secret metadata keys.
-	if norm == "PUBLIC_KEY" || norm == "PUBKEY" || norm == "PASSTHROUGH" || norm == "PASS" {
+	if isNonSecretKey(norm) {
 		return false
 	}
-	for _, suf := range nonSecretKeySuffixes {
-		if strings.HasSuffix(norm, suf) {
-			return false
-		}
-	}
-
-	tokens := strings.Split(norm, "_")
-	for _, tok := range tokens {
+	for tok := range strings.SplitSeq(norm, "_") {
 		switch tok {
 		case "SECRET", "SECRETS", "TOKEN", "TOKENS", "PASSWORD", "PASSWD", "APIKEY", "PRIVKEY", "CREDENTIAL", "CREDENTIALS":
 			return true
 		}
 	}
+	return hasSecretPhrase(norm)
+}
 
-	if strings.Contains(norm, "API_KEY") ||
+func isNonSecretKey(norm string) bool {
+	// Explicitly exempt non-secret metadata keys.
+	if norm == "PUBLIC_KEY" || norm == "PUBKEY" || norm == "PASSTHROUGH" || norm == "PASS" {
+		return true
+	}
+	for _, suf := range nonSecretKeySuffixes {
+		if strings.HasSuffix(norm, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSecretPhrase(norm string) bool {
+	return strings.Contains(norm, "API_KEY") ||
 		strings.Contains(norm, "ACCESS_KEY") ||
 		strings.Contains(norm, "PRIVATE_KEY") ||
 		strings.Contains(norm, "SIGNING_KEY") ||
 		strings.Contains(norm, "AUTH_KEY") ||
 		strings.Contains(norm, "MASTER_KEY") ||
 		strings.Contains(norm, "ENCRYPTION_KEY") ||
-		strings.Contains(norm, "CLIENT_SECRET") {
-		return true
-	}
-
-	return false
+		strings.Contains(norm, "CLIENT_SECRET")
 }
 
 func isPlaceholder(val string) bool {
@@ -60,28 +63,42 @@ func isPlaceholder(val string) bool {
 	if strings.Contains(v, redactedPrefix) {
 		return true
 	}
+	if isTemplateRef(v) {
+		return true
+	}
+	if isRepeatedChar(v) {
+		return true
+	}
+	lower := strings.ToLower(v)
+	if isPlaceholderWord(lower) {
+		return true
+	}
+	if hasPlaceholderPrefix(lower) {
+		return true
+	}
+	return isTestMockSlug(lower)
+}
+
+func isTemplateRef(v string) bool {
 	// Template / env-var references.
-	if strings.HasPrefix(v, "$") ||
+	return strings.HasPrefix(v, "$") ||
 		(strings.HasPrefix(v, "<") && strings.HasSuffix(v, ">")) ||
 		(strings.HasPrefix(v, "{{") && strings.HasSuffix(v, "}}")) ||
 		(strings.HasPrefix(v, "${") && strings.HasSuffix(v, "}")) ||
-		(strings.HasPrefix(v, "%") && strings.HasSuffix(v, "%")) {
-		return true
-	}
+		(strings.HasPrefix(v, "%") && strings.HasSuffix(v, "%"))
+}
 
+func isRepeatedChar(v string) bool {
 	// All repeated single char (e.g. "********", "xxxxxxxx", "00000000").
-	allSame := true
 	for i := 1; i < len(v); i++ {
 		if v[i] != v[0] {
-			allSame = false
-			break
+			return false
 		}
 	}
-	if allSame {
-		return true
-	}
+	return true
+}
 
-	lower := strings.ToLower(v)
+func isPlaceholderWord(lower string) bool {
 	switch lower {
 	case "true", "false", "null", "none", "nil", "undefined", "empty",
 		"redacted", "changeme", "change-me", "change_me", "replace-me", "replace_me",
@@ -91,7 +108,10 @@ func isPlaceholder(val string) bool {
 		"insert-here", "insert_here":
 		return true
 	}
+	return false
+}
 
+func hasPlaceholderPrefix(lower string) bool {
 	for _, prefix := range []string{
 		"your_", "your-", "example_", "example-", "placeholder", "dummy_", "dummy-",
 		"sample_", "sample-", "changeme", "replace_me", "replace-me", "process.env.", "os.getenv(",
@@ -99,9 +119,6 @@ func isPlaceholder(val string) bool {
 		if strings.HasPrefix(lower, prefix) {
 			return true
 		}
-	}
-	if isTestMockSlug(lower) {
-		return true
 	}
 	return false
 }
@@ -123,26 +140,40 @@ func isTestMockSlug(lower string) bool {
 		if p == "" {
 			continue
 		}
-		switch p {
-		case "test", "testing", "mock", "fake", "dummy", "example", "sample", "fixture", "stub", "placeholder":
+		if isMockWord(p) {
 			hasMockWord = true
 			continue
 		}
-		// Reject anything resembling a real random key/hash segment.
-		if len(p) >= 16 {
+		if !isPlainMockPart(p) {
 			return false
-		}
-		if len(p) >= 10 && hasMixedAlphaDigit(p) {
-			return false
-		}
-		for i := 0; i < len(p); i++ {
-			c := p[i]
-			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-				return false
-			}
 		}
 	}
 	return hasMockWord
+}
+
+func isMockWord(p string) bool {
+	switch p {
+	case "test", "testing", "mock", "fake", "dummy", "example", "sample", "fixture", "stub", "placeholder":
+		return true
+	}
+	return false
+}
+
+func isPlainMockPart(p string) bool {
+	// Reject anything resembling a real random key/hash segment.
+	if len(p) >= 16 {
+		return false
+	}
+	if len(p) >= 10 && hasMixedAlphaDigit(p) {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }
 
 func hasMixedAlphaDigit(s string) bool {
@@ -205,21 +236,27 @@ func isDottedIdentifierChain(v string) bool {
 		return false
 	}
 	for _, seg := range segs {
-		if seg == "" || len(seg) > 24 {
+		if !isIdentSegment(seg) {
 			return false
 		}
-		if !((seg[0] >= 'a' && seg[0] <= 'z') || (seg[0] >= 'A' && seg[0] <= 'Z') || seg[0] == '_') {
+	}
+	return true
+}
+
+func isIdentSegment(seg string) bool {
+	if seg == "" || len(seg) > 24 {
+		return false
+	}
+	if !isIdentStart(seg[0]) {
+		return false
+	}
+	for i := 1; i < len(seg); i++ {
+		if !isIdentPart(seg[i]) {
 			return false
 		}
-		for i := 1; i < len(seg); i++ {
-			c := seg[i]
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-				return false
-			}
-		}
-		if len(seg) >= 12 && hasMixedAlphaDigit(strings.ToLower(seg)) {
-			return false
-		}
+	}
+	if len(seg) >= 12 && hasMixedAlphaDigit(strings.ToLower(seg)) {
+		return false
 	}
 	return true
 }
@@ -229,33 +266,40 @@ func isDottedIdentifierChain(v string) bool {
 // (exact match, an auth scheme prefix such as "Bearer "/"Basic ", or a credentialed URL
 // shell "https?://<cred>@host/path" with no whitespace).
 func isHarmlessContainerUncovered(s string, cand span, overlapping []span) bool {
-	if len(overlapping) == 1 {
-		p := overlapping[0]
-		prefix := s[cand.start:p.start]
-		suffix := s[p.end:cand.end]
-		if prefix == "" && suffix == "" {
-			return true
-		}
-		if suffix == "" && isAuthSchemePrefixOnly(prefix) {
-			return true
-		}
-		// Unquoted setting line (e.g. log message "token: wja_... end"): if the token
-		// starts at the value start (or after "Bearer "/"Basic ") and trailing text is
-		// separated by whitespace, keep the specific token label and preserve the log prose.
-		if cand.priority == 16 && !cand.quoted &&
-			(prefix == "" || isAuthSchemePrefixOnly(prefix)) &&
-			len(suffix) > 0 && (suffix[0] == ' ' || suffix[0] == '\t') {
-			return true
-		}
+	if len(overlapping) == 1 && isSingleCoverHarmless(s, cand, overlapping[0]) {
+		return true
 	}
+	return isURLCoverHarmless(s, cand, overlapping)
+}
+
+func isSingleCoverHarmless(s string, cand span, p span) bool {
+	prefix := s[cand.start:p.start]
+	suffix := s[p.end:cand.end]
+	if prefix == "" && suffix == "" {
+		return true
+	}
+	if suffix == "" && isAuthSchemePrefixOnly(prefix) {
+		return true
+	}
+	// Unquoted setting line (e.g. log message "token: wja_... end"): if the token
+	// starts at the value start (or after "Bearer "/"Basic ") and trailing text is
+	// separated by whitespace, keep the specific token label and preserve the log prose.
+	return isUnquotedValueCover(cand, prefix, suffix)
+}
+
+func isUnquotedValueCover(cand span, prefix string, suffix string) bool {
+	return cand.priority == 16 && !cand.quoted &&
+		(prefix == "" || isAuthSchemePrefixOnly(prefix)) &&
+		len(suffix) > 0 && (suffix[0] == ' ' || suffix[0] == '\t')
+}
+
+func isURLCoverHarmless(s string, cand span, overlapping []span) bool {
 	if cand.priority >= 15 && len(overlapping) >= 1 && overlapping[0].ruleIdx == ruleURLCredential {
 		p0 := overlapping[0]
 		prefix := strings.ToLower(s[cand.start:p0.start])
-		if (prefix == "http://" || prefix == "https://") &&
+		return (prefix == "http://" || prefix == "https://") &&
 			p0.end < cand.end && s[p0.end] == '@' &&
-			!strings.ContainsAny(s[p0.end:cand.end], " \t\r\n") {
-			return true
-		}
+			!strings.ContainsAny(s[p0.end:cand.end], " \t\r\n")
 	}
 	return false
 }

@@ -196,15 +196,34 @@ func TestSecretShieldCodeAssignmentsPathContextAndNoVaultPoisoning(t *testing.T)
 		"+169:\t\ttoken = initialToken",
 	}
 	v := secretshield.NewVault()
-	for _, line := range untypedCodeLines {
+	requireUnmaskedCodeLines(t, v, untypedCodeLines)
+
+	// 2. Quoted-string source code sections ([path.go#TAG], MaskStringForPath) skip unquoted RHS
+	//    while still masking quoted literals and high-confidence tokens.
+	requireGoSectionMasking(t, v)
+
+	// 3. After switching to a .env section in the same output, unquoted secrets ARE masked.
+	requireMixedSectionMasking(t, v)
+
+	// 4. Low-entropy pure-alpha setting words masked in .env must NOT poison global Vault rescan
+	//    for unrelated code identifiers in subsequent outputs.
+	requireNoVaultPoisoning(t)
+}
+
+func requireUnmaskedCodeLines(t *testing.T, v *secretshield.Vault, lines []string) {
+	t.Helper()
+
+	for _, line := range lines {
 		masked, n := v.MaskString(line)
 		if n != 0 || masked != line {
 			t.Fatalf("false positive on code assignment %q: got (%q, %d)", line, masked, n)
 		}
 	}
+}
 
-	// 2. Quoted-string source code sections ([path.go#TAG], MaskStringForPath) skip unquoted RHS
-	//    while still masking quoted literals and high-confidence tokens.
+func requireGoSectionMasking(t *testing.T, v *secretshield.Vault) {
+	t.Helper()
+
 	goBlock := "[internal/cli/root.go#4A12]\n168:\tcfg.Relay.Token = envTok\n169:\ttoken = rawvar\n170:\tsecret = \"realHardcodedSecret99\"\n"
 	maskedGo, nGo := v.MaskString(goBlock)
 	if nGo != 1 || !strings.Contains(maskedGo, "cfg.Relay.Token = envTok") || !strings.Contains(maskedGo, "token = rawvar") || strings.Contains(maskedGo, "realHardcodedSecret99") {
@@ -213,16 +232,21 @@ func TestSecretShieldCodeAssignmentsPathContextAndNoVaultPoisoning(t *testing.T)
 	if m, n := v.MaskStringForPath("internal/relay/client.go", "\ttoken = mytokenvar"); n != 0 || m != "\ttoken = mytokenvar" {
 		t.Fatalf("MaskStringForPath(.go) false positive: (%q, %d)", m, n)
 	}
+}
 
-	// 3. After switching to a .env section in the same output, unquoted secrets ARE masked.
+func requireMixedSectionMasking(t *testing.T, v *secretshield.Vault) {
+	t.Helper()
+
 	mixed := "[app.go#1111]\n1:\ttoken = localToken\n[.env#2222]\n1:API_TOKEN=superSecretEnvVal99\n"
 	maskedMixed, nMixed := v.MaskString(mixed)
 	if nMixed != 1 || !strings.Contains(maskedMixed, "token = localToken") || strings.Contains(maskedMixed, "superSecretEnvVal99") {
 		t.Fatalf("unexpected mixed .go/.env masking (n=%d):\n%s", nMixed, maskedMixed)
 	}
+}
 
-	// 4. Low-entropy pure-alpha setting words masked in .env must NOT poison global Vault rescan
-	//    for unrelated code identifiers in subsequent outputs.
+func requireNoVaultPoisoning(t *testing.T) {
+	t.Helper()
+
 	v2 := secretshield.NewVault()
 	envOut, envN := v2.MaskString("AUTH_TOKEN=initialToken\n")
 	if envN != 1 || strings.Contains(envOut, "initialToken") {
