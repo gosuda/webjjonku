@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -602,6 +603,16 @@ func normalizeFunctionName(fn string) string {
 	return fn
 }
 
+var standardLibrarySource = sync.OnceValue(func() string {
+	pc := reflect.ValueOf(runtime.Version).Pointer()
+	file, _ := runtime.FuncForPC(pc).FileLine(pc)
+	root, _, ok := strings.CutLast(filepath.ToSlash(file), "/runtime/")
+	if !ok {
+		return ""
+	}
+	return root + "/"
+})
+
 func normalizeFrameFile(file string) string {
 	if file == "" {
 		return ""
@@ -612,9 +623,10 @@ func normalizeFrameFile(file string) string {
 			return slashed[idx+len("/webjjonku/"):]
 		}
 	}
-	if goroot := filepath.ToSlash(runtime.GOROOT()); goroot != "" && strings.HasPrefix(slashed, goroot+"/src/") {
-		rel := strings.TrimPrefix(slashed, goroot+"/src/")
-		return "std/" + rel
+	if prefix := standardLibrarySource(); prefix != "" {
+		if rel, ok := strings.CutPrefix(slashed, prefix); ok {
+			return "std/" + rel
+		}
 	}
 	return "[external]/" + filepath.Base(slashed)
 }

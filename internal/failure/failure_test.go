@@ -41,21 +41,7 @@ func TestStoreRecordMaskBoundsFingerprintAndReload(t *testing.T) {
 		},
 	})
 
-	if rec1.SchemaVersion != failure.SchemaVersion {
-		t.Fatalf("schemaVersion = %d, want %d", rec1.SchemaVersion, failure.SchemaVersion)
-	}
-	if len(rec1.ID) != 32 {
-		t.Fatalf("id length = %d, want 32", len(rec1.ID))
-	}
-	if strings.Contains(rec1.Error, secretTok) || strings.Contains(rec1.Args, secretTok) {
-		t.Fatalf("failure record leaked plaintext secret: err=%q args=%q", rec1.Error, rec1.Args)
-	}
-	if len(rec1.Error) > failure.MaxErrorBytes || !strings.HasSuffix(rec1.Error, "[truncated]") {
-		t.Fatalf("error was not bounded to %d bytes: len=%d", failure.MaxErrorBytes, len(rec1.Error))
-	}
-	if len(rec1.Stack) != 1 || rec1.Stack[0].File != "internal/tools/fs.go" {
-		t.Fatalf("frame file path leaked local prefix: %+v", rec1.Stack)
-	}
+	requireMaskedRecord(t, rec1, secretTok)
 
 	// Same class/component/tool/stack at a different line number must yield identical fingerprint.
 	rec2 := st.Record(failure.Input{
@@ -82,6 +68,32 @@ func TestStoreRecordMaskBoundsFingerprintAndReload(t *testing.T) {
 	}
 
 	// Verify disk reload newest-first ordering, class filter, and ID lookup.
+	requireReloadedRecords(t, dir, rec3)
+}
+
+func requireMaskedRecord(t *testing.T, rec failure.Record, secretTok string) {
+	t.Helper()
+
+	if rec.SchemaVersion != failure.SchemaVersion {
+		t.Fatalf("schemaVersion = %d, want %d", rec.SchemaVersion, failure.SchemaVersion)
+	}
+	if len(rec.ID) != 32 {
+		t.Fatalf("id length = %d, want 32", len(rec.ID))
+	}
+	if strings.Contains(rec.Error, secretTok) || strings.Contains(rec.Args, secretTok) {
+		t.Fatalf("failure record leaked plaintext secret: err=%q args=%q", rec.Error, rec.Args)
+	}
+	if len(rec.Error) > failure.MaxErrorBytes || !strings.HasSuffix(rec.Error, "[truncated]") {
+		t.Fatalf("error was not bounded to %d bytes: len=%d", failure.MaxErrorBytes, len(rec.Error))
+	}
+	if len(rec.Stack) != 1 || rec.Stack[0].File != "internal/tools/fs.go" {
+		t.Fatalf("frame file path leaked local prefix: %+v", rec.Stack)
+	}
+}
+
+func requireReloadedRecords(t *testing.T, dir string, rec3 failure.Record) {
+	t.Helper()
+
 	loaded, err := failure.LoadRecords(dir, 10, "")
 	if err != nil {
 		t.Fatalf("LoadRecords failed: %v", err)
@@ -97,6 +109,12 @@ func TestStoreRecordMaskBoundsFingerprintAndReload(t *testing.T) {
 	if len(relayOnly) != 1 || relayOnly[0].ID != rec3.ID {
 		t.Fatalf("expected 1 relay record, got %+v", relayOnly)
 	}
+
+	requireRecordByID(t, dir, rec3)
+}
+
+func requireRecordByID(t *testing.T, dir string, rec3 failure.Record) {
+	t.Helper()
 
 	byID, err := failure.LoadByID(dir, rec3.ID)
 	if err != nil || byID.ID != rec3.ID {
