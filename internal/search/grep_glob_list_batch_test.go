@@ -427,7 +427,6 @@ func TestBatchReadConcurrentDedupOrderAndLimits(t *testing.T) {
 	writeTestFile(t, root, "a.go", "package main\nconst A = 1\n")
 	writeTestFile(t, root, "b.go", "package main\nconst B = 2\n")
 
-	// Reject empty batch.
 	if _, err := eng.BatchRead(ctx, BatchReadRequest{}); !errors.Is(err, ErrEmptyBatch) {
 		t.Errorf("empty BatchRead error = %v, want ErrEmptyBatch", err)
 	}
@@ -561,9 +560,9 @@ func TestListDirectoryShowHiddenInvariant(t *testing.T) {
 	}
 }
 
-// Property: formatAndSeedGrep stats files before reading, skipping files larger
+// Property: formatAndSeedGrepFor stats files before reading, skipping files larger
 // than hashline.MaxTaggedFileBytes and non-regular files without tagging or snapshotting.
-// Seam: Engine.formatAndSeedGrep.
+// Seam: Engine.formatAndSeedGrepFor.
 // Fault: Unbounded os.ReadFile before Stat/Lstat causing OOM on >64 MiB files or reading non-regular entries.
 func TestFormatAndSeedGrepOversizedAndNonRegularGuard(t *testing.T) {
 	t.Parallel()
@@ -592,22 +591,25 @@ func TestFormatAndSeedGrepOversizedAndNonRegularGuard(t *testing.T) {
 	hits := []*grepFileHits{
 		{
 			displayPath: "huge.txt",
+			rootAbs:     root,
 			absPath:     hugePath,
 			lines:       []grepLine{{lineNum: 1, text: "MATCH_LINE", isMatch: true}},
 		},
 		{
 			displayPath: "not_a_file",
+			rootAbs:     root,
 			absPath:     dirPath,
 			lines:       []grepLine{{lineNum: 1, text: "MATCH_LINE", isMatch: true}},
 		},
 		{
 			displayPath: "small.txt",
+			rootAbs:     root,
 			absPath:     smallPath,
 			lines:       []grepLine{{lineNum: 1, text: "MATCH_LINE", isMatch: true}},
 		},
 	}
 
-	res := eng.formatAndSeedGrep(hits, 3, false, DefaultGrepMaxBytes, true)
+	res := eng.formatAndSeedGrepFor(context.Background(), hits, DefaultGrepMaxBytes, GrepResult{MatchCount: 3, UsedRipgrep: true})
 	if strings.Contains(res.Output, "# huge.txt#") {
 		t.Errorf("oversized file must remain untagged, got:\n%s", res.Output)
 	}
@@ -816,7 +818,6 @@ func TestGrepNonRootAncestorGitignoreMatchesGitCheckIgnore(t *testing.T) {
 		"dirB/sub/ok.go",
 		"dirB/ok.go",
 		"dirB/drop.log",
-		// 3-level nesting: a/ -> a/b/ -> a/b/c/
 		"a/b/c/foo.txt",
 		"a/b/c/bar.log",
 		"a/b/c/drop.log",
@@ -2021,7 +2022,7 @@ func TestGrepExcludeAndAnchoredGlobParity(t *testing.T) {
 // both outside-workspace and in-workspace symlinks during walks, and MUST reject
 // escaping .gitignore symlinks in Pure Go walks and ancestor .gitignore loading.
 // Seam: Engine.Grep (WithForceGoGrep false/true), Engine.Glob, Engine.ListDirectory,
-// Engine.Tree, EditStore.Latest, and Engine.formatAndSeedGrep.
+// Engine.Tree, EditStore.Latest, and Engine.formatAndSeedGrepFor.
 // Independent oracle: workspace boundary invariant (zero bytes from outsideDir may
 // appear in output or EditStore; only regular in-workspace files match; escaping
 // .gitignore files must not suppress in-workspace files) and ripgrep walk parity.
@@ -2186,11 +2187,12 @@ func TestGrepSymlinkConfinementAndParity(t *testing.T) {
 		hits := []*grepFileHits{
 			{
 				displayPath: "escape_link.txt",
+				rootAbs:     wsRoot,
 				absPath:     escapeLink,
 				lines:       []grepLine{{lineNum: 1, text: "SEED_EXFIL_SECRET", isMatch: true}},
 			},
 		}
-		res := eng.formatAndSeedGrep(hits, 1, false, DefaultGrepMaxBytes, false)
+		res := eng.formatAndSeedGrepFor(context.Background(), hits, DefaultGrepMaxBytes, GrepResult{MatchCount: 1})
 		if strings.Contains(res.Output, "# escape_link.txt#") {
 			t.Errorf("escaping symlink must not be read or tagged by readFileForGrepSeed:\n%s", res.Output)
 		}
