@@ -301,28 +301,13 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			Error:      errField,
 			DurationMs: durationMs,
 		}
-		if r.auditLogger != nil {
-			r.auditLogger.Record(ev)
-			if auditErr := r.auditLogger.LastError(); auditErr != nil {
-				r.recordAuditErrorOnce(auditErr)
-			}
-		}
-		r.emitSSE("audit", ev)
-
 		live := liveEventBuilder{
-			Time:          ev.Timestamp,
-			CallID:        ev.CallID,
-			ChatID:        ev.ChatID,
-			Tool:          ev.Tool,
-			Status:        ev.Status,
-			DurationMs:    ev.DurationMs,
-			Workspace:     ev.Workspace,
 			runtime:       r,
 			shieldSecrets: cfg.ShieldSecrets,
 			args:          parsedArgs,
 			outcome:       &outcome,
 		}
-		r.emitSSE("tool_live", live.render(ev.Error, diagLines))
+		live.emitAuditAndLive(ev, diagLines)
 
 		return &mcp.CallToolResult{
 			Content:           contentList,
@@ -330,6 +315,25 @@ func BuildMiddlewareHandler(r *Runtime, def tools.ToolDef) mcp.ToolHandler {
 			StructuredContent: outcome.Structured,
 		}, nil
 	}
+}
+
+func (ev *liveEventBuilder) emitAuditAndLive(event audit.Event, diagLines []string) {
+	if ev.runtime.auditLogger != nil {
+		ev.runtime.auditLogger.Record(event)
+		if auditErr := ev.runtime.auditLogger.LastError(); auditErr != nil {
+			ev.runtime.recordAuditErrorOnce(auditErr)
+		}
+	}
+	ev.runtime.emitSSE("audit", event)
+
+	ev.Time = event.Timestamp
+	ev.CallID = event.CallID
+	ev.ChatID = event.ChatID
+	ev.Tool = event.Tool
+	ev.Status = event.Status
+	ev.DurationMs = event.DurationMs
+	ev.Workspace = event.Workspace
+	ev.runtime.emitSSE("tool_live", ev.render(event.Error, diagLines))
 }
 
 func extractChatID(rawArgs json.RawMessage) (chatID string, explicit bool, stripped json.RawMessage, err error) {
