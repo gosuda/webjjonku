@@ -562,25 +562,17 @@ func (r *Runtime) emitSSE(eventType string, payload any) {
 }
 
 func (r *Runtime) AttachMount(ctx context.Context, mount workspace.Mount) (workspace.Mount, error) {
-	r.mu.Lock()
-	before := r.workspace.ActiveRoot()
-	attached, err := r.workspace.AttachMount(mount)
-	after := r.workspace.ActiveRoot()
-	r.mu.Unlock()
-	if after != before {
-		r.OnWorkspaceSwitch(ctx, after)
+	attached, change, err := r.workspace.AttachMountWithChange(mount)
+	if change.Before != change.After {
+		r.OnWorkspaceSwitch(ctx, change.After)
 	}
 	return attached, err
 }
 
 func (r *Runtime) DetachMount(ctx context.Context, id string) error {
-	r.mu.Lock()
-	before := r.workspace.ActiveRoot()
-	err := r.workspace.DetachMount(id)
-	after := r.workspace.ActiveRoot()
-	r.mu.Unlock()
-	if after != before {
-		r.OnWorkspaceSwitch(ctx, after)
+	change, err := r.workspace.DetachMountWithChange(id)
+	if change.Before != change.After {
+		r.OnWorkspaceSwitch(ctx, change.After)
 	}
 	return err
 }

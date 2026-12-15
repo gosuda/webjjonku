@@ -8,21 +8,43 @@ import (
 	"strings"
 )
 
+// MountChange records the default root on either side of a single mount mutation.
+// Equal roots mean no switch. A close error does not undo a committed change.
+type MountChange struct{ Before, After string }
+
 // AttachMount validates and attaches a live workspace directory along with its
 // captured in-memory shell environment snapshot. Multiple concurrent mounts are
 // assigned unique short aliases for stateless multi-directory access.
 func (m *Manager) AttachMount(in Mount) (Mount, error) {
-	canon, err := m.validateExistingDir(in.Root)
+	attached, _, err := m.AttachMountWithChange(in)
+	return attached, err
+}
+
+// AttachMountWithChange reports the default-root transition made by this attachment.
+func (m *Manager) AttachMountWithChange(in Mount) (Mount, MountChange, error) {
+	return m.attachMount(in, m.validateExistingDir)
+}
+
+func (m *Manager) attachMount(in Mount, validate func(string) (string, error)) (Mount, MountChange, error) {
+	canon, err := validate(in.Root)
 	if err != nil {
-		return Mount{}, err
+		return Mount{}, MountChange{}, err
+	}
+	aliasBase := sanitizeMountAlias(in.Alias)
+	if aliasBase == "" {
+		aliasBase = sanitizeMountAlias(filepath.Base(canon))
+	}
+	if aliasBase == "" {
+		aliasBase = "workspace"
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
-		return Mount{}, ErrClosed
+		return Mount{}, MountChange{}, ErrClosed
 	}
 
+	before := m.activeRoot
 	id := strings.TrimSpace(in.ID)
 	var oldRoot string
 	if id == "" {
@@ -38,13 +60,6 @@ func (m *Manager) AttachMount(in Mount) (Mount, error) {
 		oldRoot = m.removeMountLocked(idx)
 	}
 
-	aliasBase := sanitizeMountAlias(in.Alias)
-	if aliasBase == "" {
-		aliasBase = sanitizeMountAlias(filepath.Base(canon))
-	}
-	if aliasBase == "" {
-		aliasBase = "workspace"
-	}
 	alias := m.uniqueAliasLocked(aliasBase)
 
 	var envCopy []string
@@ -79,24 +94,32 @@ func (m *Manager) AttachMount(in Mount) (Mount, error) {
 		Root:     mt.Root,
 		GitName:  mt.GitName,
 		GitEmail: mt.GitEmail,
-	}, closeErr
+	}, MountChange{Before: before, After: m.activeRoot}, closeErr
 }
 
 // DetachMount removes an attached mount by ID, wipes its in-memory shell environment,
 // and closes any *os.Root handle no longer referenced by remaining mounts.
 func (m *Manager) DetachMount(id string) error {
+	_, err := m.DetachMountWithChange(id)
+	return err
+}
+
+// DetachMountWithChange reports the default-root transition made by this detachment.
+func (m *Manager) DetachMountWithChange(id string) (MountChange, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
-		return ErrClosed
+		return MountChange{}, ErrClosed
 	}
 
 	idx := m.findMountIndexLocked(id)
 	if idx < 0 {
-		return fmt.Errorf("mount %q: %w", id, ErrRootNotFound)
+		return MountChange{}, fmt.Errorf("mount %q: %w", id, ErrRootNotFound)
 	}
+	before := m.activeRoot
 	root := m.removeMountLocked(idx)
-	return m.releaseMountRootLocked(root)
+	err := m.releaseMountRootLocked(root)
+	return MountChange{Before: before, After: m.activeRoot}, err
 }
 
 func (m *Manager) findMountIndexLocked(id string) int {
