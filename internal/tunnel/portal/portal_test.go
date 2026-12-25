@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -123,6 +124,7 @@ type stage struct {
 	t      *testing.T
 	events chan tunnel.Event
 	site   *site
+	says   atomic.Pointer[string] // see answer
 }
 
 func newStage(t *testing.T, change func(*config.PortalTunnelConfig), parts map[string]part) *stage {
@@ -152,6 +154,7 @@ func newStage(t *testing.T, change func(*config.PortalTunnelConfig), parts map[s
 	s.provider = made.(*provider)
 	s.releases = s.site.releases(t.TempDir())
 	s.firstPause = 5 * time.Millisecond
+	s.answer("") // no test asks a real server
 	data, err := json.Marshal(parts)
 	if err := errors.Join(err, os.MkdirAll(s.portalDir, 0o700), os.WriteFile(filepath.Join(s.portalDir, "parts.json"), data, 0o600)); err != nil {
 		t.Fatal(err)
@@ -512,7 +515,7 @@ func TestTheProgramNamesTheRelaysAndAnotherOneFollows(t *testing.T) {
 
 // knowRelays answers for all relays when the provider looks for the best one.
 func (s *stage) knowRelays() {
-	relays := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.connectServers(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/sdk/domain" {
 			http.NotFound(w, r)
 			return
@@ -522,6 +525,11 @@ func (s *stage) knowRelays() {
 		}
 		fmt.Fprint(w, `{"ok":true,"data":{"protocol_version":"10","namespaces":["local-tls-v1"],"tenant_certificate_issuance":true}}`)
 	}))
+}
+
+// connectServers lets one test server answer for all Portal servers.
+func (s *stage) connectServers(handler http.Handler) {
+	relays := httptest.NewTLSServer(handler)
 	s.t.Cleanup(relays.Close)
 	s.httpClient = relays.Client()
 	transport := s.httpClient.Transport.(*http.Transport).Clone()

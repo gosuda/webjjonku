@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"gosuda.org/webjjonku/internal/release"
 )
 
 // site stands in for the release page of the official project.
@@ -75,8 +77,8 @@ func (s *site) set(latest string) {
 
 func (s *site) releases(dir string) releases {
 	client := s.Client()
-	client.CheckRedirect = onlyHTTPS
-	return releases{url: s.URL, list: s.URL + "/list", dir: dir, client: client, patience: time.Minute}
+	client.CheckRedirect = release.OnlyHTTPS
+	return releases{Page: release.Page{URL: s.URL, Client: client}, list: s.URL + "/list", dir: dir, patience: time.Minute}
 }
 
 // published is the name of the program on the page of a release.
@@ -92,7 +94,7 @@ func quietly(string) {}
 
 func (r releases) mustEnsure(t *testing.T, want, content string) (problem error) {
 	t.Helper()
-	version, problem, err := r.ensure(t.Context(), quietly)
+	version, problem, err := r.ensure(t.Context(), "", quietly)
 	if err != nil || version != want {
 		t.Fatalf("version %q, error %v, want %s", version, err, want)
 	}
@@ -106,7 +108,7 @@ func TestTheNewestOfficialVersionIsDownloadedOnce(t *testing.T) {
 	s := newSite(t, "v2.9.0", map[string]string{"v2.9.0": "nine", "v2.10.1": "ten"})
 	r := s.releases(filepath.Join(t.TempDir(), "new", "portal"))
 	var told []string
-	version, problem, err := r.ensure(t.Context(), func(v string) { told = append(told, v) })
+	version, problem, err := r.ensure(t.Context(), "", func(v string) { told = append(told, v) })
 	if version != "v2.9.0" || problem != nil || err != nil {
 		t.Fatal(version, problem, err)
 	}
@@ -117,9 +119,6 @@ func TestTheNewestOfficialVersionIsDownloadedOnce(t *testing.T) {
 
 	s.set("v2.10.1")
 	r.mustEnsure(t, "v2.10.1", "ten")
-	if entries, _ := os.ReadDir(r.dir); len(entries) != 1 {
-		t.Errorf("the old version is still here: %v", entries)
-	}
 	if want := []string{"v2.9.0", "v2.10.1"}; !slices.Equal(s.downloads, want) || !slices.Equal(told, want[:1]) {
 		t.Errorf("downloads %v, told %v", s.downloads, told)
 	}
@@ -145,7 +144,7 @@ func TestAnInstalledVersionWorksWithoutTheOfficialPage(t *testing.T) {
 		t.Error("nobody hears that the page does not answer")
 	}
 	r.dir = t.TempDir()
-	if version, _, err := r.ensure(t.Context(), quietly); err == nil {
+	if version, _, err := r.ensure(t.Context(), "", quietly); err == nil {
 		t.Errorf("version %q out of nothing", version)
 	}
 }
@@ -156,7 +155,7 @@ func TestAProgramWithAnotherChecksumIsRefused(t *testing.T) {
 	r := s.releases(t.TempDir())
 	for _, sum := range []string{strings.Repeat("0", 64), ""} {
 		s.checksums["v2.9.0"] = sum
-		if version, _, err := r.ensure(t.Context(), quietly); err == nil || !strings.Contains(err.Error(), "checksum") {
+		if version, _, err := r.ensure(t.Context(), "", quietly); err == nil || !strings.Contains(err.Error(), "checksum") {
 			t.Fatalf("version %q, error %v", version, err)
 		}
 		if files, _ := os.ReadDir(filepath.Join(r.dir, "v2.9.0")); len(files) != 0 {
@@ -177,7 +176,7 @@ func TestADamagedProgramIsDownloadedAgain(t *testing.T) {
 		if err := damage(r.program("v2.9.0")); err != nil {
 			t.Fatal(name, err)
 		}
-		if got := r.installed(); got != "" {
+		if got := r.installed(); len(got) != 0 {
 			t.Errorf("%s: %s counts as installed", name, got)
 		}
 		r.mustEnsure(t, "v2.9.0", "nine")
@@ -186,7 +185,7 @@ func TestADamagedProgramIsDownloadedAgain(t *testing.T) {
 
 // Another major version can have other options, and an older one does not have all of them.
 func TestOnlyAVersionThatFitsIsUsed(t *testing.T) {
-	for _, latest := range []string{"v3.0.0", "v2.8.9", "v1.99.0"} {
+	for _, latest := range []string{"v3.0.0", "v2.7.9", "v1.99.0"} {
 		s := newSite(t, latest, map[string]string{latest: "strange", "v2.9.0": "nine", "v2.12.0": "twelve"})
 		r := s.releases(t.TempDir())
 		r.mustEnsure(t, "v2.9.0", "nine")
@@ -238,10 +237,10 @@ func TestAnUpdateThatTakesTooLongIsForLater(t *testing.T) {
 		official.ServeHTTP(w, req)
 	}))
 	defer slow.Close()
-	r.url, r.client, r.patience = slow.URL, slow.Client(), 300*time.Millisecond
+	r.Page, r.patience = release.Page{URL: slow.URL, Client: slow.Client()}, 300*time.Millisecond
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	version, problem, err := r.ensure(ctx, quietly)
+	version, problem, err := r.ensure(ctx, "", quietly)
 	if version != "v2.9.0" || problem == nil || err != nil || ctx.Err() != nil {
 		t.Errorf("version %q, problem %v, error %v, the test ended first: %v", version, problem, err, ctx.Err())
 	}
@@ -260,19 +259,19 @@ func TestADownloadThatIsTooLargeOrInsecureStops(t *testing.T) {
 	var got strings.Builder
 	name := s.URL + "/download/v2.9.0/" + published()
 	r := s.releases(t.TempDir())
-	if err := r.get(t.Context(), name, &got, 3); err == nil || !strings.Contains(err.Error(), "larger") {
+	if err := r.Get(t.Context(), name, &got, 3); err == nil || !strings.Contains(err.Error(), "larger") {
 		t.Errorf("4 bytes with a limit of 3: %v", err)
 	}
-	if err := r.get(t.Context(), name, &got, 4); err != nil {
+	if err := r.Get(t.Context(), name, &got, 4); err != nil {
 		t.Errorf("4 bytes with a limit of 4: %v", err)
 	}
 	open := httptest.NewServer(http.NotFoundHandler())
 	defer open.Close()
 	away := httptest.NewTLSServer(http.RedirectHandler(open.URL, http.StatusFound))
 	defer away.Close()
-	r.client = away.Client()
-	r.client.CheckRedirect = onlyHTTPS
-	if err := r.get(t.Context(), away.URL, &got, 10); err == nil || !strings.Contains(err.Error(), "refused") {
+	r.Client = away.Client()
+	r.Client.CheckRedirect = release.OnlyHTTPS
+	if err := r.Get(t.Context(), away.URL, &got, 10); err == nil || !strings.Contains(err.Error(), "refused") {
 		t.Errorf("a redirect without encryption: %v", err)
 	}
 }
@@ -293,10 +292,10 @@ func TestADownloadStopsWithTheHub(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer slow.Close()
-	r := releases{url: slow.URL, dir: t.TempDir(), client: slow.Client()}
+	r := releases{Page: release.Page{URL: slow.URL, Client: slow.Client()}, dir: t.TempDir()}
 	ctx, stop := context.WithCancel(t.Context())
 	go func() { <-arrived; stop() }()
-	if version, _, err := r.ensure(ctx, quietly); err == nil {
+	if version, _, err := r.ensure(ctx, "", quietly); err == nil {
 		t.Fatalf("version %q", version)
 	}
 	if files, _ := os.ReadDir(filepath.Join(r.dir, "v2.9.0")); len(files) != 0 {
@@ -319,8 +318,8 @@ func TestAnOfficialProgramOnThisComputerIsNotDownloaded(t *testing.T) {
 		t.Setenv("PATH", own)
 		told := 0
 		r := s.releases(t.TempDir())
-		version, _, err := r.ensure(t.Context(), func(string) { told++ })
-		if err != nil || version != "v2.9.0" || fileSum(r.program(version)) == "" {
+		version, _, err := r.ensure(t.Context(), "", func(string) { told++ })
+		if err != nil || version != "v2.9.0" || release.Sum(r.program(version)) == "" {
 			t.Fatalf("version %q, error %v", version, err)
 		}
 		if len(s.downloads) != c.downloads || told != c.downloads {
@@ -329,5 +328,38 @@ func TestAnOfficialProgramOnThisComputerIsNotDownloaded(t *testing.T) {
 		if data, err := os.ReadFile(name); err != nil || string(data) != c.own {
 			t.Errorf("the own program is changed: %q %v", data, err)
 		}
+	}
+}
+
+// The versions that were tested keep their checksums in the source. So a program that somebody
+// changes later on the official page does not start, and one from before does not stay.
+func TestATestedVersionKeepsItsChecksum(t *testing.T) {
+	s := newSite(t, "v2.9.0", map[string]string{"v2.9.0": "changed on the page", "v2.10.0": "ten"})
+	r := s.releases(t.TempDir())
+	r.mustEnsure(t, "v2.9.0", "changed on the page")
+	r.sums = map[string]string{"v2.9.0/" + published(): strings.Repeat("0", 64)}
+	if got := r.installed(); len(got) != 0 {
+		t.Errorf("%v counts as installed", got)
+	}
+	if version, _, err := r.ensure(t.Context(), "", quietly); err == nil || !strings.Contains(err.Error(), "tested") {
+		t.Errorf("version %q, error %v", version, err)
+	}
+	s.set("v2.10.0")
+	r.mustEnsure(t, "v2.10.0", "ten")
+}
+
+func TestEveryTestedVersionHasAChecksumForEachSystem(t *testing.T) {
+	for _, version := range []string{oldestVersion, testedVersion} {
+		for _, program := range []string{
+			"portal-linux-amd64", "portal-linux-arm64", "portal-darwin-amd64", "portal-darwin-arm64",
+			"portal-windows-amd64.exe", "portal-windows-arm64.exe",
+		} {
+			if len(testedSums[version+"/"+program]) != 64 {
+				t.Errorf("%s of %s has no checksum", program, version)
+			}
+		}
+	}
+	if newReleases(t.TempDir()).sums == nil {
+		t.Error("nobody uses the checksums")
 	}
 }

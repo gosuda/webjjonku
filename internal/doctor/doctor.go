@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/failure"
@@ -25,7 +26,7 @@ type Report struct {
 	AllowedGitEmails           []string
 	Provider                   string // configured tunnel provider, or empty
 	IdentityMode               string // permissions of the Portal identity file
-	PortalVersion              string // of the official Portal program on this computer, or empty
+	PortalVersion              string // of the official Portal program on this computer, newest first, or empty
 	Live                       *hub.Status
 	HubErr                     error
 	FailureCount               int
@@ -52,7 +53,7 @@ func Collect(ctx context.Context, profile, source, configDir string) Report {
 		r.Provider = cfg.EffectiveTunnelProvider()
 	}
 	if r.Provider == config.TunnelProviderPortal {
-		r.PortalVersion = portal.InstalledVersion(configDir)
+		r.PortalVersion = strings.Join(portal.InstalledVersions(configDir), ", ")
 		r.IdentityMode = "not_initialized"
 		if fi, err := os.Stat(filepath.Join(configDir, "tunnels", "portal", "identity.json")); err == nil {
 			r.IdentityMode = fmt.Sprintf("%04o", fi.Mode().Perm())

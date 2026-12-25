@@ -195,7 +195,7 @@ var entries = []Entry{
 	{
 		ID: "tunnel.portal.relayUrl", Page: Remote,
 		Label:   msg("Portal server address"),
-		Help:    msg("Leave this empty to use the public Portal servers."),
+		Help:    msg("Leave this empty to use the public Portal servers. With an address, the Hub uses the same Portal version as that server."),
 		Fix:     msg("Enter an address that starts with https://, or leave it empty."),
 		Example: "https://portal.example.com",
 		Words:   "portal, server, url, 포털, 서버, 주소",
@@ -335,7 +335,7 @@ var entries = []Entry{
 	{ID: DoStop, Page: Home, Label: msg("Stop the Hub"), Help: msg("All apps lose their connection, and all folders close."), Words: "quit, turn off, down, shut down, 중지, 끄기, 종료"},
 	{ID: DoRestart, Page: Home, Label: msg("Restart the Hub"), Help: msg("Some settings take effect only after a restart."), Words: "reload, apply, 재시작, 다시 시작, 적용"},
 	{ID: DoAttach, Page: Folders, Label: msg("Add a folder"), Help: msg("Apps can use the folder at once. You choose if it opens at every start."), Words: "attach, share, open, mount, project, up, 폴더 연결, 추가, 공유, 열기"},
-	{ID: DoPortal, Page: Home, Label: msg("Turn on Portal"), Help: msg("Gives this computer an address on the internet in one step. The Hub downloads the official Portal program from GitHub, and looks for a newer version at each start."), Words: "portal, internet, outside, phone, tunnel, one click, install, download, 포털, 포탈, 인터넷, 밖에서, 외부, 터널, 설치, 다운로드, 한 번에"},
+	{ID: DoPortal, Page: Home, Label: msg("Turn on Portal"), Help: msg("Gives this computer an address on the internet in one step. The Hub downloads the official Portal program from GitHub, and updates it when necessary."), Words: "portal, internet, outside, phone, tunnel, one click, install, download, 포털, 포탈, 인터넷, 밖에서, 외부, 터널, 설치, 다운로드, 한 번에"},
 	{ID: DoOpening, Page: Home, Label: msg("Start the Hub when this program opens"), Help: msg("Your saved folders are then ready at once."), Words: "automatic, auto start, launch, open, 자동 시작, 자동, 바로 시작, 켜자마자, 시작하자마자"},
 	{ID: DoAddress, Page: Connect, Label: msg("Address for your AI app"), Help: msg("Copy the address and add it to ChatGPT or another app."), Words: "url, link, mcp, copy, chatgpt, claude, gemini, 주소, 링크, 복사, 챗지피티, 연결"},
 	{ID: DoRotate, Page: Connect, Label: msg("Make new keys"), Help: msg("The old keys and the old private link stop working at once."), Words: "rotate, change key, leaked, reset, rotate-link, 새 키, 교체, 바꾸기, 유출, 재발급"},

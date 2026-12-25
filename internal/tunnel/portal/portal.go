@@ -91,6 +91,7 @@ func (p *provider) emit(ev tunnel.Event) {
 // attempts is what one attempt to connect leaves for the next one.
 type attempts struct {
 	version    string    // of the program
+	wanted     string    // the version of the named server, or "" for the newest one
 	check      time.Time // when to look for a newer version
 	downloaded bool      // at the last look
 	pause      time.Duration
@@ -130,15 +131,19 @@ func (p *provider) Run(ctx context.Context) error {
 	return nil
 }
 
-// ensureProgram looks for a newer official version before the first attempt, and then before an
-// attempt on a later day.
+// ensureProgram chooses the version. A server that the person named decides it, and is asked
+// before each attempt. Otherwise it is the newest official one: the Hub looks for it before the
+// first attempt, and then before an attempt on a later day.
 func (p *provider) ensureProgram(ctx context.Context, at *attempts) error {
-	if time.Now().Before(at.check) && p.has(at.version) {
+	wanted, server := p.serverVersion(ctx, at)
+	if wanted == at.wanted && time.Now().Before(at.check) && p.has(at.version) {
 		return nil
 	}
 	at.downloaded = false
-	p.emit(tunnel.Event{State: tunnel.StateConnecting, Summary: "portal looks for the newest official version"})
-	version, problem, err := p.releases.ensure(ctx, func(version string) {
+	if wanted == "" {
+		p.emit(tunnel.Event{State: tunnel.StateConnecting, Summary: "portal looks for the newest official version"})
+	}
+	version, problem, err := p.releases.ensure(ctx, wanted, func(version string) {
 		at.downloaded = true
 		p.emit(tunnel.Event{State: tunnel.StateDownloading, Summary: "portal downloads the official version " + version})
 	})
@@ -148,14 +153,35 @@ func (p *provider) ensureProgram(ctx context.Context, at *attempts) error {
 	if version != at.version { // the same one again means that something removed it
 		at.pause = p.firstPause
 	}
-	at.version, at.check = version, time.Now().Add(checkEvery)
-	summary := "portal uses the official version " + version
+	at.version, at.wanted, at.check = version, wanted, time.Now().Add(checkEvery)
+	summary := "portal uses the official version " + version + server
 	if problem != nil {
 		at.check = time.Now().Add(checkAgain)
-		summary += ", because it cannot get a newer one: " + problem.Error()
+		summary += ", because it cannot get another one: " + problem.Error()
 	}
 	p.emit(tunnel.Event{State: tunnel.StateConnecting, Summary: summary})
 	return nil
+}
+
+// serverVersion returns the version of the Portal server that the person named, and some words
+// about it. It returns "" if there is no such server, or if the Hub cannot use its version. A
+// server that does not answer now is no reason to change the version.
+func (p *provider) serverVersion(ctx context.Context, at *attempts) (version, words string) {
+	relayURL, err := normalizeRelayURL(p.portalCfg.RelayURL)
+	if err != nil {
+		return "", ""
+	}
+	answer, _, err := fetchDomainPayload(ctx, cmp.Or(p.httpClient, http.DefaultClient), relayURL)
+	if err != nil {
+		if installed := p.releases.installed(); at.version == "" && len(installed) > 0 {
+			return installed[0], ""
+		}
+		return at.wanted, ""
+	}
+	if version = answer.Data.ReleaseVersion; fits(version) {
+		return version, ", because " + relayURL + " runs " + version
+	}
+	return "", fmt.Sprintf(" (%s runs %.40q, which this Hub cannot use)", relayURL, version)
 }
 
 func (p *provider) has(version string) bool {

@@ -60,6 +60,7 @@ type domainProbeData struct {
 	Namespaces                []string `json:"namespaces,omitempty"`
 	TenantCertificateIssuance *bool    `json:"tenant_certificate_issuance,omitempty"`
 	ProtocolVersion           string   `json:"protocol_version"`
+	ReleaseVersion            string   `json:"release_version"`
 }
 
 type discoveryProbePayload struct {

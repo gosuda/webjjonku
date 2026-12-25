@@ -35,19 +35,20 @@ func TestDoctorNamesThePortalVersion(t *testing.T) {
 		t.Errorf("before the download:\n%s", out)
 	}
 
-	program := filepath.Join(cache, "webjjonku", "portal", runtime.GOOS+"-"+runtime.GOARCH, "v2.9.0", "portal-"+runtime.GOOS+"-"+runtime.GOARCH)
+	program := filepath.Join(cache, "webjjonku", "portal", runtime.GOOS+"-"+runtime.GOARCH, "v2.10.0", "portal-"+runtime.GOOS+"-"+runtime.GOARCH)
 	if runtime.GOOS == "windows" {
 		program += ".exe"
 	}
-	sum := sha256.Sum256([]byte("nine"))
-	if err := errors.Join(os.MkdirAll(filepath.Dir(program), 0o700), os.WriteFile(program, []byte("nine"), 0o700),
+	// Nobody can know the checksum of a version that comes later.
+	sum := sha256.Sum256([]byte("ten"))
+	if err := errors.Join(os.MkdirAll(filepath.Dir(program), 0o700), os.WriteFile(program, []byte("ten"), 0o700),
 		os.WriteFile(program+".sha256", []byte(hex.EncodeToString(sum[:])), 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	if out := doctor("doctor"); !strings.Contains(out, "Portal program: v2.9.0\n") {
+	if out := doctor("doctor"); !strings.Contains(out, "Portal program: v2.10.0\n") {
 		t.Errorf("after the download:\n%s", out)
 	}
-	if out := doctor("doctor", "--json"); !strings.Contains(out, `"portal_version": "v2.9.0"`) {
+	if out := doctor("doctor", "--json"); !strings.Contains(out, `"portal_version": "v2.10.0"`) {
 		t.Errorf("as JSON:\n%s", out)
 	}
 }
