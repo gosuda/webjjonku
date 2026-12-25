@@ -69,6 +69,21 @@ func (f *confinedFileIO) recordPreMutation(resolved workspace.ResolvedPath) erro
 	return nil
 }
 
+// prepare gets the snapshots for all files of an edit. A call that waited for one starts
+// again, so it must not have written anything before.
+func (f *confinedFileIO) prepare(paths []string) error {
+	for _, path := range paths {
+		resolved, err := f.manager.ResolvePathFor(f.chatID, path)
+		if err != nil {
+			return err
+		}
+		if err := f.recordPreMutation(resolved); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (f *confinedFileIO) ResolveCanonical(path string) (string, error) {
 	if f == nil || f.manager == nil {
 		return "", errors.New("workspace manager not initialized")
@@ -488,7 +503,9 @@ func handleEdit(ctx context.Context, deps *Deps, rawArgs json.RawMessage) ToolOu
 		}
 	}
 	fileIO := newConfinedFileIOWithCheckpoints(ctx, deps.Workspace, chatID, cfg.AllowShell, deps.Checkpoints)
-	res, err := deps.Edits.ApplyWithOptions(ctx, args.Input, fileIO, editApplyOptions(deps, chatID))
+	opts := editApplyOptions(deps, chatID)
+	opts.Prepare = fileIO.prepare
+	res, err := deps.Edits.ApplyWithOptions(ctx, args.Input, fileIO, opts)
 	if err != nil {
 		return ToolOutcome{IsError: true, InternalFailure: isInternalEditError(ctx, err), Text: err.Error()}
 	}

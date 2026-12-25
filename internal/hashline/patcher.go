@@ -79,6 +79,12 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		return ApplyResult{}, err
 	}
 
+	if opts.Prepare != nil {
+		if err := opts.Prepare(patchPaths(patch, fs)); err != nil {
+			return ApplyResult{}, err
+		}
+	}
+
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
@@ -116,6 +122,25 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 	res := s.recordCommittedSections(chatID, b.staged, b.warnings)
 	s.commitClipboardAndResetNoop(chatID, b.clip)
 	return res, nil
+}
+
+// patchPaths returns the paths that a patch can change. A path that does not resolve is an
+// error of its section later.
+func patchPaths(patch *Patch, fs FileIO) (paths []string) {
+	add := func(path string) {
+		if canonical, err := fs.ResolveCanonical(path); err == nil && !slices.Contains(paths, canonical) {
+			paths = append(paths, canonical)
+		}
+	}
+	for _, sec := range patch.Sections {
+		add(sec.Path)
+		for _, op := range sec.Ops {
+			if op.Kind == OpMove {
+				add(op.MoveDest)
+			}
+		}
+	}
+	return paths
 }
 
 type applyBatch struct {
