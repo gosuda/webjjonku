@@ -127,14 +127,19 @@ func TestAHubThatStartsDuringAChangeOfTheKeysGetsItToo(t *testing.T) {
 	}
 }
 
-// delay lets some folders give no answer until the end of the test.
+// delay lets some folders give no answer until the end of the test. The others are there, and
+// the time does not depend on the disk of this computer.
 func delay(t *testing.T, s *Service, late func(path string) bool) {
+	there, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	real, end := stat, make(chan struct{})
 	stat = func(path string) (os.FileInfo, error) {
 		if late(path) {
 			<-end
 		}
-		return real(path)
+		return there, nil
 	}
 	t.Cleanup(func() {
 		close(end)
