@@ -72,6 +72,7 @@ With `--tunnel portal`, the Hub connects through the official [Portal program](h
 - **Address:** Your public address contains the name of the Portal server. So if that server stops answering, a running Hub waits for it and keeps the address. If you did not name a server yourself, the Hub can move to another public server when it has to start the connection again, for example after a restart of the Hub. The address then changes. To prevent this, name a server.
 - **Systems:** Windows, macOS, and Linux on amd64 and arm64.
 - **Encryption:** The certificate and its key stay on this computer, so the Portal server cannot read the traffic. The server must support this (Local TLS).
+- **Approval of the server owner:** The server also has to issue the certificate, and Portal servers do that only for a service that their owner approved. This is also true for public servers, and many of them issue none. While the Hub waits for it, `webjjonku status` shows `pending_approval`. After the approval, the Hub connects by itself within an hour, or at once if you restart it. If you run the Portal server yourself, set `TENANT_CERTIFICATES=true` there and approve the service.
 - **Certificate monitor:** The Portal program does it now. The variable `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` of earlier versions has no effect.
 
 ### Updates

@@ -419,6 +419,39 @@ func TestARelayThatPutsThisComputerOut(t *testing.T) {
 	}
 }
 
+// A relay can register this computer and then refuse the certificate. The lines are from the
+// official program with public relays. Without a clear word, a person waits for nothing.
+func TestARelayThatGivesNoCertificate(t *testing.T) {
+	const (
+		host       = "box.0a.one.example"
+		registered = `{"level":"info","event":"relay_status","relay_url":"https://one.example","state":"ready","public_url":"","alias_url":"https://box.one.example:443","message":"service ready"}`
+		refused    = `{"level":"warn","error":"%s","hostname":"` + host + `","message":"tenant certificate issuance or renewal failed; retaining current TLS material"}`
+	)
+	for name, c := range map[string]struct {
+		reason string
+		state  tunnel.State
+		want   string
+	}{
+		"not approved": {"tenant_issuance_not_approved: this service is not approved for automatic tenant certificate issuance",
+			tunnel.StatePendingApproval, "portal waits until the owner of " + relayOne + " approves a certificate for " + host},
+		"turned off": {"tenant_issuance_disabled: automatic tenant certificate issuance is disabled on this relay",
+			tunnel.StateWarning, relayOne + " gives no certificates to its users; choose another Portal server, or use your own certificate for " + host},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStage(t, toRelayOne, nil)
+			line := fmt.Sprintf(refused, c.reason)
+			s.follow(strings.NewReader(strings.Join([]string{registered, line, line, isReady}, "\n")), relayOne)
+			ev, before := s.next(c.state)
+			if ev.Summary != c.want || ev.RelayURL != relayOne || !slices.Equal(before, []tunnel.State{tunnel.StateConnecting}) {
+				t.Errorf("%+v after %v, want %q", ev, before, c.want)
+			}
+			if _, between := s.next(tunnel.StateReady); len(between) != 0 { // the relay can change its mind
+				t.Errorf("then also %v", between)
+			}
+		})
+	}
+}
+
 // A line that is too long must not stop the program, which waits until somebody reads it.
 func TestALongLineDoesNotBlockTheProgram(t *testing.T) {
 	s := newStage(t, toRelayOne, map[string]part{relayOne: {

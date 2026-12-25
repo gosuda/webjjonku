@@ -382,6 +382,9 @@ func (p *provider) follow(log io.Reader, relayURL string) (end ending) {
 			}
 		case connected || r.Error == "" || r.Error == end.reason || strings.Contains(r.Message, "self-probe"):
 			// Problems of one request, a repeated problem, and a check that is too early.
+		case strings.HasPrefix(r.Error, "tenant_issuance_"):
+			end.reason = r.Error
+			p.noCertificate(r, relayURL)
 		case r.Level == "warn":
 			end.reason = r.Error
 			p.emit(tunnel.Event{State: tunnel.StateWarning, RelayURL: relayURL, Summary: r.text()})
@@ -421,6 +424,21 @@ func (r record) text() string {
 		text += ": " + r.Error
 	}
 	return text
+}
+
+// noCertificate says what helps when a relay registers this computer but refuses the certificate
+// for its name. The program keeps asking, so the connection opens if the relay changes its mind.
+func (p *provider) noCertificate(r record, relayURL string) {
+	ev := tunnel.Event{RelayURL: relayURL}
+	switch code, _, _ := strings.Cut(r.Error, ":"); code {
+	case "tenant_issuance_not_approved":
+		ev.State, ev.Summary = tunnel.StatePendingApproval, "portal waits until the owner of "+relayURL+" approves a certificate for "+r.Hostname
+	case "tenant_issuance_disabled":
+		ev.State, ev.Summary = tunnel.StateWarning, relayURL+" gives no certificates to its users; choose another Portal server, or use your own certificate for "+r.Hostname
+	default:
+		ev.State, ev.Summary = tunnel.StateWarning, r.text()
+	}
+	p.emit(ev)
 }
 
 func (p *provider) relayStatus(r record, relayURL string) {
