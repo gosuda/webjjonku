@@ -159,7 +159,10 @@ func (u Updater) Install(ctx context.Context, version string) (file string, err 
 	clean(file)
 	// The new file is beside the old one, so that it can take its place in one step.
 	dir, name := beside(file)
-	fresh, err := create(dir, name+"*.new"+ending())
+	fresh, err := os.CreateTemp(dir, name+"*.new"+ending())
+	if errors.Is(err, os.ErrPermission) {
+		err = fmt.Errorf("%w: %w", ErrFolder, err) // before a download for nothing
+	}
 	if err != nil {
 		return "", err
 	}
@@ -215,33 +218,26 @@ func beside(file string) (dir, prefix string) {
 	return filepath.Dir(file), "." + filepath.Base(file) + "."
 }
 
-// create makes a new file in the folder of a program. Without the right to do this, a
-// download would be for nothing.
-func create(dir, pattern string) (*os.File, error) {
-	f, err := os.CreateTemp(dir, pattern)
-	if errors.Is(err, os.ErrPermission) {
-		err = fmt.Errorf("%w: %s", ErrFolder, dir)
-	}
-	return f, err
-}
-
 // alone lets one process at a time update a program.
 func alone(file string) (done func(), err error) {
 	dir, prefix := beside(file)
 	name := filepath.Join(dir, prefix+"lock")
-	lock := flock.New(name, flock.SetPermissions(0o644)) // another user can come after root
+	lock := flock.New(name)
 	held, err := lock.TryLock()
-	if errors.Is(err, os.ErrPermission) || sharedfile.Busy(err) {
-		// Windows can refuse the file also while another process removes it.
-		probe, err := create(dir, prefix+"*.new")
-		if err != nil {
-			return nil, err
+	for range 20 {
+		if !sharedfile.Busy(err) {
+			break
 		}
-		_ = probe.Close()
-		_ = os.Remove(probe.Name())
-		return nil, ErrBusy
+		// Windows refuses the file for an instant while another process removes it.
+		time.Sleep(5 * time.Millisecond)
+		held, err = lock.TryLock()
 	}
-	if err != nil {
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		return nil, fmt.Errorf("%w: %w", ErrFolder, err)
+	case sharedfile.Busy(err):
+		return nil, ErrBusy
+	case err != nil:
 		return nil, err
 	}
 	// The process before this one can have removed the file after this one opened it. Then the
@@ -250,6 +246,7 @@ func alone(file string) (done func(), err error) {
 		_ = lock.Unlock()
 		return nil, ErrBusy
 	}
+	_ = os.Chmod(name, 0o644) // if root leaves it here, others can still open it
 	return func() {
 		removed := os.Remove(name) == nil
 		_ = lock.Unlock()

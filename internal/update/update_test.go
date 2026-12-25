@@ -242,6 +242,26 @@ func TestInstallNeedsTheRightToChangeTheFolder(t *testing.T) {
 	}
 }
 
+// A lock file of root that this user cannot open does not mean that another update runs.
+func TestInstallNeedsTheRightToOpenTheLock(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("nothing refuses root")
+	}
+	_, u := installed(t)
+	lock := filepath.Join(filepath.Dir(u.Path), "."+filepath.Base(u.Path)+".lock")
+	if err := os.WriteFile(lock, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		if out, err := exec.Command("icacls", lock, "/deny", "*S-1-1-0:(R)").CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	if _, err := u.Install(t.Context(), next); !errors.Is(err, update.ErrFolder) || !strings.Contains(err.Error(), lock) {
+		t.Errorf("err = %v", err)
+	}
+}
+
 // readOnly takes the right to change a folder away until the end of the test.
 func readOnly(t *testing.T, dir string) {
 	t.Helper()

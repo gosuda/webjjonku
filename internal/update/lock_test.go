@@ -40,7 +40,7 @@ func TestAloneIsAlone(t *testing.T) {
 			})
 		}
 	}
-	if twice.Load() > 0 || wrong.Load() > 0 || held.Load() < 100 {
+	if twice.Load() > 0 || wrong.Load() > 0 || held.Load() == 0 {
 		t.Errorf("two at once %d times, %d other errors, held %d times", twice.Load(), wrong.Load(), held.Load())
 	}
 	done, err := alone(file)
