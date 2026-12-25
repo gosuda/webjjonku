@@ -108,7 +108,8 @@ func (x *panel) fillPage(page catalog.Page) {
 		}
 	case catalog.Health:
 		x.press(x.text("Check now"))
-		x.waitFor(x.text("Settings file"))
+		// The result moves everything below it.
+		x.until("result of the check", func() bool { return !x.shows(x.text("One moment")) })
 		x.press(x.text("Show recorded problems"))
 		x.waitFor("it broke")
 	}
