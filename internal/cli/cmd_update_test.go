@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -100,7 +102,16 @@ func TestUpdateNamesTheHubsThatStillRunTheOldVersion(t *testing.T) {
 	}
 }
 
-// In a terminal of root, the Hubs of root are the visible ones.
+func TestTheCommandToCopyWorksInAWindowsTerminal(t *testing.T) {
+	for dir, want := range map[string]string{`C:\cfg`: `"C:\cfg"`, `C:\cfg\`: `"C:\cfg"`, `E:\`: `"E:\."`, `\\nas\hub\`: `"\\nas\hub\."`} {
+		if got := quoted(dir); runtime.GOOS == "windows" && got != want {
+			t.Errorf("%s becomes %s, want %s", dir, got, want)
+		}
+	}
+}
+
+// In a terminal of root, the Hubs of root are the visible ones. The same line without sudo
+// stops the Hub of the person.
 func TestUpdateWithSudoNamesTheVisibleHubs(t *testing.T) {
 	updatable(t, "0.8.2")
 	home := t.TempDir()
@@ -113,7 +124,8 @@ func TestUpdateWithSudoNamesTheVisibleHubs(t *testing.T) {
 	}
 	runningHub(t, dir, "0.8.2")
 	out, said, err := execCLI(t, "update")
-	if err != nil || !strings.Contains(out, "webjjonku down --profile work\n") || !strings.Contains(said, "without sudo") {
+	me, _ := user.Current()
+	if err != nil || !strings.Contains(out, "sudo -u "+me.Username+" webjjonku down --profile work\n") || !strings.Contains(said, "without sudo") {
 		t.Errorf("err = %v, out:\n%s\nerr:\n%s", err, out, said)
 	}
 	if out, _, err = execCLI(t, "--json", "update"); err != nil || !strings.Contains(out, `"work"`) {

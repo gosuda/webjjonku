@@ -62,7 +62,9 @@ func runUpdate(c *cobra.Command, flags *cliFlags, checkOnly bool) error {
 	if err != nil {
 		fmt.Fprintln(c.ErrOrStderr(), "The hubs that still run an older version are not known:", err)
 	}
-	if person := unseen(flags.configDir); person != "" {
+	command, person := "webjjonku", unseen(flags.configDir)
+	if person != "" {
+		command = "sudo -u " + account() + " webjjonku" // without it, this is a Hub of the person
 		fmt.Fprintf(c.ErrOrStderr(), "The hubs of %s are not visible in this account. To see them, run 'webjjonku update --check' without sudo.\n", person)
 		if len(restart) == 0 {
 			restart = nil // not known
@@ -96,14 +98,13 @@ func runUpdate(c *cobra.Command, flags *cliFlags, checkOnly bool) error {
 		fmt.Fprintf(out, "No newer version. This program is %s, and the newest version is %s.\n", u.Version, found.Latest)
 	}
 	if len(restart) > 0 {
-		fmt.Fprintln(out, "These hubs still run an older version. Stop each one, and then start it again with 'webjjonku up' and the same options:")
+		fmt.Fprintln(out, "These hubs still run an older version. Stop each one, and then start it again with '"+command+" up' and the same options:")
 		at := ""
 		if flags.configDir != "" {
-			// In a Windows terminal, a separator before the last quote makes it a part of the text.
-			at = ` --config-dir "` + filepath.Clean(flags.configDir) + `"`
+			at = " --config-dir " + quoted(flags.configDir)
 		}
 		for _, profile := range restart {
-			fmt.Fprintf(out, "  webjjonku down --profile %s%s\n", profile, at)
+			fmt.Fprintf(out, "  %s down --profile %s%s\n", command, profile, at)
 		}
 	}
 	return out.err
@@ -146,6 +147,25 @@ func outdatedHubs(ctx context.Context, configDir, version string) ([]string, err
 		}
 	}
 	return profiles, nil
+}
+
+// quoted returns a folder for a command to copy. In a Windows terminal, a separator before
+// the last quote makes the quote a part of the name.
+func quoted(dir string) string {
+	dir = filepath.Clean(dir)
+	if os.IsPathSeparator(dir[len(dir)-1]) { // the root of a drive
+		dir += "."
+	}
+	return `"` + dir + `"`
+}
+
+// account returns the name of the user of this process.
+func account() string {
+	u, err := user.Current()
+	if err != nil {
+		return "root"
+	}
+	return u.Username
 }
 
 // unseen returns the person whose hubs are not visible, because sudo selected another account.
