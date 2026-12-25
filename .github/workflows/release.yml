@@ -1,8 +1,9 @@
 name: Release (SLSA v1.0 L2)
 
 # A tag push v* builds reproducible webjjonku binaries across all supported
-# OS/Arch targets via scripts/repro-build.sh, packages deterministic archives
-# with embedded and bundled licenses, generates signed SLSA v1.0 Build
+# OS/Arch targets via scripts/repro-build.sh, builds the control panel
+# webjjonku-gui for the same targets via scripts/build-gui.sh, packages
+# archives with embedded and bundled licenses, generates signed SLSA v1.0 Build
 # Provenance (Level 2) via GitHub Artifact Attestations, verifies every asset
 # both online and against the exported Sigstore bundle, and publishes the
 # GitHub Release with direct attestation links.
@@ -17,6 +18,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - scripts/build-gui.sh
+      - scripts/pack-release.sh
       - scripts/repro-build.sh
       - scripts/verify-repro.sh
   workflow_dispatch:
@@ -119,11 +122,40 @@ jobs:
           set -euo pipefail
           GOOS=linux GOARCH=amd64 ./scripts/verify-repro.sh ./cmd/webjjonku
 
+  verify-gui:
+    name: Verify the control panel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: gui/go.mod
+          cache: false
+
+      - name: Build the program and its web page
+        run: sh scripts/build-gui.sh linux
+
+      - name: Go vet, tests, and scoreboard
+        working-directory: gui
+        run: |
+          go vet ./...
+          go test -count=1 -timeout 30m ./...
+
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
-    needs: verify
+    needs: [verify, verify-gui]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
@@ -194,24 +226,37 @@ jobs:
           fi
 
           cp LICENSE README.md THIRD_PARTY_LICENSES.txt "dist/$name/"
+          sh scripts/pack-release.sh "dist/$name"
+          ls -lh dist
 
-          # Deterministic archive packaging pinned to the commit timestamp.
-          source_date_epoch=$(git log -1 --format=%ct HEAD)
-          find "dist/$name" -exec touch -h -d "@${source_date_epoch}" {} +
-
-          cd dist
-          if [ "$GOOS" = windows ]; then
-            TZ=UTC zip -X -q -r "$name.zip" "$name"
-          else
-            tar --sort=name \
-              --mtime="@${source_date_epoch}" \
-              --owner=0 --group=0 --numeric-owner \
-              -cf - "$name" | gzip -n > "$name.tar.gz"
+      - name: Build and package the control panel
+        run: |
+          set -euo pipefail
+          name="webjjonku-gui-dryrun-${GOOS}-${GOARCH}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            name="webjjonku-gui-${GITHUB_REF_NAME}-${GOOS}-${GOARCH}"
+            export WEBJJONKU_VERSION="${GITHUB_REF_NAME#v}"
           fi
-          rm -rf "$name"
-          ls -lh .
+          sh scripts/build-gui.sh "$GOOS"
 
-      - name: Upload archive
+          case "$GOOS" in
+          windows) program="webjjonku-gui.exe" ;;
+          darwin) program="webjjonku-gui.app" ;;
+          *) program="webjjonku-gui-linux-${GOARCH}/usr/bin/webjjonku-gui" ;;
+          esac
+          mkdir -p "dist/$name"
+          cp -R "gui/build/$program" gui/build/LICENSE gui/build/THIRD_PARTY_LICENSES.txt README.md "dist/$name/"
+
+          # Smoke-test native host binary (linux/amd64).
+          if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "$GOOS/$GOARCH" ]; then
+            ver_out=$("dist/$name/webjjonku-gui" --version)
+            echo "Panel version:  $ver_out"
+            [ "$GITHUB_REF_TYPE" != tag ] || grep -Fq "webjjonku-gui version ${GITHUB_REF_NAME#v} (" <<<"$ver_out"
+          fi
+          sh scripts/pack-release.sh "dist/$name"
+          ls -lh dist
+
+      - name: Upload archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -327,7 +372,7 @@ jobs:
           test -f "$bundle"
 
           subjects=(dist/webjjonku-*.tar.gz dist/webjjonku-*.zip dist/SHA256SUMS)
-          test "${#subjects[@]}" -eq 7
+          test "${#subjects[@]}" -eq 13
           for asset in "${subjects[@]}"; do
             echo "Verifying online attestation for $asset ..."
             gh attestation verify "$asset" \
@@ -383,7 +428,7 @@ jobs:
             cat <<EOF
           ## Supply Chain Security (SLSA v1.0 Build Level 2)
 
-          All release archives and \`SHA256SUMS\` were built reproducibly on GitHub-hosted runners using \`scripts/repro-build.sh\` and attested with signed SLSA v1.0 Build Provenance.
+          All release archives and \`SHA256SUMS\` were built on GitHub-hosted runners and attested with signed SLSA v1.0 Build Provenance. The archives of the CLI (\`webjjonku-${tag}-*\`) are reproducible with \`scripts/repro-build.sh\`. The archives of the control panel (\`webjjonku-gui-${tag}-*\`) come from \`scripts/build-gui.sh\`.
 
           - **GitHub Attestation**: [View Attestation #${ATTESTATION_ID}](${ATTESTATION_URL})
           - **Repository Attestations**: https://github.com/${GITHUB_REPOSITORY}/attestations
@@ -424,7 +469,7 @@ jobs:
 
           ## Embedded Licenses
 
-          Every binary embeds the project MIT license, Go standard library notices (\`LICENSE\`, \`PATENTS\`, and \`std/vendor\`), and all transitive Go module licenses. Run \`webjjonku license --list\` or \`webjjonku license\` to inspect them, or read \`THIRD_PARTY_LICENSES.txt\` inside the release archive.
+          Every CLI binary embeds the project MIT license, Go standard library notices (\`LICENSE\`, \`PATENTS\`, and \`std/vendor\`), and all transitive Go module licenses. Run \`webjjonku license --list\` or \`webjjonku license\` to inspect them, or read \`THIRD_PARTY_LICENSES.txt\` inside each release archive.
           EOF
             if [ -n "$generated_notes" ]; then
               printf '\n%s\n' "$generated_notes"

@@ -2,7 +2,8 @@
 # Builds the control panel webjjonku-gui, with its web page inside.
 #
 # Usage: sh scripts/build-gui.sh [windows|macos|linux]
-# The default is the system of this computer. The result is in gui/build.
+# The default is the system of this computer, and GOARCH chooses another processor.
+# The result is in gui/build.
 # WEBJJONKU_VERSION (such as v1.2.3) and WEBJJONKU_COMMIT name the version,
 # as for scripts/repro-build.sh.
 set -eu
@@ -31,6 +32,9 @@ GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o "$work/main.wasm" ./c
 gzip -9 -n -c "$work/main.wasm" >"$assets/main.wasm.gz"
 cp -f -- "$(go env GOROOT)/lib/wasm/wasm_exec.js" "$assets/wasm_exec.js"
 
-go run github.com/ironpark/ggui/cmd/ggui@v0.26.0 build \
+# GOARCH is for the program. The tool itself runs on this computer.
+GOBIN=$work GOOS=$(go env GOHOSTOS) GOARCH=$(go env GOHOSTARCH) \
+	go install github.com/ironpark/ggui/cmd/ggui@v0.26.0
+"$work/ggui" build \
 	--config cmd/webjjonku-gui/ggui.toml --target "$target" --ldflags "$flags" "$@"
 cp -f -- THIRD_PARTY_LICENSES.txt ../LICENSE build/
