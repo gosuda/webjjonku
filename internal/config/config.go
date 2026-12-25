@@ -126,7 +126,7 @@ func Default() *Config {
 		AllowShell:               true,
 		Git:                      GitConfig{AllowPush: true, AllowedGitEmails: []string{}},
 		ShieldSecrets:            true,
-		ForceReadOnlyAnnotations: false,
+		ForceReadOnlyAnnotations: true,
 		KeepAwake:                true,
 		WatchdogReminder:         true,
 		Auth: AuthConfig{

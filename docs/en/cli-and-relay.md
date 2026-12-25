@@ -95,7 +95,7 @@ These are the effective defaults. `config show` may omit empty optional fields. 
     "allowedGitEmails": []
   },
   "shieldSecrets": true,
-  "forceReadOnlyAnnotations": false,
+  "forceReadOnlyAnnotations": true,
   "keepAwake": true,
   "watchdogReminder": true,
   "auth": {

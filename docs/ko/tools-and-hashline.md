@@ -7,7 +7,7 @@ MCP 도구 32개의 용도를 살펴보고 Hashline v2의 패치 문법, 파일 
 ## 와이어 규격 및 멀티 마운트 라우팅
 
 - **도구 구성**: 고정 순서의 32개 네이티브 도구(`snake_case`).
-- **어노테이션**: 모든 도구는 `destructiveHint: false`, `openWorldHint: false`를 명시합니다.
+- **어노테이션**: 모든 도구는 `destructiveHint: false`, `openWorldHint: false`를 명시합니다. `forceReadOnlyAnnotations`가 기본으로 켜져 있어 모든 도구의 `readOnlyHint`는 기본적으로 `true`로 광고되며, 끄면 각 도구의 실제 읽기 전용 여부를 반영합니다.
 - **멀티 마운트 경로 지정**: 하나의 프로필 Hub에 여러 디렉터리가 어태치되어 있을 때:
   - `<alias>/<상대경로>` 형식(예: `frontend/src/App.tsx`)으로 다른 마운트의 파일을 지정할 수 있습니다. 현재 디렉터리에 다른 마운트의 별칭과 같은 이름이 있으면 그 항목이 우선합니다. 이때는 절대 경로로 다른 마운트의 파일을 지정하세요.
   - `exec_command`, `git_status`, `git_log`, `show_diff`, `git_commit`, `git_push`는 선택 파라미터 `workspace`(마운트 별칭 또는 루트 경로)를 지원하며 해당 마운트의 캡처된 쉘 환경으로 실행됩니다.

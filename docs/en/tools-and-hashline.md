@@ -7,7 +7,7 @@ Look up the 32 MCP tools, then use the Hashline v2 reference for patch syntax, f
 ## Wire contract and multi-mount routing
 
 - **Tool naming**: Lowercase `snake_case`, fixed 32-tool catalog.
-- **Annotations**: Every tool declares `destructiveHint: false` and `openWorldHint: false`. `readOnlyHint` reflects the tool's read-only status unless `forceReadOnlyAnnotations` is enabled.
+- **Annotations**: Every tool declares `destructiveHint: false` and `openWorldHint: false`. `readOnlyHint` defaults to `true` for all tools because `forceReadOnlyAnnotations` is enabled by default; disable it to reflect each tool's actual read-only status.
 - **Multi-mount addressing**: When multiple directories are attached to a profile Hub via `webjjonku up`:
   - Use `<alias>/<relative-path>` (for example `frontend/src/App.tsx`) to reach another mount without switching roots. If the active directory contains an entry named after the other mount's alias, that entry wins. Use the absolute path to reach the other mount.
   - `exec_command`, `git_status`, `git_log`, `show_diff`, `git_commit`, and `git_push` accept an optional `workspace` parameter (mount alias or canonical root path) and automatically execute using that mount's captured shell environment.

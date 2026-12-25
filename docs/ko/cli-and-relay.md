@@ -95,7 +95,7 @@ Hub 실행 중 `config tunnel`이나 `config relay`로 설정을 바꿨다면 �
     "allowedGitEmails": []
   },
   "shieldSecrets": true,
-  "forceReadOnlyAnnotations": false,
+  "forceReadOnlyAnnotations": true,
   "keepAwake": true,
   "watchdogReminder": true,
   "auth": {

@@ -28,11 +28,11 @@ func TestDefaultValuesAndCapabilities(t *testing.T) {
 
 func checkCoreCaps(t *testing.T, cfg *config.Config) {
 	t.Helper()
-	if !cfg.AllowWrite || !cfg.AllowShell || !cfg.Git.AllowPush || !cfg.ShieldSecrets || !cfg.KeepAwake || !cfg.WatchdogReminder {
+	if !cfg.AllowWrite || !cfg.AllowShell || !cfg.Git.AllowPush || !cfg.ShieldSecrets || !cfg.ForceReadOnlyAnnotations || !cfg.KeepAwake || !cfg.WatchdogReminder {
 		t.Fatalf("expected all core capabilities enabled by default: %+v", cfg)
 	}
-	if cfg.ForceReadOnlyAnnotations || cfg.TrustProxy {
-		t.Fatalf("expected forceReadOnlyAnnotations=false and trustProxy=false by default")
+	if cfg.TrustProxy {
+		t.Fatalf("expected trustProxy=false by default")
 	}
 }
 
@@ -65,6 +65,7 @@ func TestLoadMissingAndExplicitFalseBooleans(t *testing.T) {
 		"allowShell": false,
 		"git": {"allowPush": false, "allowedGitEmails": ["alice@corp.com"]},
 		"shieldSecrets": false,
+		"forceReadOnlyAnnotations": false,
 		"watchdogReminder": false,
 		"auth": {"magicLinkEnabled": true, "bearerEnabled": false, "oauthEnabled": false},
 		"snapCompact": {"enabled": false}
@@ -75,12 +76,12 @@ func TestLoadMissingAndExplicitFalseBooleans(t *testing.T) {
 	checkExplicitFalse(t, cfg)
 	checkExplicitAuth(t, cfg)
 	checkRetainedDefaults(t, cfg)
-	// Legacy config.json omitting watchdogReminder must retain default true.
+	// Legacy config.json omitting watchdogReminder and forceReadOnlyAnnotations must retain default true.
 	legacyRaw := `{"allowWrite": true}`
 	writeConfigOrFail(t, dir, legacyRaw)
 	legacyCfg := loadConfigOrFail(t, dir, "Load legacy config failed")
-	if !legacyCfg.WatchdogReminder {
-		t.Fatalf("expected legacy config without watchdogReminder to default true")
+	if !legacyCfg.WatchdogReminder || !legacyCfg.ForceReadOnlyAnnotations {
+		t.Fatalf("expected legacy config without watchdogReminder/forceReadOnlyAnnotations to default true")
 	}
 }
 
@@ -102,7 +103,7 @@ func writeConfigOrFail(t *testing.T, dir string, raw string) {
 
 func checkExplicitFalse(t *testing.T, cfg *config.Config) {
 	t.Helper()
-	if cfg.AllowWrite || cfg.AllowShell || cfg.Git.AllowPush || cfg.ShieldSecrets || cfg.WatchdogReminder || cfg.SnapCompact.Enabled {
+	if cfg.AllowWrite || cfg.AllowShell || cfg.Git.AllowPush || cfg.ShieldSecrets || cfg.ForceReadOnlyAnnotations || cfg.WatchdogReminder || cfg.SnapCompact.Enabled {
 		t.Fatalf("explicit false booleans were overwritten: %+v", cfg)
 	}
 }

@@ -154,7 +154,7 @@ func TestToolRegistryWireContract(t *testing.T) {
 	if initRes == nil {
 		t.Fatal("expected non-nil InitializeResult")
 	}
-	if initRes.Instructions != prompt.InitializeInstructions(false) {
+	if initRes.Instructions != prompt.InitializeInstructions(true) {
 		t.Errorf("InitializeResult.Instructions mismatch")
 	}
 	if strings.Contains(initRes.Instructions, forbiddenEmDash) {
@@ -179,17 +179,11 @@ func TestToolRegistryWireContract(t *testing.T) {
 		byName[tool.Name] = assertToolWireJSON(t, tool)
 	}
 
-	// Verify readOnlyHint reflects default semantics when forceReadOnlyAnnotations is false.
-	for _, roName := range []string{"get_environment", "read_file", "git_status", "recall", "skills_list"} {
-		ann := byName[roName]["annotations"].(map[string]any)
+	// Verify readOnlyHint defaults to true for all tools under default forceReadOnlyAnnotations=true.
+	for _, tool := range listRes.Tools {
+		ann := byName[tool.Name]["annotations"].(map[string]any)
 		if ro, _ := ann["readOnlyHint"].(bool); !ro {
-			t.Errorf("expected tool %q to have readOnlyHint=true by default", roName)
-		}
-	}
-	for _, rwName := range []string{"write_file", "edit", "exec_command", "git_commit", "git_push"} {
-		ann := byName[rwName]["annotations"].(map[string]any)
-		if ro, _ := ann["readOnlyHint"].(bool); ro {
-			t.Errorf("expected tool %q to have readOnlyHint=false by default", rwName)
+			t.Errorf("expected tool %q to have readOnlyHint=true by default", tool.Name)
 		}
 	}
 }
@@ -225,35 +219,37 @@ func TestForceReadOnlyAnnotationsLiveRebuild(t *testing.T) {
 	if srv1 == nil {
 		t.Fatal("initial server is nil")
 	}
+	checkForceReadOnlyList(t, ctx, srv1)
 
+	// Toggle to false and verify mutating tools revert to readOnlyHint=false.
+	if err := rt.SetForceReadOnlyAnnotations(false); err != nil {
+		t.Fatalf("SetForceReadOnlyAnnotations(false) failed: %v", err)
+	}
+	srv2 := rt.Server()
+	if srv2 == nil || srv2 == srv1 {
+		t.Fatalf("expected fresh rebuilt *mcp.Server after toggle to false")
+	}
+	checkReadOnlyReverted(t, ctx, srv2)
+	checkForceReadOnlyPersisted(t, cfgDir, false)
+
+	// Toggle back to true and verify all tools return to readOnlyHint=true.
 	if err := rt.SetForceReadOnlyAnnotations(true); err != nil {
 		t.Fatalf("SetForceReadOnlyAnnotations(true) failed: %v", err)
 	}
-
-	srv2 := rt.Server()
-	if srv2 == nil || srv2 == srv1 {
-		t.Fatalf("expected fresh rebuilt *mcp.Server after toggle")
+	srv3 := rt.Server()
+	if srv3 == nil || srv3 == srv2 {
+		t.Fatalf("expected new server on toggle back to true")
 	}
 
 	mu.Lock()
 	rebuildCount := len(rebuilt)
 	mu.Unlock()
-	if rebuildCount < 2 {
-		t.Fatalf("expected OnServerRebuilt called at least twice (init + toggle), got %d", rebuildCount)
+	if rebuildCount < 3 {
+		t.Fatalf("expected OnServerRebuilt called at least three times (init + 2 toggles), got %d", rebuildCount)
 	}
 
-	checkForceReadOnlyList(t, ctx, srv2)
-	checkForceReadOnlyPersisted(t, cfgDir)
-
-	// Toggle back to false and verify mutating tools revert.
-	if err := rt.SetForceReadOnlyAnnotations(false); err != nil {
-		t.Fatalf("SetForceReadOnlyAnnotations(false) failed: %v", err)
-	}
-	srv3 := rt.Server()
-	if srv3 == nil || srv3 == srv2 {
-		t.Fatalf("expected new server on toggle back to false")
-	}
-	checkReadOnlyReverted(t, ctx, srv3)
+	checkForceReadOnlyList(t, ctx, srv3)
+	checkForceReadOnlyPersisted(t, cfgDir, true)
 }
 
 func checkForceReadOnlyList(t *testing.T, ctx context.Context, srv *mcp.Server) {
@@ -279,14 +275,14 @@ func checkForceReadOnlyList(t *testing.T, ctx context.Context, srv *mcp.Server) 
 	}
 }
 
-func checkForceReadOnlyPersisted(t *testing.T, cfgDir string) {
+func checkForceReadOnlyPersisted(t *testing.T, cfgDir string, want bool) {
 	t.Helper()
 	persisted, err := config.Load(cfgDir)
 	if err != nil {
 		t.Fatalf("config.Load failed: %v", err)
 	}
-	if !persisted.ForceReadOnlyAnnotations {
-		t.Fatalf("expected ForceReadOnlyAnnotations=true persisted to config.json")
+	if persisted.ForceReadOnlyAnnotations != want {
+		t.Fatalf("expected ForceReadOnlyAnnotations=%v persisted to config.json, got %v", want, persisted.ForceReadOnlyAnnotations)
 	}
 }
 
