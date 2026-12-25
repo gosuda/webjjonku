@@ -127,6 +127,26 @@ func TestAHubThatStartsDuringAChangeOfTheKeysGetsItToo(t *testing.T) {
 	}
 }
 
+// delay lets some folders give no answer until the end of the test.
+func delay(t *testing.T, s *Service, late func(path string) bool) {
+	real, end := stat, make(chan struct{})
+	stat = func(path string) (os.FileInfo, error) {
+		if late(path) {
+			<-end
+		}
+		return real(path)
+	}
+	t.Cleanup(func() {
+		close(end)
+		for waits := true; waits; time.Sleep(time.Millisecond) { // the last look still uses stat
+			s.mu.Lock()
+			waits = len(s.looks) > 0
+			s.mu.Unlock()
+		}
+		stat = real
+	})
+}
+
 // A network drive that is away answers after a long time or never. The panel asks for the
 // state every second, and it shows the folders of every profile.
 func TestAFolderThatDoesNotAnswerDelaysNoState(t *testing.T) {
@@ -137,17 +157,8 @@ func TestAFolderThatDoesNotAnswerDelaysNoState(t *testing.T) {
 	if err := config.SaveAtomic(dir, cfg); err != nil {
 		t.Fatal(err)
 	}
-	answer, looks := make(chan struct{}), make(chan string, 100)
-	real := stat
-	stat = func(path string) (os.FileInfo, error) {
-		looks <- path
-		if path == far {
-			<-answer
-		}
-		return real(path)
-	}
-	t.Cleanup(func() { stat = real })
-	t.Cleanup(func() { close(answer) })
+	looks := make(chan string, 100)
+	delay(t, s, func(path string) bool { looks <- path; return path == far })
 	for range 3 {
 		begin := time.Now()
 		st, err := s.State(t.Context(), "")
@@ -206,14 +217,7 @@ func TestAFolderThatAnsweredAMomentAgoIsNotMissing(t *testing.T) {
 		return st.Folders[0].Missing
 	}
 	<-s.look(folder).done
-	answer := make(chan struct{})
-	real := stat
-	stat = func(path string) (os.FileInfo, error) {
-		<-answer
-		return real(path)
-	}
-	t.Cleanup(func() { stat = real })
-	t.Cleanup(func() { close(answer) })
+	delay(t, s, func(string) bool { return true })
 	if missing() {
 		t.Error("a folder that is slow now counts as missing")
 	}
