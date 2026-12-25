@@ -28,7 +28,7 @@ func (h *Hub) broadcast(ev Event) {
 func tunnelEventToHubEvent(ev tunnel.Event) (Event, bool) {
 	event := Event{Time: ev.Time, Kind: "relay", Summary: ev.Summary}
 	switch ev.State {
-	case tunnel.StateReady, tunnel.StateConnecting, tunnel.StatePendingApproval:
+	case tunnel.StateReady, tunnel.StateDownloading, tunnel.StateConnecting, tunnel.StatePendingApproval:
 		event.Level = "info"
 	case tunnel.StateWarning, tunnel.StateDisconnected, tunnel.StateFailed:
 		event.Level = "warn"

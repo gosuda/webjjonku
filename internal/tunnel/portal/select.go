@@ -16,8 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"gosuda.org/portalite"
 )
 
 const (
@@ -29,9 +27,8 @@ const (
 	maxDomainResponseBytes    = 256 << 10
 	maxDiscoveryResponseBytes = 512 << 10
 	maxDiscoveredRelays       = 32
-	requiredPortalProtocol    = "10"
+	testedPortalProtocol      = "10"
 	requiredLocalTLSNamespace = "local-tls-v1"
-	discoveryProtocolVersion  = "9"
 )
 
 type portalState struct {
@@ -45,6 +42,7 @@ type probeResult struct {
 	AutoApprove      bool
 	RTT              time.Duration
 	Eligible         bool
+	KnownProtocol    bool
 	HasLocalTLS      bool
 	IssuanceEnabled  bool
 	IssuanceDisabled bool
@@ -67,8 +65,7 @@ type domainProbeData struct {
 type discoveryProbePayload struct {
 	OK   bool `json:"ok"`
 	Data struct {
-		ProtocolVersion string `json:"protocol_version"`
-		Relays          []struct {
+		Relays []struct {
 			APIHTTPSAddr string    `json:"api_https_addr"`
 			ExpiresAt    time.Time `json:"expires_at"`
 		} `json:"relays"`
@@ -80,32 +77,21 @@ type relayPick struct {
 	explicit   string
 	manualTLS  bool
 	candidates []string
+	seeds      func(context.Context) ([]string, error) // the first relays to ask, without candidates
 	avoid      []string
 	client     *http.Client
 }
 
-// SelectRelay resolves a Local TLS-capable Portal relay URL using Sticky +
-// Discovery + Capability-aware Parallel Probe:
-//  1. If explicitRelay is non-empty, return it directly.
-//  2. If state.json has a previously selected sticky relay, probe it first and reuse it
-//     if healthy & capable (preserving a stable 4th-level canonical hostname across restarts).
-//  3. Otherwise gather candidates (DefaultRelays + /discovery when candidates is unset),
-//     probe all in parallel, filter strictly to Protocol 10 + local-tls-v1
-//     (+ tenant_certificate_issuance when automatic TLS is needed), and rank by:
-//     Tier 1: approval_mode == "auto" > "manual"
-//     Tier 2: lowest RTT (within 30ms tie window, shorter host length wins)
-//  4. Persist the chosen relay to state.json atomically with 0600 permissions.
-func SelectRelay(ctx context.Context, portalDir, explicitRelay string, manualTLS bool, candidates []string, httpClient *http.Client) (string, error) {
-	return selectRelayWithAvoid(ctx, relayPick{
-		dir:        portalDir,
-		explicit:   explicitRelay,
-		manualTLS:  manualTLS,
-		candidates: candidates,
-		client:     httpClient,
-	})
-}
-
-func selectRelayWithAvoid(ctx context.Context, q relayPick) (string, error) {
+// selectRelay finds a relay that never sees the traffic (Local TLS):
+//  1. An explicit relay is used as it is.
+//  2. The relay of the last connection stays in use while it works, because the public
+//     address contains its name.
+//  3. Otherwise it asks all relays that the official program knows, and those that they
+//     know, and takes the best one: a protocol that this version was tested with, then
+//     automatic approval, then the lowest round-trip time (within a 30ms tie window, the
+//     shorter host name). The official program decides about a newer protocol itself.
+//  4. The chosen relay is stored in state.json.
+func selectRelay(ctx context.Context, q relayPick) (string, error) {
 	if raw := strings.TrimSpace(q.explicit); raw != "" {
 		return normalizeRelayURL(raw)
 	}
@@ -118,7 +104,10 @@ func selectRelayWithAvoid(ctx context.Context, q relayPick) (string, error) {
 	if chosen, ok := stickyRelay(ctx, client, statePath, avoidSet, q.manualTLS); ok {
 		return chosen, nil
 	}
-	normCandidates := relayCandidateList(ctx, client, q)
+	normCandidates, err := relayCandidateList(ctx, client, q)
+	if err != nil {
+		return "", err
+	}
 	if len(normCandidates) == 0 {
 		return "", errors.New("portal: no candidate relays available")
 	}
@@ -162,24 +151,16 @@ func stickyRelay(ctx context.Context, client *http.Client, statePath string, avo
 	return "", false
 }
 
-func relayCandidateList(ctx context.Context, client *http.Client, q relayPick) []string {
-	useDiscovery := len(q.candidates) == 0
-	seeds := q.candidates
-	if useDiscovery {
-		seeds = portalite.DefaultRelays()
+func relayCandidateList(ctx context.Context, client *http.Client, q relayPick) ([]string, error) {
+	if len(q.candidates) > 0 {
+		return dedupeNormalizedRelays(q.candidates), nil
 	}
-	normCandidates := dedupeNormalizedRelays(seeds)
-	if !useDiscovery || len(normCandidates) == 0 {
-		return normCandidates
+	seeds, err := q.seeds(ctx)
+	if err != nil {
+		return nil, err
 	}
-	discovered := discoverCandidateRelays(ctx, client, normCandidates)
-	if len(discovered) == 0 {
-		return normCandidates
-	}
-	merged := make([]string, 0, len(normCandidates)+len(discovered))
-	merged = append(merged, normCandidates...)
-	merged = append(merged, discovered...)
-	return dedupeNormalizedRelays(merged)
+	seeds = dedupeNormalizedRelays(seeds)
+	return dedupeNormalizedRelays(append(seeds, discoverCandidateRelays(ctx, client, seeds)...)), nil
 }
 
 func withoutAvoided(targets []string, avoidSet map[string]bool) ([]string, bool) {
@@ -204,6 +185,12 @@ func bestRelay(eligible []probeResult) string {
 }
 
 func compareRelays(a, b probeResult) int {
+	if a.KnownProtocol != b.KnownProtocol {
+		if a.KnownProtocol {
+			return -1
+		}
+		return 1
+	}
 	if a.AutoApprove != b.AutoApprove {
 		if a.AutoApprove {
 			return -1
@@ -287,9 +274,9 @@ func summarizeSelectionFailure(results []probeResult, manualTLS bool) error {
 		return fmt.Errorf("portal: no eligible Local TLS relay found after probing %d relays (%w)", probed, lastErr)
 	}
 	if manualTLS {
-		return fmt.Errorf("portal: no eligible Local TLS relay found after probing %d relays (requires protocol %s and %s)", probed, requiredPortalProtocol, requiredLocalTLSNamespace)
+		return fmt.Errorf("portal: no eligible Local TLS relay found after probing %d relays (requires %s)", probed, requiredLocalTLSNamespace)
 	}
-	return fmt.Errorf("portal: no eligible Local TLS relay found after probing %d relays (requires protocol %s, %s, and tenant_certificate_issuance)", probed, requiredPortalProtocol, requiredLocalTLSNamespace)
+	return fmt.Errorf("portal: no eligible Local TLS relay found after probing %d relays (requires %s and tenant_certificate_issuance)", probed, requiredLocalTLSNamespace)
 }
 
 func dedupeNormalizedRelays(raw []string) []string {
@@ -361,9 +348,6 @@ func fetchDiscoveryFromSeed(ctx context.Context, client *http.Client, seedURL st
 	}
 	var payload discoveryProbePayload
 	if err := json.Unmarshal(body, &payload); err != nil || !payload.OK {
-		return nil
-	}
-	if strings.TrimSpace(payload.Data.ProtocolVersion) != discoveryProtocolVersion {
 		return nil
 	}
 
@@ -447,17 +431,15 @@ func fetchDomainPayload(ctx context.Context, client *http.Client, relayURL strin
 	return payload, rtt, nil
 }
 
-func supportsProtocol10(d domainProbeData) bool {
+func speaksTestedProtocol(d domainProbeData) bool {
 	if d.SupportedProtocolVersions != nil {
-		return slices.Contains(d.SupportedProtocolVersions, requiredPortalProtocol)
+		return slices.Contains(d.SupportedProtocolVersions, testedPortalProtocol)
 	}
-	return strings.TrimSpace(d.ProtocolVersion) == requiredPortalProtocol
+	return strings.TrimSpace(d.ProtocolVersion) == testedPortalProtocol
 }
 
 func applyDomainCaps(res *probeResult, d domainProbeData, manualTLS bool) error {
-	if !supportsProtocol10(d) {
-		return fmt.Errorf("relay %s does not support protocol %s", res.RelayURL, requiredPortalProtocol)
-	}
+	res.KnownProtocol = speaksTestedProtocol(d)
 	res.HasLocalTLS = slices.Contains(d.Namespaces, requiredLocalTLSNamespace)
 	if d.TenantCertificateIssuance != nil {
 		res.IssuanceEnabled = *d.TenantCertificateIssuance

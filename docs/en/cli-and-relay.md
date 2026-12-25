@@ -59,6 +59,18 @@ Set the port and tunnel when starting the Hub. A new background Hub honors expli
 - `--no-secret-shield`: Disable secret masking in tool output. This does not restrict tool permissions.
 - `--keep-hub`: Keep the background Hub running after all attached terminals disconnect. `serve` already stays running.
 
+### The Portal program
+
+With `--tunnel portal`, the Hub connects through the official [Portal program](https://github.com/gosuda/portal-tunnel), which is not part of `webjjonku`. When the Hub starts, it looks for the newest official release on GitHub. If this computer does not have that version, the Hub downloads it (about 35 MB) and runs it only if it matches the published SHA-256 checksum. An official `portal` on your `PATH` with the same checksum is copied instead.
+
+- **Location:** `webjjonku/portal/<system>/<version>` in the cache directory of your account (`%LocalAppData%` on Windows, `~/.cache` on Linux, `~/Library/Caches` on macOS). All profiles share it. `webjjonku doctor` shows the version.
+- **Versions:** The newest release with major version 2, from v2.9.0. A new major version needs a newer `webjjonku`. A running Hub looks again when it has to reconnect, at most once a day, or once an hour after a failed check. To update now, restart the Hub.
+- **Without GitHub, or on a slow connection:** The Hub uses the version on this computer, also when an update takes longer than 2 minutes. If there is none, it keeps trying, and `webjjonku failures` shows the reason.
+- **Address:** Your public address contains the name of the Portal server. So if that server stops answering, a running Hub waits for it and keeps the address. If you did not name a server yourself, a restart then moves the Hub to another public server, and the address changes.
+- **Systems:** Windows, macOS, and Linux on amd64 and arm64.
+- **Encryption:** The certificate and its key stay on this computer, so the Portal server cannot read the traffic. The server must support this (Local TLS).
+- **Certificate monitor:** The Portal program does it now. The variable `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` of earlier versions has no effect.
+
 ### `webjjonku config` subcommands
 
 - `config show` (alias `get`)
@@ -126,7 +138,6 @@ These are the effective defaults. `config show` may omit empty optional fields. 
 | `WEBJJONKU_PROFILE` | Profile if `--profile` is omitted. Without either, the nearest `.webjjonku-profile` supplies the name, falling back to `default` |
 | `WEBJJONKU_KEY` | Hub startup fallback when `auth.staticKey` is empty (at least 24 bytes) |
 | `WEBJJONKU_RELAY_TOKEN` | Hub startup fallback when `relay.token` is empty. The relay server requires this variable or a nonempty `--token` |
-| `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` | Optional CertSpotter API token for Portal certificate transparency monitoring |
 | `WEBJJONKU_RELAY_BASE_PATH` | Relay server base path if `--base-path` is omitted (default: no prefix) |
 | `PORT` | Relay server listen port if `--listen` is omitted (default: `8080`). Does not set the Hub port |
 

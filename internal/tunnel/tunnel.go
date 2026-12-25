@@ -22,6 +22,7 @@ import (
 type State string
 
 const (
+	StateDownloading     State = "downloading"
 	StateConnecting      State = "connecting"
 	StatePendingApproval State = "pending_approval"
 	StateReady           State = "ready"

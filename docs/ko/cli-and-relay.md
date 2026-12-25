@@ -59,6 +59,18 @@
 - `--no-secret-shield`: 도구 출력에서 민감한 값을 가리는 기능을 끕니다. 도구의 권한을 제한하는 옵션은 아닙니다.
 - `--keep-hub`: 연결된 터미널이 모두 종료되어도 백그라운드 Hub를 유지합니다. `serve`는 이 옵션 없이도 계속 실행됩니다.
 
+### Portal 프로그램
+
+`--tunnel portal`을 쓰면 Hub는 공식 [Portal 프로그램](https://github.com/gosuda/portal-tunnel)으로 연결합니다. 이 프로그램은 `webjjonku`에 들어 있지 않습니다. Hub는 시작할 때 GitHub에서 최신 공식 릴리스를 확인합니다. 이 컴퓨터에 그 버전이 없으면 내려받고(약 35MB), 공개된 SHA-256 체크섬과 일치할 때만 실행합니다. `PATH`에 체크섬이 같은 공식 `portal`이 있으면 내려받지 않고 복사합니다.
+
+- **위치:** 사용자 계정의 캐시 디렉터리(Windows `%LocalAppData%`, Linux `~/.cache`, macOS `~/Library/Caches`) 아래 `webjjonku/portal/<시스템>/<버전>`입니다. 모든 프로필이 함께 쓰며, 버전은 `webjjonku doctor`로 확인합니다.
+- **버전:** v2.9.0 이상인 메이저 버전 2의 최신 릴리스를 씁니다. 메이저 버전이 바뀌면 새 `webjjonku`가 필요합니다. 실행 중인 Hub는 다시 연결해야 할 때 하루에 한 번까지 새 버전을 확인합니다(확인에 실패한 뒤에는 한 시간에 한 번까지). 바로 업데이트하려면 Hub를 다시 시작하세요.
+- **GitHub에 연결할 수 없거나 느릴 때:** 이 컴퓨터에 있는 버전을 씁니다. 업데이트를 내려받는 데 2분이 넘게 걸려도 마찬가지입니다. 있는 버전이 없으면 계속 다시 시도하며, 이유는 `webjjonku failures`에 나옵니다.
+- **주소:** 공개 주소에는 Portal 서버 이름이 들어 있습니다. 그래서 그 서버가 응답하지 않아도 실행 중인 Hub는 주소를 지키며 기다립니다. 서버를 직접 지정하지 않았다면, 이때 Hub를 다시 시작하면 다른 공개 서버로 옮겨 가고 주소가 바뀝니다.
+- **지원 시스템:** Windows, macOS, Linux의 amd64와 arm64입니다.
+- **암호화:** 인증서와 키는 이 컴퓨터에만 있으므로 Portal 서버는 통신 내용을 읽을 수 없습니다. 서버가 이 방식(Local TLS)을 지원해야 합니다.
+- **인증서 모니터링:** 이제 Portal 프로그램이 직접 합니다. 이전 버전에서 쓰던 `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` 변수는 효과가 없습니다.
+
 ### `webjjonku config` 서브커맨드
 
 - `config show` (별칭 `get`)
@@ -126,7 +138,6 @@ Hub 실행 중 `config tunnel`이나 `config relay`로 설정을 바꿨다면 �
 | `WEBJJONKU_PROFILE` | `--profile`을 생략할 때 사용할 프로필 이름. 둘 다 없으면 가장 가까운 `.webjjonku-profile`을 찾고, 파일도 없으면 `default` 사용 |
 | `WEBJJONKU_KEY` | Hub 시작 시 `auth.staticKey`가 비어 있을 때 사용할 고정 키(24바이트 이상) |
 | `WEBJJONKU_RELAY_TOKEN` | Hub 시작 시 `relay.token`이 비어 있을 때 사용할 토큰. 릴레이 서버에는 이 변수나 `--token`으로 토큰을 반드시 지정해야 함 |
-| `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` | Portal 인증서 투명성(CT) 모니터링에 쓰는 CertSpotter API 토큰(선택 사항) |
 | `WEBJJONKU_RELAY_BASE_PATH` | 릴레이 서버의 `--base-path`를 생략할 때 사용할 경로(기본값: 접두사 없음) |
 | `PORT` | 릴레이 서버의 `--listen`을 생략할 때 사용할 포트(기본값 `8080`). Hub 포트에는 영향 없음 |
 
