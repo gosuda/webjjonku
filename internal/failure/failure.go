@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"gosuda.org/webjjonku/internal/secretshield"
+	"gosuda.org/webjjonku/internal/sharedfile"
 )
 
 // Class identifies the closed set of internal product failure categories.
@@ -405,14 +406,13 @@ func LoadByID(configDir, id string) (Record, error) {
 }
 
 func readJSONLRecords(filePath string, classFilter Class) ([]Record, error) {
-	f, err := os.Open(filePath)
+	data, err := sharedfile.Read(filePath)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
 
 	var out []Record
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 64*1024), 512*1024)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
@@ -699,23 +699,23 @@ func (s *Store) rotateLocked() error {
 	s.fileSize = 0
 
 	if s.maxArchives <= 0 {
-		if err := os.Remove(s.filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := sharedfile.Remove(s.filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove rotated failure log: %w", err)
 		}
 	} else {
 		oldest := fmt.Sprintf("%s.%d", s.filePath, s.maxArchives)
-		_ = os.Remove(oldest)
+		_ = sharedfile.Remove(oldest)
 
 		for i := s.maxArchives - 1; i >= 1; i-- {
 			src := fmt.Sprintf("%s.%d", s.filePath, i)
 			dst := fmt.Sprintf("%s.%d", s.filePath, i+1)
-			if err := os.Rename(src, dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := sharedfile.Replace(src, dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("rotate failure archive %d: %w", i, err)
 			}
 		}
 
 		firstArchive := fmt.Sprintf("%s.1", s.filePath)
-		if err := os.Rename(s.filePath, firstArchive); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := sharedfile.Replace(s.filePath, firstArchive); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("rotate active failure log: %w", err)
 		}
 	}

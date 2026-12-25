@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"encoding/json"
 	"time"
 
 	"gosuda.org/webjjonku/internal/auth"
@@ -61,6 +62,11 @@ type ConfigPatch struct {
 	TunnelSpec               *string              `json:"tunnelSpec,omitempty"`
 	TunnelOpts               []string             `json:"tunnelOpts,omitempty"`
 	SnapMode                 *string              `json:"snapMode,omitempty"`
+
+	// Settings holds JSON values by setting ID and is applied last. See internal/settings.
+	// A patch with Settings saves only what it changes. Any other patch also saves the
+	// options that this Hub was started with.
+	Settings map[string]json.RawMessage `json:"settings,omitempty"`
 }
 
 // Request is a single NDJSON request sent from a CLI process to the profile Hub.
@@ -103,6 +109,8 @@ type Event struct {
 
 // Status summarizes the live state of a profile Hub.
 type Status struct {
+	// Version is the one of the program that runs the Hub. Hubs before 0.9 do not say it.
+	Version        string            `json:"version,omitempty"`
 	Profile        string            `json:"profile"`
 	ConfigDir      string            `json:"configDir"`
 	PID            int               `json:"pid"`
@@ -121,6 +129,18 @@ type Status struct {
 	Auth           auth.Status       `json:"auth"`
 	Mounts         []workspace.Mount `json:"mounts"`
 	Config         *config.Config    `json:"config,omitempty"`
+
+	// AcceptsSettings is always true. A Hub without the field ignores ConfigPatch.Settings.
+	AcceptsSettings bool `json:"acceptsSettings"`
+	// KeepsRunning is false for a Hub that stops after its last terminal.
+	KeepsRunning bool `json:"keepsRunning"`
+	// KeptFolders lists the folders that were saved during this run. They stay open when
+	// the terminal or window that opened them ends.
+	KeptFolders []string `json:"keptFolders,omitempty"`
+	// MainFolder is where chats without a folder of their own work.
+	MainFolder string `json:"mainFolder,omitempty"`
+	// RestartPending lists the settings that take effect at the next Hub start.
+	RestartPending []string `json:"restartPending,omitempty"`
 }
 
 // Message is a single NDJSON response or pushed event sent from the Hub to a CLI client.

@@ -87,7 +87,9 @@ func handleExecCommand(deps *Deps) func(ctx context.Context, rawArgs json.RawMes
 			if subRepo, ok := findEnclosingGitRepo(workdir, rootPath); ok {
 				cpRoot = subRepo
 			}
-			_ = deps.Checkpoints.RecordPreMutation(ctx, cpRoot)
+			if err := deps.Checkpoints.RecordPreMutation(ctx, cpRoot); err != nil {
+				return ToolOutcome{IsError: true, Text: err.Error()}
+			}
 		}
 
 		res, err := deps.Exec.ExecCommand(ctx, execmgr.ExecRequest{
@@ -198,6 +200,17 @@ func handleWriteStdin(deps *Deps) func(ctx context.Context, rawArgs json.RawMess
 			LiveMeta:   ExecLiveMeta{Result: res},
 		}
 	}
+}
+
+// HasInput reports whether a call of write_stdin sends text to its command. Other calls only
+// read or stop it.
+func HasInput(rawArgs json.RawMessage) bool {
+	var args struct {
+		Chars     string `json:"chars"`
+		ForceKill bool   `json:"force_kill"`
+	}
+	_ = json.Unmarshal(rawArgs, &args)
+	return args.Chars != "" && args.Chars != "\u0003" && !args.ForceKill
 }
 
 func resolveExecWorkdir(ws *workspace.Manager, chatID, workspaceRef, requested string) (root, workdir string, err error) {

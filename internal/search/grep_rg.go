@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 
+	"gosuda.org/webjjonku/internal/platform"
 	"gosuda.org/webjjonku/internal/security"
 )
 
@@ -431,6 +432,7 @@ func runRipgrepGroup(ctx context.Context, rgPath string, group *grepGroup, query
 		baseEnv = os.Environ()
 	}
 	cmd.Env = security.ScrubEnv(baseEnv)
+	platform.HideConsole(cmd)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

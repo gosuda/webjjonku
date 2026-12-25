@@ -268,8 +268,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if addr == "" {
 		addr = "127.0.0.1:3847"
 	}
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", addr)
+	ln, err := listen(ctx, addr)
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", addr, err)
 	}
@@ -278,6 +277,21 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// listen tries more than once, because the control panel opens a port for a moment to learn
+// if it is free.
+func listen(ctx context.Context, addr string) (ln net.Listener, err error) {
+	var lc net.ListenConfig
+	for try := range 4 {
+		if try > 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if ln, err = lc.Listen(ctx, "tcp", addr); err == nil || ctx.Err() != nil {
+			break
+		}
+	}
+	return ln, err
 }
 
 // StartWithListener starts serving HTTP requests in the background on an arbitrary
@@ -659,8 +673,7 @@ func (s *Server) serveMagicMCP(w http.ResponseWriter, r *http.Request, boundPort
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	req := normalizeMCPAccept(r)
-	s.streamableHandler.ServeHTTP(w, req)
+	s.callMCP(w, normalizeMCPAccept(r))
 }
 
 func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
@@ -692,8 +705,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req := normalizeMCPAccept(r)
-	s.streamableHandler.ServeHTTP(w, req)
+	s.callMCP(w, normalizeMCPAccept(r))
 }
 
 func (s *Server) checkRateLimit(w http.ResponseWriter, r *http.Request, limiter *keyedLimiter) bool {
@@ -725,6 +737,13 @@ func (s *Server) effectivePublicBaseURL(r *http.Request) string {
 		scheme = "https"
 	}
 	return normalizePublicBase(scheme + "://" + r.Host + s.basePath)
+}
+
+// callMCP answers one call. The MCP library does not end a call together with its request, so
+// the tools get to know when the client is gone.
+func (s *Server) callMCP(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	s.streamableHandler.ServeHTTP(w, r.WithContext(chatctx.WithClientGone(ctx, ctx.Done())))
 }
 
 func normalizeMCPAccept(r *http.Request) *http.Request {

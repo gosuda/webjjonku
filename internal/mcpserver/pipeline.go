@@ -31,6 +31,10 @@ const (
 	maxAuditSummaryRunes = 160
 )
 
+// snapshotWait is how long one call waits for the first Git snapshot of its projects. The
+// HTTP server ends a call after 120 s, and a call must not change files after that.
+var snapshotWait = 45 * time.Second
+
 var callIDCounter atomic.Uint64
 
 func generateCallID() string {
@@ -61,6 +65,7 @@ type pipeCall struct {
 	explicit     bool
 	didMutate    bool
 	mutatedOK    bool
+	wait         gitops.Wait
 }
 
 func (c *pipeCall) run() (*mcp.CallToolResult, error) {
@@ -130,6 +135,8 @@ func (c *pipeCall) applyChat() {
 	}
 }
 
+// execute runs the tool. After a wait for a snapshot it starts again, because a person can
+// change files, permissions, and folders in that time.
 func (c *pipeCall) execute() {
 	if c.chatIDErr != nil {
 		c.outcome = tools.ToolOutcome{
@@ -151,10 +158,18 @@ func (c *pipeCall) execute() {
 					Msg("panic recovered in tool execution")
 			}
 		}()
-		if c.prepare() {
-			return
+		c.wait = gitops.Wait{End: time.Now().Add(snapshotWait), Gone: chatctx.ClientGone(c.ctx)}
+		c.ctx = gitops.ContextWithWait(c.ctx, &c.wait)
+		for {
+			c.wait.Again = false
+			if !c.prepare() {
+				c.outcome = c.def.Handler(c.ctx, c.handlerArgs)
+			}
+			if !c.wait.Again {
+				return
+			}
+			c.cfg, c.activeRoot = c.r.Config(), c.r.ActiveRootFor(c.chatID)
 		}
-		c.outcome = c.def.Handler(c.ctx, c.handlerArgs)
 	}()
 }
 
@@ -182,7 +197,13 @@ func (c *pipeCall) prepare() bool {
 	}
 	if c.def.MutatesWorkspace && c.activeRoot != "" && c.r.checkpoints != nil {
 		gitCtx := gitops.ContextWithEnv(c.ctx, c.r.workspace.EnvForPath(c.activeRoot))
-		_ = c.r.checkpoints.RecordPreMutation(gitCtx, c.activeRoot)
+		if c.def.Name == "write_stdin" && !tools.HasInput(c.handlerArgs) {
+			// It reads or stops a command, which changes nothing.
+			_ = c.r.checkpoints.StartProjectOpen(gitCtx, c.activeRoot)
+		} else if err := c.r.checkpoints.RecordPreMutation(gitCtx, c.activeRoot); err != nil {
+			c.outcome = tools.ToolOutcome{IsError: true, Text: "Error: " + err.Error()}
+			return true
+		}
 	}
 	return false
 }
@@ -312,7 +333,7 @@ func (c *pipeCall) parseArgs() {
 
 func (c *pipeCall) guardNotes() {
 	guard := c.r.GuardFor(c.ctx)
-	if guard == nil {
+	if guard == nil || c.wait.Refused { // the answer is to try the same again
 		return
 	}
 	if warn, _ := guard.RecordCall(c.def.Name, c.parsedArgs, c.text, c.didMutate, c.mutatedOK); warn != "" {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"gosuda.org/webjjonku/internal/platform"
@@ -42,6 +43,12 @@ var (
 	ErrInvalidSince = errors.New("invalid show_diff since mode")
 	// ErrManagerClosed indicates the CheckpointManager has already been closed.
 	ErrManagerClosed = errors.New("checkpoint manager is closed")
+	// ErrSnapshotPending indicates that Git still reads the files of a repository.
+	ErrSnapshotPending = errors.New("a Git snapshot of this project is not ready yet; try again in a minute")
+	// ErrWaited indicates that a change waited for a snapshot, see Wait.
+	ErrWaited = errors.New("files, permissions, and folders can be different now; look at them again")
+	// errProjectClosed ends the first snapshot of a folder that closed.
+	errProjectClosed = errors.New("the folder is closed")
 )
 
 // CommitRequest configures a git commit operation.
@@ -174,7 +181,7 @@ func Commit(ctx context.Context, repoDir string, req CommitRequest) (string, err
 		}
 	}
 
-	res, err := runGit(ctx, dir, gitRunOpts{}, "commit", "--message="+req.Message)
+	res, err := runGit(ctx, dir, gitRunOpts{console: signsWithSSH(ctx, dir)}, "commit", "--message="+req.Message)
 	if err != nil {
 		return "", fmt.Errorf("git commit: %w", err)
 	}
@@ -224,11 +231,35 @@ func Push(ctx context.Context, repoDir, remote, branch string) (string, error) {
 	}
 
 	refspec := ref + ":" + ref
-	res, err := runGit(ctx, dir, gitRunOpts{}, "push", remote, refspec)
+	addresses, _ := runGit(ctx, dir, gitRunOpts{}, "remote", "get-url", "--push", "--all", remote)
+	console := slices.ContainsFunc(strings.Split(addresses.stdout, "\n"), usesSSH)
+	res, err := runGit(ctx, dir, gitRunOpts{console: console}, "push", remote, refspec)
 	if err != nil {
 		return "", fmt.Errorf("git push: %w", err)
 	}
 	return combineGitOutput(res.stdout, res.stderr), nil
+}
+
+// signsWithSSH reports whether ssh-keygen signs the commits of a repository. It asks for the
+// passphrase of a key in a console window. The program of gpg has a dialog of its own.
+func signsWithSSH(ctx context.Context, dir string) bool {
+	signs, _ := runGit(ctx, dir, gitRunOpts{}, "config", "--type=bool", "--get", "commit.gpgSign")
+	if strings.TrimSpace(signs.stdout) != "true" {
+		return false
+	}
+	format, _ := runGit(ctx, dir, gitRunOpts{}, "config", "--get", "gpg.format")
+	return strings.TrimSpace(format.stdout) == "ssh"
+}
+
+// usesSSH reports whether Git starts ssh for the address of a remote. Like ssh-keygen, it
+// asks in a console window. The short form is host:path, but a host of one letter is a drive.
+func usesSSH(address string) bool {
+	if scheme, _, ok := strings.Cut(address, "://"); ok {
+		return scheme == "ssh" || scheme == "git+ssh" || scheme == "ssh+git"
+	}
+	host, _, ok := strings.Cut(address, ":")
+	drive := len(host) == 1 && host != "[" // that begins an IPv6 address
+	return ok && host != "" && !drive && !strings.ContainsAny(host, `/\`)
 }
 
 // DiffStat runs a safe `git diff --stat HEAD` (falling back to the empty tree
@@ -256,7 +287,12 @@ type gitRunOpts struct {
 	topArgs  []string
 	extraEnv []string
 	stdin    io.Reader
+	console  bool // the command may ask a question in a console window
 }
+
+// outputDelay limits the wait for a program that holds the output of Git open after Git
+// ended, such as a filter or the shared connection of ssh.
+const outputDelay = 2 * time.Second
 
 type gitRunResult struct {
 	stdout   string
@@ -277,12 +313,20 @@ func runGit(ctx context.Context, dir string, opts gitRunOpts, args ...string) (g
 	if opts.stdin != nil {
 		cmd.Stdin = opts.stdin
 	}
+	if !opts.console {
+		platform.HideConsole(cmd)
+	}
+	platform.CancelChildren(cmd)
+	cmd.WaitDelay = outputDelay
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil // Git succeeded, and only a program that it started still runs.
+	}
 	res := gitRunResult{
 		stdout: stdout.String(),
 		stderr: stderr.String(),

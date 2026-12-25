@@ -242,7 +242,7 @@ func setProjectRoot(deps *Deps, ctx context.Context, rawArgs json.RawMessage) To
 		return ToolOutcome{IsError: true, Text: fmt.Sprintf("failed to set active root: %v", err)}
 	}
 	if deps.Checkpoints != nil {
-		_ = deps.Checkpoints.EnsureProjectOpen(ctx, info.Path)
+		_ = deps.Checkpoints.StartProjectOpen(ctx, info.Path)
 	}
 	if !chatctx.IsExplicitID(chatID) && deps.OnWorkspaceSwitch != nil {
 		deps.OnWorkspaceSwitch(ctx, info.Path)

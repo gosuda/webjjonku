@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"gosuda.org/webjjonku/internal/artifact"
 	"gosuda.org/webjjonku/internal/budget"
@@ -64,10 +66,29 @@ type chatDiffCursor struct {
 	elem      *list.Element
 }
 
+// projectOpen is the first snapshot of a repository, which runs in the background.
+type projectOpen struct {
+	workTree string        // Git reads all files in it, also those outside the project
+	done     chan struct{} // closed at the end of the snapshot
+	err      error         // valid after done
+	cancel   context.CancelCauseFunc
+	inVain   atomic.Bool // a change waited for this one and gave up
+}
+
+func (o *projectOpen) ended() bool {
+	select {
+	case <-o.done:
+		return true
+	default:
+		return false
+	}
+}
+
 type repoCheckpointState struct {
-	opMu           sync.Mutex // serializes snapshot/diff operations and guards fields below
-	closed         bool
-	repoDir        string
+	repoDir string
+	open    *projectOpen // guarded by CheckpointManager.mu
+
+	idle           chan struct{} // holds one value while no snapshot/diff operation runs, and guards the fields below
 	realObjDir     string
 	tempObjDir     string
 	projectOpenOID string
@@ -123,6 +144,10 @@ func (st *repoCheckpointState) setLastDiffOIDLocked(sessionID, oid string) {
 type CheckpointManager struct {
 	artifacts *artifact.Store
 
+	ctx        context.Context // ends when Close begins
+	cancel     context.CancelFunc
+	background sync.WaitGroup // first snapshots; Go only under mu and before closed
+
 	mu     sync.RWMutex // guards repos and closed
 	closed bool
 	repos  map[string]*repoCheckpointState
@@ -132,14 +157,17 @@ type CheckpointManager struct {
 // non-nil, oversized unified patches (> 16 KiB or > 200 lines) are spilled to
 // artifact://N losslessly.
 func NewCheckpointManager(artifacts *artifact.Store) *CheckpointManager {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &CheckpointManager{
 		artifacts: artifacts,
+		ctx:       ctx,
+		cancel:    cancel,
 		repos:     make(map[string]*repoCheckpointState),
 	}
 }
 
-// Close removes all temporary Git object directories created by the manager.
-// Close is safe to call multiple times.
+// Close stops all running Git operations of the manager and removes all temporary Git
+// object directories. Close is safe to call multiple times.
 func (m *CheckpointManager) Close() error {
 	m.mu.Lock()
 	if m.closed {
@@ -150,44 +178,187 @@ func (m *CheckpointManager) Close() error {
 	repos := m.repos
 	m.repos = nil
 	m.mu.Unlock()
+	m.cancel()
+	m.background.Wait()
 
 	var errs []error
 	for _, st := range repos {
-		st.opMu.Lock()
-		st.closed = true
+		<-st.idle
 		if st.tempObjDir != "" {
 			if err := os.RemoveAll(st.tempObjDir); err != nil {
 				errs = append(errs, fmt.Errorf("remove temp git objects %q: %w", st.tempObjDir, err))
 			}
 			st.tempObjDir = ""
 		}
-		st.opMu.Unlock()
+		st.idle <- struct{}{}
 	}
 	return errors.Join(errs...)
 }
 
-// EnsureProjectOpen records the initial synthetic snapshot for repoDir if one
-// has not yet been recorded. Subsequent calls for the same repo are no-ops.
-func (m *CheckpointManager) EnsureProjectOpen(ctx context.Context, repoDir string) error {
+// Wait controls how the operations of one call wait for other operations on the same
+// repository, and tells what happened. One call uses it at a time.
+type Wait struct {
+	End  time.Time       // the limit for all of them together
+	Gone <-chan struct{} // closes when nobody needs the answer any more, or nil
+
+	// Again is set after RecordPreMutation waited and returned ErrWaited. The call changed
+	// nothing yet, so it can start again, and must check everything again.
+	Again bool
+	// Refused is set after the wait was too long.
+	Refused bool
+
+	known []*projectOpen // the call waited for them, so it does not try them again
+}
+
+type waitCtxKey struct{}
+
+func waitOf(ctx context.Context) *Wait {
+	w, _ := ctx.Value(waitCtxKey{}).(*Wait)
+	return w
+}
+
+// ContextWithWait makes all operations under ctx wait as w says.
+func ContextWithWait(ctx context.Context, w *Wait) context.Context {
+	return context.WithValue(ctx, waitCtxKey{}, w)
+}
+
+// wait returns nil when ready gives a value. It gives up when the caller or the manager
+// ends, and at the limits of ContextWithWait.
+func (m *CheckpointManager) wait(ctx context.Context, ready <-chan struct{}) error {
+	var gone <-chan struct{}
+	if w := waitOf(ctx); w != nil {
+		gone = w.Gone
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, w.End)
+		defer cancel()
+	}
+	select {
+	case <-ready:
+		return nil
+	default:
+	}
+	select {
+	case <-ready:
+		return nil
+	case <-m.ctx.Done():
+		return ErrManagerClosed
+	case <-gone:
+		return ErrSnapshotPending
+	case <-ctx.Done():
+		return ErrSnapshotPending
+	}
+}
+
+// begin waits until no other operation uses the repository. The operation must use the
+// returned context, which also ends when the manager closes, and must call release.
+func (m *CheckpointManager) begin(ctx context.Context, st *repoCheckpointState) (_ context.Context, release func(), _ error) {
+	if err := m.wait(ctx, st.idle); err != nil {
+		return nil, nil, err
+	}
+	if m.ctx.Err() != nil {
+		st.idle <- struct{}{}
+		return nil, nil, ErrManagerClosed
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(m.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		st.idle <- struct{}{}
+	}, nil
+}
+
+// StartProjectOpen starts the initial synthetic snapshot for repoDir if there is none,
+// and does not wait for it: Git reads every file of the repository for it.
+func (m *CheckpointManager) StartProjectOpen(ctx context.Context, repoDir string) error {
+	_, err := m.startProjectOpen(ctx, repoDir)
+	return err
+}
+
+func (m *CheckpointManager) startProjectOpen(ctx context.Context, repoDir string) (*projectOpen, error) {
 	dir, err := validateRepoDir(repoDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	st, err := m.getOrCreateState(dir)
 	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, ErrManagerClosed
+	}
+	last, w := st.open, waitOf(ctx)
+	if last != nil && (!last.ended() || last.err == nil || last.inVain.Load() || w != nil && slices.Contains(w.known, last)) {
+		return last, nil
+	}
+	open := &projectOpen{workTree: workTree(canonicalRepoKey(dir)), done: make(chan struct{})}
+	st.open = open
+	// The snapshot is for all callers, so it does not end with this one.
+	ctx, open.cancel = context.WithCancelCause(ContextWithEnv(m.ctx, envFromContext(ctx)))
+	m.background.Go(func() {
+		defer close(open.done)
+		defer open.cancel(nil)
+		open.err = m.takeProjectOpen(ctx, st)
+		if errors.Is(context.Cause(ctx), errProjectClosed) {
+			open.err = errProjectClosed
+		}
+	})
+	return open, nil
+}
+
+// CloseProjects stops the first snapshots of the folders that are not open any more. A
+// complete one stays, for the case that the folder opens again.
+func (m *CheckpointManager) CloseProjects(isOpen func(dir string) bool) {
+	running := map[*repoCheckpointState]*projectOpen{}
+	m.mu.RLock()
+	for _, st := range m.repos {
+		if st.open != nil && !(st.open.ended() && st.open.err == nil) {
+			running[st] = st.open
+		}
+	}
+	m.mu.RUnlock()
+	for st, open := range running {
+		if isOpen(st.repoDir) {
+			continue
+		}
+		open.cancel(errProjectClosed)
+		m.mu.Lock()
+		if st.open == open {
+			st.open = nil
+		}
+		m.mu.Unlock()
+	}
+}
+
+// EnsureProjectOpen waits until the initial synthetic snapshot for repoDir is recorded,
+// and starts it if necessary.
+func (m *CheckpointManager) EnsureProjectOpen(ctx context.Context, repoDir string) error {
+	open, err := m.startProjectOpen(ctx, repoDir)
+	if err != nil {
 		return err
 	}
+	return m.waitProjectOpen(ctx, open)
+}
 
-	st.opMu.Lock()
-	defer st.opMu.Unlock()
-	if st.closed {
+func (m *CheckpointManager) waitProjectOpen(ctx context.Context, open *projectOpen) error {
+	if err := m.wait(ctx, open.done); err != nil {
+		return err
+	}
+	return open.err
+}
+
+func (m *CheckpointManager) takeProjectOpen(ctx context.Context, st *repoCheckpointState) error {
+	ctx, release, err := m.begin(ctx, st)
+	if err != nil {
+		return err
+	}
+	defer release()
+	oid, err := m.createSnapshotLocked(ctx, st)
+	if m.ctx.Err() != nil {
 		return ErrManagerClosed
 	}
-	if st.projectOpenOID != "" {
-		return nil
-	}
-
-	oid, err := m.createSnapshotLocked(ctx, st)
 	if err != nil {
 		return err
 	}
@@ -199,9 +370,72 @@ func (m *CheckpointManager) EnsureProjectOpen(ctx context.Context, repoDir strin
 }
 
 // RecordPreMutation ensures a baseline snapshot exists before a mutating tool
-// modifies files in repoDir, without discarding previously un-diffed changes.
+// modifies files in repoDir, without discarding previously un-diffed changes. After an
+// error the tool must change nothing: a later snapshot would hide its changes. So it also
+// waits for the first snapshots of other projects that read the files of repoDir. With
+// the snapshots, a change waits for no diff, which has its base already. A folder
+// that can have no snapshot, for example because it has no repository, is no error. Git
+// gets another chance at each call after a failure, but not after one that needed so long
+// that a change gave up. Then git_head is the base of the diffs.
 func (m *CheckpointManager) RecordPreMutation(ctx context.Context, repoDir string) error {
-	return m.EnsureProjectOpen(ctx, repoDir)
+	if err := m.StartProjectOpen(ctx, repoDir); errors.Is(err, ErrManagerClosed) {
+		return fmt.Errorf("nothing was changed: %w", err)
+	}
+	w, waited := waitOf(ctx), false
+	for _, open := range m.opensWith(repoDir) {
+		if open.ended() {
+			continue
+		}
+		err := m.waitProjectOpen(ctx, open)
+		if pending := errors.Is(err, ErrSnapshotPending); pending || errors.Is(err, ErrManagerClosed) {
+			if w != nil && pending {
+				w.Refused = true
+				if !time.Now().Before(w.End) {
+					open.inVain.Store(true)
+				}
+			}
+			return fmt.Errorf("nothing was changed: %w", err)
+		}
+		if w != nil {
+			w.known, waited = append(w.known, open), true
+		}
+	}
+	if waited {
+		w.Again = true
+		return fmt.Errorf("nothing was changed: %w", ErrWaited)
+	}
+	return nil
+}
+
+// opensWith returns the first snapshots that read files in dir.
+func (m *CheckpointManager) opensWith(dir string) []*projectOpen {
+	dir = canonicalRepoKey(dir)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var opens []*projectOpen
+	for _, st := range m.repos {
+		if st.open != nil && (inside(st.open.workTree, dir) || inside(dir, st.open.workTree)) {
+			opens = append(opens, st.open)
+		}
+	}
+	return opens
+}
+
+func inside(parent, dir string) bool {
+	rel, err := filepath.Rel(parent, dir)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// workTree returns the folder of the repository that dir belongs to, or dir.
+func workTree(dir string) string {
+	for at := dir; ; at = filepath.Dir(at) {
+		if _, err := os.Lstat(filepath.Join(at, ".git")); err == nil {
+			return at
+		}
+		if at == filepath.Dir(at) {
+			return dir
+		}
+	}
 }
 
 // CreateSyntheticSnapshot snapshots the full working tree (tracked edits,
@@ -217,11 +451,11 @@ func (m *CheckpointManager) CreateSyntheticSnapshot(ctx context.Context, repoDir
 		return "", err
 	}
 
-	st.opMu.Lock()
-	defer st.opMu.Unlock()
-	if st.closed {
-		return "", ErrManagerClosed
+	ctx, release, err := m.begin(ctx, st)
+	if err != nil {
+		return "", err
 	}
+	defer release()
 	return m.createSnapshotLocked(ctx, st)
 }
 
@@ -283,11 +517,19 @@ func (m *CheckpointManager) ShowDiff(ctx context.Context, repoDir string, req Sh
 	if err != nil {
 		return ShowDiffResult{}, err
 	}
-	st.opMu.Lock()
-	defer st.opMu.Unlock()
-	if st.closed {
-		return ShowDiffResult{}, ErrManagerClosed
+	m.mu.RLock()
+	open := st.open
+	m.mu.RUnlock()
+	if open != nil {
+		if err := m.wait(ctx, open.done); err != nil {
+			return ShowDiffResult{}, err
+		}
 	}
+	ctx, release, err := m.begin(ctx, st)
+	if err != nil {
+		return ShowDiffResult{}, err
+	}
+	defer release()
 	plan.currentOID, err = m.createSnapshotLocked(ctx, st)
 	if err != nil {
 		return ShowDiffResult{}, err
@@ -423,7 +665,8 @@ func (m *CheckpointManager) getOrCreateState(absRepoDir string) (*repoCheckpoint
 	if st, ok := m.repos[key]; ok {
 		return st, nil
 	}
-	st := &repoCheckpointState{repoDir: absRepoDir}
+	st := &repoCheckpointState{repoDir: absRepoDir, idle: make(chan struct{}, 1)}
+	st.idle <- struct{}{}
 	m.repos[key] = st
 	return st, nil
 }

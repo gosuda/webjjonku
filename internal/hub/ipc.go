@@ -119,10 +119,7 @@ func (h *Hub) handleAttach(conn net.Conn, reader *bufio.Reader, req *AttachReque
 
 func (h *Hub) detachAttacher(sub *subscriber, mt workspace.Mount) {
 	h.unregisterAttacher(sub.id)
-	if err := h.runtime.DetachMount(h.ctx, mt.ID); err != nil {
-		h.logger.Warn().Err(err).Msg("failed to detach workspace mount")
-	}
-	h.broadcastMountLifecycle("detach", "detached", mt)
+	h.closeTerminalFolder(mt)
 }
 
 func (h *Hub) broadcastMountLifecycle(kind, verb string, mt workspace.Mount) {

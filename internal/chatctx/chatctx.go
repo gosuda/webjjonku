@@ -27,6 +27,7 @@ var ErrInvalidID = errors.New("invalid chat_id")
 type (
 	ctxKey    struct{}
 	mintedKey struct{}
+	goneKey   struct{}
 )
 
 // Normalize trims and validates raw chat_id. An empty input resolves to DefaultID.
@@ -123,6 +124,17 @@ func IsMinted(ctx context.Context) bool {
 	}
 	v, _ := ctx.Value(mintedKey{}).(bool)
 	return v
+}
+
+// WithClientGone adds a channel that closes when the client no longer waits for the answer.
+func WithClientGone(ctx context.Context, gone <-chan struct{}) context.Context {
+	return context.WithValue(ctx, goneKey{}, gone)
+}
+
+// ClientGone returns the channel of WithClientGone, or nil, which never closes.
+func ClientGone(ctx context.Context) <-chan struct{} {
+	gone, _ := ctx.Value(goneKey{}).(<-chan struct{})
+	return gone
 }
 
 // StorageKey returns a filesystem-safe, collision-resistant filename stem (<slug>-<sha256_12>)

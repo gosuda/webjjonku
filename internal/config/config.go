@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"gosuda.org/webjjonku/internal/sharedfile"
 )
 
 const (
@@ -251,7 +253,7 @@ func Load(configDir string) (*Config, error) {
 	}
 	cfg := Default()
 	path := filepath.Join(configDir, ConfigFileName)
-	data, err := os.ReadFile(path)
+	data, err := sharedfile.Read(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return cfg, nil
@@ -323,7 +325,7 @@ func SaveAtomic(configDir string, cfg *Config) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp config file: %w", err)
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := sharedfile.Replace(tmpPath, target); err != nil {
 		return fmt.Errorf("rename config file: %w", err)
 	}
 	cleanup = false

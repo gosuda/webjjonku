@@ -28,6 +28,7 @@ Use `webjjonku config` to change the selected profile. This page lists its `conf
 | `webjjonku config <subcmd>` | View or change profile settings through the running Hub or offline |
 | `webjjonku doctor` | Report local dependencies, config validity, profile resolution, and Hub state |
 | `webjjonku failures [id]` | List recent failures for the profile or inspect one record by ID |
+| `webjjonku update` | Install the newest official version of this program. `--check` only shows it. See [Updates](#updates) |
 | `webjjonku license [module]` | Print embedded project, Go, and dependency licenses. `--list` (`-l`) lists components without license text. Alias: `licenses` |
 | `webjjonku relay` | Run the multi-profile WebSocket+Yamux relay server |
 
@@ -58,6 +59,33 @@ Set the port and tunnel when starting the Hub. A new background Hub honors expli
 - `--read-only`, `--no-shell`, `--no-push`: Restrict write tools, shell execution, and Git push, respectively. `--read-only` alone does not disable the shell.
 - `--no-secret-shield`: Disable secret masking in tool output. This does not restrict tool permissions.
 - `--keep-hub`: Keep the background Hub running after all attached terminals disconnect. `serve` already stays running.
+
+### The Portal program
+
+With `--tunnel portal`, the Hub connects through the official [Portal program](https://github.com/gosuda/portal-tunnel), which is not part of `webjjonku`. When the Hub starts, it chooses an official release on GitHub. If this computer does not have that version, the Hub downloads it (about 35 MB) and runs it only if it matches the published SHA-256 checksum. For v2.8.0 and v2.9.0, that checksum must also be the one that WebJjonku was tested with. An official `portal` on your `PATH` with the same checksum is copied instead.
+
+- **Location:** `webjjonku/portal/<system>/<version>` in the cache directory of your account (`%LocalAppData%` on Windows, `~/.cache` on Linux, `~/Library/Caches` on macOS). All profiles share it. `webjjonku doctor` shows the versions.
+- **Version with a server that you named** (`--tunnel portal=<url>` or `config tunnel portal <url>`): The version that this server runs, from v2.8.0. The Hub asks the server each time it connects, so it also follows an update of the server. If the server runs a version that this Hub cannot use, or one without an official release, the next rule applies.
+- **Version with a public server:** The newest release with major version 2. A new major version needs a newer `webjjonku`. A running Hub looks again when it has to reconnect, at most once a day, or once an hour after a failed check. To update now, restart the Hub.
+- **Old versions:** A version that no profile used for 30 days is removed after a later download.
+- **Without GitHub, or on a slow connection:** The Hub uses the version on this computer, also when an update takes longer than 2 minutes. If there is none, it keeps trying, and `webjjonku failures` shows the reason.
+- **Address:** Your public address contains the name of the Portal server. So if that server stops answering, a running Hub waits for it and keeps the address. If you did not name a server yourself, the Hub can move to another public server when it has to start the connection again, for example after a restart of the Hub. The address then changes. To prevent this, name a server.
+- **Systems:** Windows, macOS, and Linux on amd64 and arm64.
+- **Encryption:** The certificate and its key stay on this computer, so the Portal server cannot read the traffic. The server must support this (Local TLS).
+- **Approval of the server owner:** The server also has to issue the certificate, and Portal servers do that only for a service that their owner approved. This is also true for public servers, and many of them issue none. While the Hub waits for it, `webjjonku status` shows `pending_approval`. After the approval, the Hub connects by itself within an hour, or at once if you restart it. If you run the Portal server yourself, set `TENANT_CERTIFICATES=true` there and approve the service.
+- **Certificate monitor:** The Portal program does it now. The variable `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` of earlier versions has no effect.
+
+### Updates
+
+`webjjonku update` replaces this program with the newest [official release](https://github.com/gosuda/webjjonku/releases). `webjjonku update --check` only shows the newest version. The CLI never looks for updates by itself. The control panel does, see [its updates](gui.md#updates).
+
+- **Checks before the change:** The command compares the download with the SHA-256 checksum of the release, and starts the new program once. If one of them fails, the old program stays. The checksum comes from GitHub over HTTPS. To also prove how the file was built, download the archive yourself and use the `gh attestation verify` command from the release notes.
+- **Running Hubs:** A Hub keeps its version until it stops. The command lists each profile with an older Hub. Run `webjjonku down --profile <name>`, and then `webjjonku up` again in its folders, with the same options.
+- **Rights:** If your account cannot change the folder of the program, the command says so. Run it again with `sudo`, or on Windows in a terminal of an administrator. With `sudo`, it may not see your Hubs. It then asks you to run `webjjonku update --check` without `sudo`, which lists them.
+- **An update that stops in the middle:** The next `webjjonku up` or `webjjonku update` removes what it left. On Windows, the old program has the name `webjjonku.exe.<number>.old` for a moment. If `webjjonku.exe` is missing after a power failure, rename that file back.
+- **Your own build:** A build without a version number cannot tell whether a release is newer, so it installs nothing.
+- **Scripts:** With `--json`, the result has `current`, `latest`, `updateAvailable`, `updated`, `path`, and `restart` (the profiles with an older Hub, or `null` if they are not known).
+- **Versions up to v0.8.2** do not have this command. Install a newer one from the releases page once.
 
 ### `webjjonku config` subcommands
 
@@ -126,7 +154,6 @@ These are the effective defaults. `config show` may omit empty optional fields. 
 | `WEBJJONKU_PROFILE` | Profile if `--profile` is omitted. Without either, the nearest `.webjjonku-profile` supplies the name, falling back to `default` |
 | `WEBJJONKU_KEY` | Hub startup fallback when `auth.staticKey` is empty (at least 24 bytes) |
 | `WEBJJONKU_RELAY_TOKEN` | Hub startup fallback when `relay.token` is empty. The relay server requires this variable or a nonempty `--token` |
-| `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` | Optional CertSpotter API token for Portal certificate transparency monitoring |
 | `WEBJJONKU_RELAY_BASE_PATH` | Relay server base path if `--base-path` is omitted (default: no prefix) |
 | `PORT` | Relay server listen port if `--listen` is omitted (default: `8080`). Does not set the Hub port |
 

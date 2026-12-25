@@ -6,9 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -16,22 +13,12 @@ import (
 	"github.com/spf13/cobra"
 
 	"gosuda.org/webjjonku/internal/config"
+	"gosuda.org/webjjonku/internal/doctor"
 	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/hub"
 )
 
-type doctorReport struct {
-	profile, source, configDir string
-	gitErr, rgErr              error
-	lsps                       map[string]bool
-	configErr                  error
-	allowedGitEmails           []string
-	provider, identityMode     string
-	live                       *hub.Status
-	hubErr                     error
-	failureCount               int
-	failureErr                 error
-}
+type doctorReport struct{ doctor.Report }
 
 func newDoctorCmd(flags *cliFlags) *cobra.Command {
 	return &cobra.Command{
@@ -42,33 +29,7 @@ func newDoctorCmd(flags *cliFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			r := doctorReport{profile: profile, source: source, configDir: configDir}
-			_, r.rgErr = exec.LookPath("rg")
-			_, r.gitErr = exec.LookPath("git")
-			r.lsps = make(map[string]bool)
-			for _, name := range []string{"gopls", "typescript-language-server", "rust-analyzer", "pyright-langserver", "clangd"} {
-				_, lookErr := exec.LookPath(name)
-				r.lsps[name] = lookErr == nil
-			}
-
-			cfg, err := config.Load(configDir)
-			r.configErr = err
-			if err == nil {
-				r.allowedGitEmails = cfg.Git.AllowedGitEmails
-				r.provider = cfg.EffectiveTunnelProvider()
-			}
-			if r.provider == config.TunnelProviderPortal {
-				idPath := filepath.Join(configDir, "tunnels", "portal", "identity.json")
-				if fi, statErr := os.Stat(idPath); statErr == nil {
-					r.identityMode = fmt.Sprintf("%04o", fi.Mode().Perm())
-				} else {
-					r.identityMode = "not_initialized"
-				}
-			}
-
-			r.live, r.hubErr = hub.QueryStatus(c.Context(), configDir)
-			recs, err := failure.LoadRecords(configDir, failure.MaxListLimit, "")
-			r.failureCount, r.failureErr = len(recs), err
+			r := doctorReport{doctor.Collect(c.Context(), profile, source, configDir)}
 
 			w := &cliOutput{w: c.OutOrStdout()}
 			if flags.json {
@@ -82,7 +43,7 @@ func newDoctorCmd(flags *cliFlags) *cobra.Command {
 }
 
 func (r *doctorReport) localStatus() string {
-	if r.configErr != nil || r.gitErr != nil {
+	if !r.Healthy() {
 		return "degraded"
 	}
 	return "healthy"
@@ -95,26 +56,27 @@ func (r *doctorReport) printJSON(w io.Writer) error {
 		"go_version":     runtime.Version(),
 		"os":             runtime.GOOS,
 		"arch":           runtime.GOARCH,
-		"profile":        r.profile,
-		"profile_source": r.source,
-		"config_dir":     r.configDir,
-		"ripgrep":        r.rgErr == nil,
-		"git":            r.gitErr == nil,
-		"lsp_binaries":   r.lsps,
-		"config_valid":   r.configErr == nil,
-		"hub_running":    r.live != nil,
+		"profile":        r.Profile,
+		"profile_source": r.Source,
+		"config_dir":     r.ConfigDir,
+		"ripgrep":        r.RipgrepErr == nil,
+		"git":            r.GitErr == nil,
+		"lsp_binaries":   r.LanguageServers,
+		"config_valid":   r.ConfigErr == nil,
+		"hub_running":    r.Live != nil,
 		"status":         r.localStatus(),
 	}
-	if r.configErr != nil {
-		checks["config_error"] = r.configErr.Error()
+	if r.ConfigErr != nil {
+		checks["config_error"] = r.ConfigErr.Error()
 	} else {
-		checks["allowed_git_emails"] = r.allowedGitEmails
-		checks["tunnel_provider"] = r.provider
-		if r.identityMode != "" {
-			checks["portal_identity_mode"] = r.identityMode
+		checks["allowed_git_emails"] = r.AllowedGitEmails
+		checks["tunnel_provider"] = r.Provider
+		if r.IdentityMode != "" {
+			checks["portal_identity_mode"] = r.IdentityMode
+			checks["portal_version"] = r.PortalVersion
 		}
 	}
-	if st := r.live; st != nil {
+	if st := r.Live; st != nil {
 		checks["hub_pid"] = st.PID
 		checks["hub_port"] = st.Port
 		checks["hub_mounts"] = len(st.Mounts)
@@ -124,8 +86,8 @@ func (r *doctorReport) printJSON(w io.Writer) error {
 			checks["tunnel_state"] = st.TunnelState
 		}
 	}
-	if r.failureErr == nil {
-		checks["recorded_failures"] = r.failureCount
+	if r.FailureErr == nil {
+		checks["recorded_failures"] = r.FailureCount
 	}
 	return writeCLIJSON(w, checks)
 }
@@ -133,64 +95,65 @@ func (r *doctorReport) printJSON(w io.Writer) error {
 func (r *doctorReport) printText(w io.Writer) {
 	fmt.Fprintf(w, "Local checks: %s (config and Git)\n", r.localStatus())
 	switch {
-	case errors.Is(r.hubErr, hub.ErrHubOffline):
+	case errors.Is(r.HubErr, hub.ErrHubOffline):
 		fmt.Fprintln(w, "Hub: offline")
-	case r.hubErr != nil:
-		fmt.Fprintf(w, "Hub: status query failed: %v\n", r.hubErr)
+	case r.HubErr != nil:
+		fmt.Fprintf(w, "Hub: status query failed: %v\n", r.HubErr)
 	default:
-		fmt.Fprintf(w, "Hub: running (PID %d, port %d, mounts: %d)\n", r.live.PID, r.live.Port, len(r.live.Mounts))
+		fmt.Fprintf(w, "Hub: running (PID %d, port %d, mounts: %d)\n", r.Live.PID, r.Live.Port, len(r.Live.Mounts))
 	}
-	fmt.Fprintf(w, "Profile: %s (source: %s)\n", r.profile, r.source)
-	fmt.Fprintf(w, "Config dir: %s\n", r.configDir)
+	fmt.Fprintf(w, "Profile: %s (source: %s)\n", r.Profile, r.Source)
+	fmt.Fprintf(w, "Config dir: %s\n", r.ConfigDir)
 	fmt.Fprintf(w, "Runtime: webjjonku %s (commit %s), %s, %s/%s\n", Version, Commit, runtime.Version(), runtime.GOOS, runtime.GOARCH)
-	if r.configErr != nil {
-		fmt.Fprintf(w, "Config: invalid: %v\n", r.configErr)
+	if r.ConfigErr != nil {
+		fmt.Fprintf(w, "Config: invalid: %v\n", r.ConfigErr)
 		fmt.Fprintln(w, "Configured tunnel: unknown (invalid config)")
 	} else {
-		fmt.Fprintf(w, "Config: valid (allowed Git emails: %d)\n", len(r.allowedGitEmails))
-		fmt.Fprintf(w, "Configured tunnel: %s\n", cmp.Or(r.provider, "off"))
-		if r.identityMode != "" {
-			fmt.Fprintf(w, "Portal identity mode: %s\n", strings.ReplaceAll(r.identityMode, "_", " "))
+		fmt.Fprintf(w, "Config: valid (allowed Git emails: %d)\n", len(r.AllowedGitEmails))
+		fmt.Fprintf(w, "Configured tunnel: %s\n", cmp.Or(r.Provider, "off"))
+		if r.IdentityMode != "" {
+			fmt.Fprintf(w, "Portal identity mode: %s\n", strings.ReplaceAll(r.IdentityMode, "_", " "))
+			fmt.Fprintf(w, "Portal program: %s\n", cmp.Or(r.PortalVersion, "not downloaded yet"))
 		}
 	}
-	if st := r.live; st != nil {
+	if st := r.Live; st != nil {
 		if st.TunnelProvider == config.TunnelProviderOff {
 			fmt.Fprintln(w, "Live tunnel: off")
 		} else {
 			fmt.Fprintf(w, "Live tunnel: %s (state: %s, relay connected: %t)\n", st.TunnelProvider, cmp.Or(st.TunnelState, "unknown"), st.RelayConnected)
 		}
 	}
-	fmt.Fprintln(w, "Git:", doctorToolStatus(r.gitErr))
-	fmt.Fprintln(w, "ripgrep (rg, optional):", doctorToolStatus(r.rgErr))
+	fmt.Fprintln(w, "Git:", doctorToolStatus(r.GitErr))
+	fmt.Fprintln(w, "ripgrep (rg, optional):", doctorToolStatus(r.RipgrepErr))
 	var missing []string
-	for name, found := range r.lsps {
+	for name, found := range r.LanguageServers {
 		if !found {
 			missing = append(missing, name)
 		}
 	}
-	fmt.Fprintf(w, "LSPs (optional): %d/%d found", len(r.lsps)-len(missing), len(r.lsps))
+	fmt.Fprintf(w, "LSPs (optional): %d/%d found", len(r.LanguageServers)-len(missing), len(r.LanguageServers))
 	if len(missing) != 0 {
 		slices.Sort(missing)
 		fmt.Fprint(w, "; missing: ", strings.Join(missing, ", "))
 	}
 	fmt.Fprintln(w)
-	if r.failureErr != nil {
-		fmt.Fprintf(w, "Recorded failures: unavailable: %v\n", r.failureErr)
+	if r.FailureErr != nil {
+		fmt.Fprintf(w, "Recorded failures: unavailable: %v\n", r.FailureErr)
 	} else {
-		fmt.Fprintf(w, "Recorded failures: %d (limit %d)\n", r.failureCount, failure.MaxListLimit)
+		fmt.Fprintf(w, "Recorded failures: %d (limit %d)\n", r.FailureCount, failure.MaxListLimit)
 	}
 	fmt.Fprintln(w, "Next:", r.nextStep())
 }
 
 func (r *doctorReport) nextStep() string {
 	switch {
-	case r.configErr != nil:
+	case r.ConfigErr != nil:
 		return "fix config.json in the config directory above, then run `webjjonku doctor` again."
-	case r.gitErr != nil:
+	case r.GitErr != nil:
 		return "install Git or add git to PATH, then run `webjjonku doctor` again."
-	case errors.Is(r.hubErr, hub.ErrHubOffline):
+	case errors.Is(r.HubErr, hub.ErrHubOffline):
 		return "run `webjjonku up` in a workspace to start the Hub."
-	case r.hubErr != nil:
+	case r.HubErr != nil:
 		return "run `webjjonku status` to retry the Hub query."
 	default:
 		return "run `webjjonku status` to inspect mounts and endpoints."

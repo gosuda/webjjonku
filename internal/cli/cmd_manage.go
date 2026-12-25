@@ -73,7 +73,7 @@ func printOfflineStatus(out *cliOutput, flags *cliFlags, profile, source, config
 		ConfigDir:     configDir,
 		Profile:       profile,
 		PublicBaseURL: pubBase,
-		AuthConfig:    statusAuthCfg(cfg.Auth, tunnelProvider),
+		AuthConfig:    hub.EffectiveAuth(cfg.Auth, tunnelProvider),
 		TrustProxy:    cfg.TrustProxy,
 	})
 	if authErr != nil {
@@ -111,18 +111,6 @@ func printOfflineStatus(out *cliOutput, flags *cliFlags, profile, source, config
 		fmt.Fprintf(out, "MCP URL:    %s\n", u)
 	}
 	return out.err
-}
-
-func statusAuthCfg(authCfg config.AuthConfig, tunnelProvider string) config.AuthConfig {
-	if tunnelProvider == config.TunnelProviderPortal {
-		// Portal mode uses Local TLS + OAuth 2.1 / Bearer (/mcp) only.
-		authCfg.MagicLinkEnabled = false
-		if !authCfg.OAuthEnabled && !authCfg.BearerEnabled {
-			authCfg.OAuthEnabled = true
-			authCfg.BearerEnabled = true
-		}
-	}
-	return authCfg
 }
 
 func newDownCmd(flags *cliFlags) *cobra.Command {

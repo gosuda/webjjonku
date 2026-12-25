@@ -1,0 +1,23 @@
+# Read by scripts/build-gui.sh.
+[app]
+name = "webjjonku-gui"
+id = "org.gosuda.webjjonku-gui"
+version = "0.0.0"
+icon = "../../internal/webserver/assets/icon.svg"
+
+[build]
+output = "../../build"
+
+[windows]
+description = "WebJjonku control panel"
+# --web prints its link, so the program needs the output of its terminal. The manifest
+# keeps Windows from opening a console window for a start from an icon.
+console = true
+manifest = "app.manifest"
+
+[linux]
+# No archive: it would not contain the license notices, which stand beside the program.
+formats = []
+description = "Control panel for WebJjonku"
+categories = ["Development"]
+license = "MIT"

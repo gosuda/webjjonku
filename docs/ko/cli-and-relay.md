@@ -28,6 +28,7 @@
 | `webjjonku config <subcmd>` | Hub 실행 여부와 관계없이 프로필 설정 조회 및 변경 |
 | `webjjonku doctor` | 로컬 의존성, 설정 유효성, 프로필 선택 결과, Hub 실행 상태 진단 |
 | `webjjonku failures [id]` | 해당 프로필의 최근 오류 목록 또는 ID로 지정한 오류의 상세 정보 조회 |
+| `webjjonku update` | 이 프로그램을 최신 공식 버전으로 교체. `--check`를 붙이면 최신 버전만 표시. [업데이트](#업데이트) 참고 |
 | `webjjonku license [module]` | 내장된 프로젝트, Go, 의존 모듈의 라이선스 출력. `--list`(`-l`)로 본문 없이 구성 요소만 나열. 별칭: `licenses` |
 | `webjjonku relay` | 여러 프로필을 지원하는 WebSocket+Yamux 릴레이 서버 실행 |
 
@@ -58,6 +59,33 @@
 - `--read-only`, `--no-shell`, `--no-push`: 각각 쓰기 도구, 셸 실행, Git 푸시를 제한합니다. `--read-only`만으로는 셸 실행을 막지 않습니다.
 - `--no-secret-shield`: 도구 출력에서 민감한 값을 가리는 기능을 끕니다. 도구의 권한을 제한하는 옵션은 아닙니다.
 - `--keep-hub`: 연결된 터미널이 모두 종료되어도 백그라운드 Hub를 유지합니다. `serve`는 이 옵션 없이도 계속 실행됩니다.
+
+### Portal 프로그램
+
+`--tunnel portal`을 쓰면 Hub는 공식 [Portal 프로그램](https://github.com/gosuda/portal-tunnel)으로 연결합니다. 이 프로그램은 `webjjonku`에 들어 있지 않습니다. Hub는 시작할 때 GitHub의 공식 릴리스 가운데 하나를 고릅니다. 이 컴퓨터에 그 버전이 없으면 내려받고(약 35MB), 공개된 SHA-256 체크섬과 일치할 때만 실행합니다. v2.8.0과 v2.9.0은 WebJjonku를 시험한 파일의 체크섬과도 같아야 합니다. `PATH`에 체크섬이 같은 공식 `portal`이 있으면 내려받지 않고 복사합니다.
+
+- **위치:** 사용자 계정의 캐시 디렉터리(Windows `%LocalAppData%`, Linux `~/.cache`, macOS `~/Library/Caches`) 아래 `webjjonku/portal/<시스템>/<버전>`입니다. 모든 프로필이 함께 쓰며, 버전은 `webjjonku doctor`로 확인합니다.
+- **서버를 직접 지정했을 때의 버전** (`--tunnel portal=<url>` 또는 `config tunnel portal <url>`): 그 서버가 쓰는 버전을 따라갑니다(v2.8.0부터). 연결할 때마다 서버에 물어보므로 서버가 업데이트되면 함께 바뀝니다. 이 Hub가 쓸 수 없는 버전이거나 공식 릴리스가 없는 버전이면 다음 규칙을 따릅니다.
+- **공개 서버를 쓸 때의 버전:** 메이저 버전 2의 최신 릴리스를 씁니다. 메이저 버전이 바뀌면 새 `webjjonku`가 필요합니다. 실행 중인 Hub는 다시 연결해야 할 때 하루에 한 번까지 새 버전을 확인합니다(확인에 실패한 뒤에는 한 시간에 한 번까지). 바로 업데이트하려면 Hub를 다시 시작하세요.
+- **이전 버전:** 30일 동안 어느 프로필도 쓰지 않은 버전은 다음에 새 버전을 내려받을 때 지웁니다.
+- **GitHub에 연결할 수 없거나 느릴 때:** 이 컴퓨터에 있는 버전을 씁니다. 업데이트를 내려받는 데 2분이 넘게 걸려도 마찬가지입니다. 있는 버전이 없으면 계속 다시 시도하며, 이유는 `webjjonku failures`에 나옵니다.
+- **주소:** 공개 주소에는 Portal 서버 이름이 들어 있습니다. 그래서 그 서버가 응답하지 않아도 실행 중인 Hub는 주소를 지키며 기다립니다. 서버를 직접 지정하지 않았다면, Hub를 다시 시작할 때처럼 연결을 처음부터 다시 열 때 다른 공개 서버로 옮겨 갈 수 있고, 그러면 주소가 바뀝니다. 주소를 지키려면 서버를 직접 지정하세요.
+- **지원 시스템:** Windows, macOS, Linux의 amd64와 arm64입니다.
+- **암호화:** 인증서와 키는 이 컴퓨터에만 있으므로 Portal 서버는 통신 내용을 읽을 수 없습니다. 서버가 이 방식(Local TLS)을 지원해야 합니다.
+- **서버 운영자의 승인:** 인증서는 서버가 발급하며, Portal 서버는 운영자가 승인한 서비스에만 발급합니다. 공개 서버도 마찬가지이고, 아예 발급하지 않는 서버도 많습니다. 승인되기 전에는 `webjjonku status`에 `pending_approval`로 나오고, 승인되면 한 시간 안에 Hub가 스스로 연결합니다. 바로 연결하려면 Hub를 다시 시작하세요. Portal 서버를 직접 운영한다면 서버에 `TENANT_CERTIFICATES=true`를 설정하고 서비스를 승인하세요.
+- **인증서 모니터링:** 이제 Portal 프로그램이 직접 합니다. 이전 버전에서 쓰던 `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` 변수는 효과가 없습니다.
+
+### 업데이트
+
+`webjjonku update`는 이 프로그램을 최신 [공식 릴리스](https://github.com/gosuda/webjjonku/releases)로 바꿉니다. `webjjonku update --check`는 최신 버전만 알려 줍니다. CLI가 스스로 업데이트를 확인하는 일은 없습니다. 관리 프로그램은 확인하며, 자세한 내용은 [관리 프로그램 업데이트](gui.md#업데이트)에 있습니다.
+
+- **바꾸기 전 확인:** 내려받은 파일을 릴리스의 SHA-256 체크섬과 비교하고, 새 프로그램을 한 번 실행해 봅니다. 하나라도 실패하면 이전 프로그램을 그대로 둡니다. 체크섬은 GitHub에서 HTTPS로 받습니다. 파일이 어떻게 만들어졌는지까지 확인하려면 압축 파일을 직접 내려받아 릴리스 노트에 있는 `gh attestation verify` 명령을 실행하세요.
+- **실행 중인 Hub:** Hub는 끝날 때까지 이전 버전으로 실행됩니다. 더 오래된 Hub가 실행 중인 프로필을 명령이 알려 줍니다. `webjjonku down --profile <이름>`을 실행한 뒤 해당 폴더에서 같은 옵션으로 `webjjonku up`을 다시 실행하세요.
+- **권한:** 프로그램이 있는 폴더를 바꿀 권한이 없으면 명령이 알려 줍니다. `sudo`로 다시 실행하거나, Windows에서는 관리자 권한으로 연 터미널에서 실행하세요. `sudo`로 실행하면 내 Hub가 보이지 않을 수 있습니다. 그때는 안내에 따라 `sudo` 없이 `webjjonku update --check`를 실행하면 목록이 나옵니다.
+- **업데이트가 도중에 멈추면:** 남은 파일은 다음에 `webjjonku up`이나 `webjjonku update`를 실행할 때 지웁니다. Windows에서는 이전 프로그램의 이름이 잠깐 `webjjonku.exe.<숫자>.old`로 바뀝니다. 정전 뒤에 `webjjonku.exe`가 없으면 이 파일의 이름을 되돌리세요.
+- **직접 빌드한 프로그램:** 버전 번호가 없는 빌드는 릴리스가 더 새것인지 알 수 없으므로 아무것도 설치하지 않습니다.
+- **스크립트:** `--json`을 붙이면 `current`, `latest`, `updateAvailable`, `updated`, `path`, `restart`(더 오래된 Hub가 실행 중인 프로필, 알 수 없으면 `null`)를 출력합니다.
+- **v0.8.2까지의 버전**에는 이 명령이 없습니다. 릴리스 페이지에서 새 버전을 한 번 직접 설치하세요.
 
 ### `webjjonku config` 서브커맨드
 
@@ -126,7 +154,6 @@ Hub 실행 중 `config tunnel`이나 `config relay`로 설정을 바꿨다면 �
 | `WEBJJONKU_PROFILE` | `--profile`을 생략할 때 사용할 프로필 이름. 둘 다 없으면 가장 가까운 `.webjjonku-profile`을 찾고, 파일도 없으면 `default` 사용 |
 | `WEBJJONKU_KEY` | Hub 시작 시 `auth.staticKey`가 비어 있을 때 사용할 고정 키(24바이트 이상) |
 | `WEBJJONKU_RELAY_TOKEN` | Hub 시작 시 `relay.token`이 비어 있을 때 사용할 토큰. 릴레이 서버에는 이 변수나 `--token`으로 토큰을 반드시 지정해야 함 |
-| `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` | Portal 인증서 투명성(CT) 모니터링에 쓰는 CertSpotter API 토큰(선택 사항) |
 | `WEBJJONKU_RELAY_BASE_PATH` | 릴레이 서버의 `--base-path`를 생략할 때 사용할 경로(기본값: 접두사 없음) |
 | `PORT` | 릴레이 서버의 `--listen`을 생략할 때 사용할 포트(기본값 `8080`). Hub 포트에는 영향 없음 |
 

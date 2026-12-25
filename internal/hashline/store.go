@@ -40,6 +40,11 @@ type ApplyOptions struct {
 	// Unmask, when non-nil, restores secret placeholders in PUT payload lines
 	// strictly at the edit boundary (never on paths or directive headers).
 	Unmask func(string) (string, error)
+	// Prepare, when non-nil, runs before the first write, and an error ends the edit. It gets
+	// the canonical paths of the files that change. An edit that does not work or changes
+	// nothing does not call it. If another file has to change afterwards, it runs again for
+	// that one. Other edits do not wait for it, so it can take long.
+	Prepare func(paths []string) error
 }
 
 // FileIO abstracts filesystem operations for EditStore.Apply so callers can

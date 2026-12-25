@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+
+	"gosuda.org/webjjonku/internal/sharedfile"
 )
 
 const (
@@ -172,7 +174,7 @@ func (h *Handle) Release() error {
 	}
 	h.released = true
 
-	removeErr := os.Remove(h.lockPath)
+	removeErr := sharedfile.Remove(h.lockPath)
 	if errors.Is(removeErr, os.ErrNotExist) {
 		removeErr = nil
 	}
@@ -205,7 +207,7 @@ func ReadLive(configDir string) (*InstanceInfo, bool, error) {
 	}
 
 	lockPath := filepath.Join(configDir, LockFileName)
-	data, err := os.ReadFile(lockPath)
+	data, err := sharedfile.Read(lockPath)
 	if err != nil {
 		return nil, true, fmt.Errorf("read live lockfile %s: %w", lockPath, err)
 	}
@@ -285,7 +287,7 @@ func writeLockAtomic(configDir, target string, info InstanceInfo) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp lockfile: %w", err)
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := sharedfile.Replace(tmpPath, target); err != nil {
 		return fmt.Errorf("rename lockfile: %w", err)
 	}
 	cleanup = false

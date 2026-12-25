@@ -134,7 +134,7 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := initWorkspaceManagers(p, ctx); err != nil {
+	if err := initWorkspaceManagers(p); err != nil {
 		return nil, err
 	}
 	if err := initSingletonManagers(p); err != nil {
@@ -145,6 +145,7 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		_ = r.Close()
 		return nil, fmt.Errorf("build initial MCP server: %w", err)
 	}
+	r.openProject(ctx, p.activeRoot)
 	return r, nil
 }
 
@@ -212,7 +213,7 @@ func runtimeDefaults(opts RuntimeOptions) (string, zerolog.Logger, func() time.T
 	return version, logger, nowFn
 }
 
-func initWorkspaceManagers(p *runtimeInit, ctx context.Context) error {
+func initWorkspaceManagers(p *runtimeInit) error {
 	p.guard = loopguard.NewGuard()
 	p.sessions = NewSessionStore(p.configDir, p.guard, p.now)
 	p.sessions.logger = p.logger
@@ -258,9 +259,6 @@ func initWorkspaceManagers(p *runtimeInit, ctx context.Context) error {
 	}
 	p.execMgr = execmgr.New(execOpts...)
 	p.checkpoints = gitops.NewCheckpointManager(p.artifactStore)
-	if p.activeRoot != "" {
-		_ = p.checkpoints.EnsureProjectOpen(ctx, p.activeRoot)
-	}
 	return nil
 }
 
@@ -416,19 +414,37 @@ func (r *Runtime) Config() *config.Config {
 	return cloneConfig(r.cfg)
 }
 
+// UpdateConfig changes the running config and saves all of it.
 func (r *Runtime) UpdateConfig(mutate func(*config.Config) error) (*config.Config, error) {
+	return r.updateConfig(mutate, false)
+}
+
+// UpdateSaved makes the same change to the running config and to config.json, each on
+// its own, so that the options of one run do not become permanent.
+func (r *Runtime) UpdateSaved(mutate func(*config.Config) error) (*config.Config, error) {
+	return r.updateConfig(mutate, true)
+}
+
+func (r *Runtime) updateConfig(mutate func(*config.Config) error, keepFile bool) (*config.Config, error) {
 	r.mu.Lock()
 	next := cloneConfig(r.cfg)
-	if err := mutate(next); err != nil {
-		r.mu.Unlock()
-		return nil, err
-	}
-	if err := next.Validate(); err != nil {
+	if err := changeConfig(next, mutate); err != nil {
 		r.mu.Unlock()
 		return nil, err
 	}
 	if r.configDir != "" {
-		if err := config.SaveAtomic(r.configDir, next); err != nil {
+		saved := next
+		if keepFile {
+			var err error
+			if saved, err = config.Load(r.configDir); err == nil {
+				err = changeConfig(saved, mutate)
+			}
+			if err != nil {
+				r.mu.Unlock()
+				return nil, err
+			}
+		}
+		if err := config.SaveAtomic(r.configDir, saved); err != nil {
 			r.mu.Unlock()
 			return nil, fmt.Errorf("save config atomically: %w", err)
 		}
@@ -448,6 +464,13 @@ func (r *Runtime) UpdateConfig(mutate func(*config.Config) error) (*config.Confi
 	}
 
 	return resultCopy, nil
+}
+
+func changeConfig(cfg *config.Config, mutate func(*config.Config) error) error {
+	if err := mutate(cfg); err != nil {
+		return err
+	}
+	return cfg.Validate()
 }
 
 func (r *Runtime) SetForceReadOnlyAnnotations(enabled bool) error {
@@ -573,10 +596,27 @@ func (r *Runtime) AttachMount(ctx context.Context, mount workspace.Mount) (works
 
 func (r *Runtime) DetachMount(ctx context.Context, id string) error {
 	change, err := r.workspace.DetachMountWithChange(id)
+	r.checkpoints.CloseProjects(func(dir string) bool {
+		_, err := r.workspace.ResolvePath(dir)
+		return err == nil
+	})
+	r.moveArtifacts()
 	if change.Before != change.After {
 		r.OnWorkspaceSwitch(ctx, change.After)
 	}
 	return err
+}
+
+// moveArtifacts keeps new long outputs, which come from all projects, out of a folder that
+// closed.
+func (r *Runtime) moveArtifacts() {
+	root := r.artifactStore.Root()
+	if root == r.configDir {
+		return
+	}
+	if _, err := r.workspace.ResolvePath(root); err != nil {
+		r.artifactStore.MoveTo(r.configDir)
+	}
 }
 
 // OnWorkspaceSwitch updates per-root stores (search, skills, checkpoints)
@@ -605,13 +645,20 @@ func (r *Runtime) OnWorkspaceSwitch(ctx context.Context, newRoot string) {
 	})
 	r.mu.Unlock()
 
-	if newRoot != "" {
-		if err := r.checkpoints.EnsureProjectOpen(ctx, newRoot); err != nil && ctx.Err() == nil {
-			r.logger.Debug().Err(err).Msg("workspace checkpoint unavailable")
-		}
-	}
+	r.openProject(ctx, newRoot)
 	if r.workspace.ActiveRoot() == newRoot {
 		r.emitSSE("workspace", map[string]any{"root": newRoot})
+	}
+}
+
+// openProject starts the first snapshot of a project. A tool that changes files waits
+// for it.
+func (r *Runtime) openProject(ctx context.Context, root string) {
+	if root == "" {
+		return
+	}
+	if err := r.checkpoints.StartProjectOpen(ctx, root); err != nil {
+		r.logger.Debug().Err(err).Msg("workspace checkpoint unavailable")
 	}
 }
 

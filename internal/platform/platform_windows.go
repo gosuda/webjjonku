@@ -100,6 +100,12 @@ type ProcessGroup struct {
 
 // ConfigureProcessGroup hides console windows for background child commands on Windows.
 func ConfigureProcessGroup(cmd *exec.Cmd) {
+	HideConsole(cmd)
+}
+
+// HideConsole keeps Windows from opening a console window for a console program whose
+// parent has no console, such as the Hub. Other systems have no such window.
+func HideConsole(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
 	}
@@ -107,6 +113,61 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
+}
+
+// CancelChildren stops the child processes of cmd too when the context of cmd ends. Only
+// Windows needs it: there, git.exe is often only a starter of the real git.exe.
+func CancelChildren(cmd *exec.Cmd) {
+	cmd.Cancel = func() error {
+		return cmd.Process.WithHandle(func(h uintptr) { killTree(windows.Handle(h)) })
+	}
+}
+
+// killTree ends a process and then its children. It waits for each end, because a process
+// that still runs could start one more child.
+func killTree(proc windows.Handle) {
+	_ = windows.TerminateProcess(proc, 1)
+	_, _ = windows.WaitForSingleObject(proc, 2000)
+	pid, err := windows.GetProcessId(proc)
+	if err != nil {
+		return
+	}
+	for _, id := range childrenOf(pid) {
+		child, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, id)
+		if err != nil {
+			continue
+		}
+		// Windows uses the number of an ended process again, so an older process has
+		// another parent.
+		if startOf(child) >= startOf(proc) {
+			killTree(child)
+		}
+		_ = windows.CloseHandle(child)
+	}
+}
+
+func childrenOf(pid uint32) []uint32 {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = windows.CloseHandle(snapshot) }()
+	var children []uint32
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ParentProcessID == pid && entry.ProcessID != pid {
+			children = append(children, entry.ProcessID)
+		}
+	}
+	return children
+}
+
+func startOf(proc windows.Handle) int64 {
+	var start, exit, kernel, user windows.Filetime
+	if windows.GetProcessTimes(proc, &start, &exit, &kernel, &user) != nil {
+		return 0
+	}
+	return start.Nanoseconds()
 }
 
 // StartProcessGroup starts cmd with CREATE_NO_WINDOW and binds it to a Windows Job Object

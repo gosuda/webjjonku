@@ -30,6 +30,13 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
+// HideConsole does nothing, because only Windows opens a console window by itself.
+func HideConsole(*exec.Cmd) {}
+
+// CancelChildren stops the child processes of cmd too when the context of cmd ends. Only
+// Windows needs it: there, git.exe is often only a starter of the real git.exe.
+func CancelChildren(*exec.Cmd) {}
+
 // StartProcessGroup configures and starts cmd in an isolated Unix process group.
 func StartProcessGroup(cmd *exec.Cmd) (*ProcessGroup, error) {
 	if cmd == nil {

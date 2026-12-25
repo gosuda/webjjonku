@@ -1,0 +1,6 @@
+:root { color-scheme: dark; background: #070A10; color: #E9F0F8; } /* as the panel */
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body { font: 16px/1.6 system-ui, sans-serif; }
+canvas { display: block; }
+#message { position: fixed; inset: 0; margin: auto; height: fit-content; max-width: 32em; padding: 1em; text-align: center; }
+body:has(canvas) #message { display: none; }

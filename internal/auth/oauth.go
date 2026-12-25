@@ -656,7 +656,8 @@ func (e *Engine) validateRedirectURILocked(raw string) error {
 	}
 }
 
-func (e *Engine) evictIdleClientLocked(now time.Time) bool {
+// signedInLocked returns the clients that have a token which works.
+func (e *Engine) signedInLocked(now time.Time) map[string]struct{} {
 	activeClients := make(map[string]struct{})
 	for _, a := range e.state.AccessTokens {
 		if !a.Revoked && now.Before(a.ExpiresAt) {
@@ -668,6 +669,11 @@ func (e *Engine) evictIdleClientLocked(now time.Time) bool {
 			activeClients[r.ClientID] = struct{}{}
 		}
 	}
+	return activeClients
+}
+
+func (e *Engine) evictIdleClientLocked(now time.Time) bool {
+	activeClients := e.signedInLocked(now)
 	var victimID string
 	var oldest time.Time
 	for id, cl := range e.state.Clients {

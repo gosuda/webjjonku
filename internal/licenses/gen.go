@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"os"
@@ -45,14 +47,21 @@ var releaseTargets = []targetPlatform{
 	{"windows", "arm64"},
 }
 
+// The control panel is a module of its own. It has only a notice file, and it also runs in a browser.
 func main() {
-	if err := run(); err != nil {
+	module := flag.String("module", ".", "directory of the module, from the repository root")
+	program := flag.String("package", "./cmd/webjjonku", "main package in the module")
+	flag.Parse()
+	if *module != "." {
+		releaseTargets = append(releaseTargets, targetPlatform{"js", "wasm"})
+	}
+	if err := run(*module, *program); err != nil {
 		fmt.Fprintf(os.Stderr, "gen-licenses: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(module, program string) error {
 	repoRoot, err := findRepoRoot()
 	if err != nil {
 		return err
@@ -101,6 +110,7 @@ func run() error {
 
 	// Ensure bundle.json exists so `go list -deps ./cmd/webjjonku` passes //go:embed validation on a fresh bootstrap.
 	bundlePath := filepath.Join(repoRoot, "internal", "licenses", "bundle.json")
+	moduleRoot := filepath.Join(repoRoot, filepath.FromSlash(module))
 	if _, err := os.Stat(bundlePath); os.IsNotExist(err) {
 		if err := os.WriteFile(bundlePath, []byte("{}\n"), 0o644); err != nil {
 			return fmt.Errorf("bootstrap %s: %w", bundlePath, err)
@@ -108,11 +118,24 @@ func run() error {
 	}
 
 	// 4. All transitive Go module dependencies across all release OS/Arch targets.
-	modEntries, err := collectModuleEntries(repoRoot)
+	modEntries, err := collectModuleEntries(moduleRoot, program)
 	if err != nil {
 		return err
 	}
 	entries = append(entries, modEntries...)
+
+	// 5. The fonts in the control panel.
+	fonts, err := readNormalizedFile(filepath.Join(moduleRoot, "internal", "plex", "LICENSE.txt"))
+	switch {
+	case err == nil:
+		entries = append(entries, licenseEntry{
+			Module: "IBM Plex Sans KR and IBM Plex Mono",
+			Kind:   "fonts",
+			Files:  []licenseFile{{Path: "LICENSE.txt", Content: fonts}},
+		})
+	case !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("read the license of the fonts: %w", err)
+	}
 
 	bundle := licenseBundle{
 		GoVersion: goVersion,
@@ -125,11 +148,13 @@ func run() error {
 	}
 	jsonBytes = append(jsonBytes, '\n')
 
-	if err := os.WriteFile(bundlePath, jsonBytes, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", bundlePath, err)
+	if module == "." {
+		if err := os.WriteFile(bundlePath, jsonBytes, 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", bundlePath, err)
+		}
 	}
 
-	noticePath := filepath.Join(repoRoot, "THIRD_PARTY_LICENSES.txt")
+	noticePath := filepath.Join(moduleRoot, "THIRD_PARTY_LICENSES.txt")
 	if err := os.WriteFile(noticePath, []byte(renderText(bundle)), 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", noticePath, err)
 	}
@@ -138,8 +163,7 @@ func run() error {
 	for _, e := range entries {
 		totalFiles += len(e.Files)
 	}
-	fmt.Printf("Generated %s and %s (%d components, %d license files, %s)\n",
-		bundlePath, noticePath, len(entries), totalFiles, goVersion)
+	fmt.Printf("Generated %s (%d components, %d license files, %s)\n", noticePath, len(entries), totalFiles, goVersion)
 	return nil
 }
 
@@ -281,16 +305,16 @@ type modInfo struct {
 	dir     string
 }
 
-func collectModuleEntries(repoRoot string) ([]licenseEntry, error) {
+func collectModuleEntries(moduleRoot, program string) ([]licenseEntry, error) {
 	seen := make(map[string]modInfo)
 
 	for _, target := range releaseTargets {
 		cmd := exec.Command(
 			"go", "list", "-deps",
 			"-f", "{{if .Module}}{{if not .Module.Main}}{{.Module.Path}}\t{{.Module.Version}}\t{{.Module.Dir}}{{end}}{{end}}",
-			"./cmd/webjjonku",
+			program,
 		)
-		cmd.Dir = repoRoot
+		cmd.Dir = moduleRoot
 		cmd.Env = append(os.Environ(),
 			"CGO_ENABLED=0",
 			"GOOS="+target.goos,
@@ -310,6 +334,9 @@ func collectModuleEntries(repoRoot string) ([]licenseEntry, error) {
 				return nil, fmt.Errorf("unexpected go list line: %q", line)
 			}
 			m := modInfo{path: parts[0], version: parts[1], dir: parts[2]}
+			if m.path == "gosuda.org/webjjonku" {
+				continue // the project license is the first entry
+			}
 			if m.dir == "" {
 				return nil, fmt.Errorf("module %s@%s has empty dir (run go mod download first)", m.path, m.version)
 			}
