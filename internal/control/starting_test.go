@@ -5,13 +5,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
 	"gosuda.org/webjjonku/internal/auth"
 	"gosuda.org/webjjonku/internal/config"
-	api "gosuda.org/webjjonku/internal/controlapi"
 	"gosuda.org/webjjonku/internal/hub"
 	"gosuda.org/webjjonku/internal/lock"
 )
@@ -133,12 +131,9 @@ func TestAHubThatStartsDuringAChangeOfTheKeysGetsItToo(t *testing.T) {
 // state every second, and it shows the folders of every profile.
 func TestAFolderThatDoesNotAnswerDelaysNoState(t *testing.T) {
 	s, dir, _ := serviceIn(t)
-	far := filepath.Join(t.TempDir(), "far")
+	near, far := t.TempDir(), filepath.Join(t.TempDir(), "far")
 	cfg := config.Default()
-	for range 10 {
-		cfg.Roots = append(cfg.Roots, t.TempDir())
-	}
-	cfg.Roots = append(cfg.Roots, far) // the time for the others ends just before the one for this
+	cfg.Roots = []string{near, far}
 	if err := config.SaveAtomic(dir, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -159,19 +154,15 @@ func TestAFolderThatDoesNotAnswerDelaysNoState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if took := time.Since(begin); took > 2*lookTime+time.Second {
+		if took := time.Since(begin); took > firstTime+time.Second {
 			t.Fatalf("the state took %s", took)
 		}
-		for _, folders := range [][]api.Folder{st.Folders, st.Profiles[0].Folders} {
-			var missing []string
-			for _, f := range folders {
-				if f.Missing {
-					missing = append(missing, f.Path)
-				}
-			}
-			if want := []string{far}; !slices.Equal(missing, want) {
-				t.Fatalf("missing = %q, want only %q", missing, want)
-			}
+		missing := map[string]bool{}
+		for _, f := range st.Folders {
+			missing[f.Path] = f.Missing
+		}
+		if missing[near] || !missing[far] {
+			t.Fatalf("missing = %v", missing)
 		}
 	}
 	var far1 int
@@ -182,6 +173,53 @@ func TestAFolderThatDoesNotAnswerDelaysNoState(t *testing.T) {
 	}
 	if far1 != 1 {
 		t.Errorf("%d looks wait for the folder, want 1", far1)
+	}
+}
+
+// The time for all folders can be over because of one of them.
+func TestALateQuestionStillGetsTheAnswerOfAFolder(t *testing.T) {
+	t.Parallel()
+	l := &look{until: time.Now().Add(-time.Hour), done: make(chan struct{}), now: answer{"/shop", true, time.Now()}}
+	close(l.done)
+	for range 50 {
+		if target, exists := l.result("/link"); target != "/shop" || !exists {
+			t.Fatalf("target %q, exists %v", target, exists)
+		}
+	}
+}
+
+// On a busy computer each folder can need more time. It is not gone then.
+func TestAFolderThatAnsweredAMomentAgoIsNotMissing(t *testing.T) {
+	s, dir, _ := serviceIn(t)
+	folder := t.TempDir()
+	cfg := config.Default()
+	cfg.Roots = []string{folder}
+	if err := config.SaveAtomic(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	missing := func() bool {
+		t.Helper()
+		st, err := s.State(t.Context(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Folders[0].Missing
+	}
+	<-s.look(folder).done
+	answer := make(chan struct{})
+	real := stat
+	stat = func(path string) (os.FileInfo, error) {
+		<-answer
+		return real(path)
+	}
+	t.Cleanup(func() { stat = real })
+	t.Cleanup(func() { close(answer) })
+	if missing() {
+		t.Error("a folder that is slow now counts as missing")
+	}
+	s.looks[folder].last.at = time.Now().Add(-2 * answerAge)
+	if !missing() {
+		t.Error("a folder without an answer for a long time counts as there")
 	}
 }
 

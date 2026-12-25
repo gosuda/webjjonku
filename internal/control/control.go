@@ -53,11 +53,12 @@ type Service struct {
 
 	mu       sync.Mutex // guards the maps and the update below
 	profiles map[string]*profile
-	emails   map[string]email // by folder
-	looks    map[string]*look // by folder, the ones without an answer
-	update   api.Update       // what is known about a newer version of this program
-	lookups  sync.WaitGroup   // the running questions for emails
-	closing  context.Context  // ends them
+	emails   map[string]email  // by folder
+	looks    map[string]*look  // by folder, the ones without an answer
+	answers  map[string]answer // by folder, the last ones
+	update   api.Update        // what is known about a newer version of this program
+	lookups  sync.WaitGroup    // the running questions for emails
+	closing  context.Context   // ends them
 	close    context.CancelFunc
 
 	panel    sync.Mutex // guards the file with the choices of the control panel
@@ -105,7 +106,7 @@ func New(opts Options) *Service {
 	if opts.Environ == nil {
 		opts.Environ = os.Environ
 	}
-	s := &Service{opts: opts, profiles: map[string]*profile{}, emails: map[string]email{}, looks: map[string]*look{}}
+	s := &Service{opts: opts, profiles: map[string]*profile{}, emails: map[string]email{}, looks: map[string]*look{}, answers: map[string]answer{}}
 	s.closing, s.close = context.WithCancel(context.Background())
 	return s
 }

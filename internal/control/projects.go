@@ -79,19 +79,27 @@ func (s *Service) summary(ctx context.Context, p *profile) api.Profile {
 
 const (
 	summaryTime = 2 * time.Second        // how long the state waits for the Hub of any profile
-	lookTime    = 500 * time.Millisecond // and for a folder
+	firstTime   = 2 * time.Second        // for the first answer about a folder
+	lookTime    = 500 * time.Millisecond // for each later one
+	answerAge   = time.Minute            // how long the last answer counts if the next one is late
 )
 
 var stat = os.Stat // tests change it
 
-// look is what a folder is now. A folder on a network drive that is away answers after a long
-// time or never, so nothing waits for it longer than lookTime.
-type look struct {
-	began time.Time
-	done  chan struct{}
-	// The fields below have their values when done is closed.
+// answer is what a folder was at a time.
+type answer struct {
 	target string // see settings.Target
 	exists bool
+	at     time.Time
+}
+
+// look asks what a folder is now. A folder on a network drive that is away answers after a
+// long time or never, so nothing waits for it for long.
+type look struct {
+	until time.Time // the end of the wait
+	last  answer    // the one before
+	done  chan struct{}
+	now   answer // after done is closed
 }
 
 // look starts to look at a folder, or joins a look that still waits for its answer.
@@ -101,13 +109,19 @@ func (s *Service) look(folder string) *look {
 	if l := s.looks[folder]; l != nil {
 		return l
 	}
-	l := &look{began: time.Now(), done: make(chan struct{})}
+	last, known := s.answers[folder]
+	wait := firstTime
+	if known {
+		wait = lookTime
+	}
+	l := &look{until: time.Now().Add(wait), last: last, done: make(chan struct{})}
 	s.looks[folder] = l
 	go func() {
 		info, err := stat(folder)
-		l.exists = err == nil && info.IsDir() && filepath.IsAbs(folder)
-		l.target = settings.Target(folder)
+		exists := err == nil && info.IsDir() && filepath.IsAbs(folder)
+		l.now = answer{settings.Target(folder), exists, time.Now()}
 		s.mu.Lock()
+		s.answers[folder] = l.now
 		delete(s.looks, folder)
 		s.mu.Unlock()
 		close(l.done)
@@ -115,18 +129,22 @@ func (s *Service) look(folder string) *look {
 	return l
 }
 
-// result returns the folder itself as the target if there is no answer in time.
+// result waits for the answer. On a busy computer each folder can be late, so the last answer
+// still counts then. Without one, the target is the folder itself.
 func (l *look) result(folder string) (target string, exists bool) {
 	select {
 	case <-l.done:
-	case <-time.After(time.Until(l.began.Add(lookTime))):
-		select { // the time can be over because of another folder, and this one has answered
-		case <-l.done:
-		default:
-			return folder, false
-		}
+	case <-time.After(time.Until(l.until)):
 	}
-	return l.target, l.exists
+	select { // both can be true: the time can be over because of another folder
+	case <-l.done:
+		return l.now.target, l.now.exists
+	default:
+	}
+	if time.Since(l.last.at) < answerAge {
+		return l.last.target, l.last.exists
+	}
+	return folder, false
 }
 
 // folders lists what is open in a running Hub, and then the saved folders that are not.
