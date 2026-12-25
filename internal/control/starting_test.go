@@ -227,6 +227,18 @@ func TestAFolderThatAnsweredAMomentAgoIsNotMissing(t *testing.T) {
 	}
 }
 
+// Nobody asked for a while. The folder gets the time of a first answer then.
+func TestAnOldAnswerDoesNotShortenTheWait(t *testing.T) {
+	s, _, _ := serviceIn(t)
+	folder := t.TempDir()
+	<-s.look(folder).done
+	s.answers[folder] = answer{folder, true, time.Now().Add(-2 * answerAge)}
+	delay(t, s, func(string) bool { time.Sleep(lookTime + 300*time.Millisecond); return false })
+	if _, exists := s.look(folder).result(folder); !exists {
+		t.Error("a folder that is there counts as missing")
+	}
+}
+
 // A person can choose a folder from the list, or type its path with spaces around it.
 func TestTheListOpensAFolderWithASpaceAtTheEnd(t *testing.T) {
 	t.Parallel()

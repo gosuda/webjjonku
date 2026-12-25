@@ -79,8 +79,8 @@ func (s *Service) summary(ctx context.Context, p *profile) api.Profile {
 
 const (
 	summaryTime = 2 * time.Second        // how long the state waits for the Hub of any profile
-	firstTime   = 2 * time.Second        // for the first answer about a folder
-	lookTime    = 500 * time.Millisecond // for each later one
+	firstTime   = 2 * time.Second        // for an answer about a folder without an earlier one
+	lookTime    = 500 * time.Millisecond // for an answer if an earlier one still counts
 	answerAge   = time.Minute            // how long the last answer counts if the next one is late
 )
 
@@ -92,6 +92,8 @@ type answer struct {
 	exists bool
 	at     time.Time
 }
+
+func (a answer) counts() bool { return time.Since(a.at) < answerAge }
 
 // look asks what a folder is now. A folder on a network drive that is away answers after a
 // long time or never, so nothing waits for it for long.
@@ -109,9 +111,8 @@ func (s *Service) look(folder string) *look {
 	if l := s.looks[folder]; l != nil {
 		return l
 	}
-	last, known := s.answers[folder]
-	wait := firstTime
-	if known {
+	last, wait := s.answers[folder], firstTime
+	if last.counts() {
 		wait = lookTime
 	}
 	l := &look{until: time.Now().Add(wait), last: last, done: make(chan struct{})}
@@ -141,7 +142,7 @@ func (l *look) result(folder string) (target string, exists bool) {
 		return l.now.target, l.now.exists
 	default:
 	}
-	if time.Since(l.last.at) < answerAge {
+	if l.last.counts() {
 		return l.last.target, l.last.exists
 	}
 	return folder, false
