@@ -72,12 +72,18 @@ func (f *confinedFileIO) recordPreMutation(resolved workspace.ResolvedPath) erro
 // prepare gets the snapshots for all files of an edit. A call that waited for one starts
 // again, so it must not have written anything before.
 func (f *confinedFileIO) prepare(paths []string) error {
-	for _, path := range paths {
-		resolved, err := f.manager.ResolvePathFor(f.chatID, path)
-		if err != nil {
+	files := make([]workspace.ResolvedPath, len(paths))
+	for i, path := range paths {
+		var err error
+		if files[i], err = f.manager.ResolvePathFor(f.chatID, path); err != nil {
 			return err
 		}
-		if err := f.recordPreMutation(resolved); err != nil {
+		if err := f.manager.CheckWriteAllowed(files[i].RelPath, f.allowShell); err != nil {
+			return err
+		}
+	}
+	for _, file := range files {
+		if err := f.recordPreMutation(file); err != nil {
 			return err
 		}
 	}

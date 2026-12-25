@@ -188,7 +188,7 @@ func TestALargeRepositoryDoesNotDelayAnAttach(t *testing.T) {
 
 // largeSecondFolder returns a runtime whose main folder has no repository. The first
 // change in the other folder starts the first snapshot of its repository.
-func largeSecondFolder(t *testing.T) (rt *Runtime, repo string, git slow) {
+func largeSecondFolder(t *testing.T, change ...func(*config.Config)) (rt *Runtime, repo string, git slow) {
 	t.Helper()
 	repo = largeRepository(t)
 	git = slowGit(t)
@@ -198,6 +198,9 @@ func largeSecondFolder(t *testing.T) (rt *Runtime, repo string, git slow) {
 	}
 	cfg := config.Default()
 	cfg.Roots, cfg.ActiveRoot, cfg.AllowWrite, cfg.AllowShell = []string{plain, repo}, plain, true, true
+	for _, c := range change {
+		c(cfg)
+	}
 	rt, err = NewRuntime(t.Context(), RuntimeOptions{ConfigDir: t.TempDir(), Config: cfg})
 	if err != nil {
 		t.Fatal(err)

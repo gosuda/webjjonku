@@ -79,20 +79,41 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		return ApplyResult{}, err
 	}
 
+	chatID := normalizeEditChatID(opts.ChatID)
+	stage := func() (*applyBatch, ApplyResult, error) { return s.stage(ctx, input, fs, patch, chatID) }
 	if opts.Prepare != nil {
-		if err := opts.Prepare(patchPaths(patch, fs)); err != nil {
+		// Only an edit that works and changes a file needs it.
+		s.applyMu.Lock()
+		b, res, err := stage()
+		s.applyMu.Unlock()
+		if b == nil {
+			return res, err
+		}
+		if err := opts.Prepare(b.changes()); err != nil {
 			return ApplyResult{}, err
 		}
 	}
 
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
+	b, res, err := stage()
+	if b == nil {
+		return res, err
+	}
+	if err := commitStaged(ctx, fs, b.staged); err != nil {
 		return ApplyResult{}, err
 	}
+	res = s.recordCommittedSections(chatID, b.staged, b.warnings)
+	s.commitClipboardAndResetNoop(chatID, b.clip)
+	return res, nil
+}
 
-	chatID := normalizeEditChatID(opts.ChatID)
+// stage works out what a patch changes, and writes nothing. Without a change, the batch is
+// nil, and the result or the error is the answer.
+func (s *EditStore) stage(ctx context.Context, input string, fs FileIO, patch *Patch, chatID string) (*applyBatch, ApplyResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ApplyResult{}, err
+	}
 	// Start transactional clipboard batch from persisted named registers for this chat.
 	b := &applyBatch{
 		store:    s,
@@ -108,36 +129,26 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 		revealed: make(map[string][]int),
 	}
 	if err := b.stageAll(); err != nil {
-		return ApplyResult{}, err
+		return nil, ApplyResult{}, err
 	}
 	if len(b.unseenBlocks) > 0 {
-		return ApplyResult{}, b.unseenError()
+		return nil, ApplyResult{}, b.unseenError()
 	}
 	if !b.anyChanged {
-		return b.noopResult()
+		res, err := b.noopResult()
+		return nil, res, err
 	}
-	if err := commitStaged(ctx, fs, b.staged); err != nil {
-		return ApplyResult{}, err
-	}
-	res := s.recordCommittedSections(chatID, b.staged, b.warnings)
-	s.commitClipboardAndResetNoop(chatID, b.clip)
-	return res, nil
+	return b, ApplyResult{}, nil
 }
 
-// patchPaths returns the paths that a patch can change. A path that does not resolve is an
-// error of its section later.
-func patchPaths(patch *Patch, fs FileIO) (paths []string) {
-	add := func(path string) {
-		if canonical, err := fs.ResolveCanonical(path); err == nil && !slices.Contains(paths, canonical) {
-			paths = append(paths, canonical)
+// changes returns the canonical paths of the files that change.
+func (b *applyBatch) changes() (paths []string) {
+	for _, st := range b.staged {
+		if st.changed {
+			paths = append(paths, st.canonical)
 		}
-	}
-	for _, sec := range patch.Sections {
-		add(sec.Path)
-		for _, op := range sec.Ops {
-			if op.Kind == OpMove {
-				add(op.MoveDest)
-			}
+		if st.moveDest != "" {
+			paths = append(paths, st.moveDest)
 		}
 	}
 	return paths

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"gosuda.org/webjjonku/internal/config"
 )
 
 const manyLines = "line one\nline two\nline three\nline four\nline five\nline six\n"
@@ -113,4 +115,29 @@ func TestAnEditThatWaitsBlocksNoOtherEdit(t *testing.T) {
 	if res := <-waits; res.IsError || content(t, filepath.Join(repo, "a.txt")) != "two\n" {
 		t.Errorf("%s", firstTextContent(t, res))
 	}
+}
+
+// An edit that changes nothing needs no snapshot, and a chat hears its mistake at once.
+func TestAnEditThatChangesNothingDoesNotWait(t *testing.T) {
+	limitWait(t, 3*time.Second)
+	rt, repo, git := largeSecondFolder(t, func(cfg *config.Config) { cfg.AllowShell = false })
+	defer git.finish()
+	cs, cleanup := connectInMemoryClient(t, t.Context(), rt.Server())
+	defer cleanup()
+	a := filepath.Join(repo, "a.txt")
+	input := editable(t, cs, waitingChat, a)
+	for name, c := range map[string]struct{ input, want string }{
+		"no such file":      {"[" + filepath.Join(repo, "missing.txt") + "#ABCD]\nPUT 1:\n+two\n", "missing.txt"},
+		"an old tag":        {"[" + a + "#0000]\nPUT 1:\n+two\n", "tag mismatch"},
+		"the same content":  {input + "PUT 1:\n+one\n", "No changes applied"},
+		"a protected file":  {"[" + filepath.Join(repo, ".git", "hooks", "new") + "#NEW]\nPUT <1:\n+two\n", "denied"},
+		"a second mistake":  {input + "PUT 1:\n+two\n[" + filepath.Join(repo, "b.txt") + "#ABCD]\nPUT 1:\n+two\n", "b.txt"},
+		"an unknown folder": {"[" + filepath.Join(t.TempDir(), "x.txt") + "#ABCD]\nPUT 1:\n+two\n", "outside"},
+	} {
+		text := firstTextContent(t, callMCPTool(t, t.Context(), cs, "edit", map[string]any{"chat_id": waitingChat, "input": c.input}))
+		if !strings.Contains(text, c.want) || strings.Contains(text, "nothing was changed") {
+			t.Errorf("%s: want %q, got %s", name, c.want, text)
+		}
+	}
+	unchanged(t, repo)
 }

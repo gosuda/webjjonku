@@ -40,9 +40,9 @@ type ApplyOptions struct {
 	// Unmask, when non-nil, restores secret placeholders in PUT payload lines
 	// strictly at the edit boundary (never on paths or directive headers).
 	Unmask func(string) (string, error)
-	// Prepare, when non-nil, runs before the edit looks at the files, and an error ends the
-	// edit. It gets the canonical paths that the patch can change. Other edits do not wait
-	// for it, so it can take long.
+	// Prepare, when non-nil, runs before the first write, and an error ends the edit. It gets
+	// the canonical paths of the files that change. An edit that does not work or changes
+	// nothing does not call it. Other edits do not wait for it, so it can take long.
 	Prepare func(paths []string) error
 }
 
