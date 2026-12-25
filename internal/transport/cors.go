@@ -21,7 +21,8 @@ var proxyHeaders = []string{
 	"Via",
 }
 
-func hasProxyHeaders(r *http.Request) bool {
+// HasProxyHeaders reports whether a proxy or a tunnel forwarded the request.
+func HasProxyHeaders(r *http.Request) bool {
 	for _, h := range proxyHeaders {
 		if len(r.Header.Values(h)) > 0 {
 			return true
@@ -33,7 +34,7 @@ func hasProxyHeaders(r *http.Request) bool {
 // isLoopbackHostWithoutProxyHeaders reports whether the request targets a
 // direct loopback Host on the expected bound port without any reverse-proxy headers.
 func isLoopbackHostWithoutProxyHeaders(r *http.Request, boundPort int) bool {
-	if r == nil || hasProxyHeaders(r) {
+	if r == nil || HasProxyHeaders(r) {
 		return false
 	}
 	rawHost := strings.TrimSpace(r.Host)
