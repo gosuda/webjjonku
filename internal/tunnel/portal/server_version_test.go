@@ -196,3 +196,25 @@ func TestAProblemWithTheVersionOfTheServer(t *testing.T) {
 		}
 	}
 }
+
+// Without a version here, the Hub tries one other version, and then waits before it tries again.
+func TestOneOtherVersionIsTriedAtATime(t *testing.T) {
+	s := newSite(t, "v2.10.0", map[string]string{"v2.8.0": "eight", "v2.9.0": "nine", "v2.10.0": "ten"})
+	for version := range s.programs {
+		s.checksums[version] = strings.Repeat("0", 64)
+	}
+	official, asked := s.Config.Handler, 0
+	s.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/latest" {
+			if asked++; asked%2 == 0 && asked < 9 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		official.ServeHTTP(w, r)
+	})
+	version, _, err := s.releases(t.TempDir()).ensure(t.Context(), "v2.8.0", quietly)
+	if want := []string{"v2.8.0", "v2.10.0"}; err == nil || !slices.Equal(s.downloads, want) {
+		t.Errorf("version %q, error %v, downloads %v, want %v", version, err, s.downloads, want)
+	}
+}

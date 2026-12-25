@@ -109,8 +109,8 @@ func (r releases) ensure(ctx context.Context, wanted string, onDownload func(ver
 	if wanted != "" && ctx.Err() == nil && (newest == "" || errors.Is(err, release.ErrNoFile)) {
 		other, _ := r.newest(ctx)
 		if other = cmp.Or(other, newest, testedVersion); other != wanted {
-			if version, _, failed := r.ensure(ctx, other, onDownload); failed == nil {
-				return version, err, nil
+			if slices.Contains(installed, other) || r.install(ctx, other, limit, onDownload) == nil {
+				return other, err, nil
 			}
 		}
 	}
