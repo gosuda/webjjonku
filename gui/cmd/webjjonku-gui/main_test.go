@@ -100,6 +100,9 @@ func TestTheDoorwayKeepsTheTokenOutOfTheArguments(t *testing.T) {
 	if err := d.lead(link); err != nil {
 		t.Fatal(err)
 	}
+	if filepath.Dir(opened) != filepath.Clean(os.TempDir()) {
+		t.Errorf("the page is in %s", filepath.Dir(opened))
+	}
 	page, err := os.ReadFile(opened)
 	if err != nil || !filepath.IsAbs(opened) || strings.Contains(opened, "SECRET") || !strings.Contains(string(page), "url="+link) {
 		t.Errorf("opened %s with %s (%v)", opened, page, err)
@@ -115,4 +118,39 @@ func TestTheDoorwayKeepsTheTokenOutOfTheArguments(t *testing.T) {
 	if _, err := os.Stat(opened); !errors.Is(err, os.ErrNotExist) {
 		t.Error("the file stays after a failure")
 	}
+}
+
+// Firefox on Ubuntu is a snap package. It has its own /tmp, and it reads only the files of the
+// home folder that are not hidden.
+func TestABrowserInASnapPackageCanReadTheDoorway(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	opened := ""
+	d := &doorway{open: func(file string) error { opened = file; return nil }, snaps: t.TempDir()}
+	if err := d.lead("http://127.0.0.1:4000/"); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(opened) != home || strings.HasPrefix(filepath.Base(opened), ".") {
+		t.Errorf("the browser gets %s, which it cannot read", opened)
+	}
+	if d.close(); len(list(t, home)) != 0 {
+		t.Error("the file is still there")
+	}
+
+	t.Setenv("HOME", filepath.Join(home, "gone"))
+	t.Setenv("USERPROFILE", filepath.Join(home, "gone"))
+	if err := d.lead("http://127.0.0.1:4000/"); err != nil {
+		t.Errorf("without a home folder: %v", err)
+	}
+	d.close()
+}
+
+func list(t *testing.T, folder string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entries
 }

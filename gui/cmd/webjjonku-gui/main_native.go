@@ -159,7 +159,7 @@ func desktop(ctx context.Context, service *control.Service, opts app.Options) er
 
 // serve answers a browser until the person presses Ctrl+C.
 func serve(ctx context.Context, service *control.Service, o options, profile string, out io.Writer) error {
-	door := &doorway{open: platform.OpenURL}
+	door := &doorway{open: platform.OpenURL, snaps: "/var/lib/snapd"}
 	defer door.close()
 	first := !o.noOpen
 	server, err := webserver.Listen(service, webserver.Options{

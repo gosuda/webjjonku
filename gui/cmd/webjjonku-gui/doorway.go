@@ -13,7 +13,8 @@ import (
 // doorway opens the sign-in link through a file that only this user can read, so that no
 // other program finds the token in the arguments of a process.
 type doorway struct {
-	open func(address string) error
+	open  func(address string) error
+	snaps string // a folder that systems with snap packages have
 
 	mu   sync.Mutex
 	file string
@@ -22,7 +23,7 @@ type doorway struct {
 const doorTime = time.Minute
 
 func (d *doorway) lead(link string) error {
-	f, err := os.CreateTemp("", "webjjonku-*.html") // mode 0600
+	f, err := d.create()
 	if err != nil {
 		return err
 	}
@@ -44,6 +45,20 @@ func (d *doorway) lead(link string) error {
 	}
 	time.AfterFunc(doorTime, d.close)
 	return nil
+}
+
+// create makes the file, with mode 0600. A browser from a snap package, such as Firefox on
+// Ubuntu, has its own /tmp, and it reads only the files of the home folder that are not hidden.
+func (d *doorway) create() (*os.File, error) {
+	const name = "webjjonku-*.html"
+	if _, err := os.Stat(d.snaps); err == nil {
+		if home, err := os.UserHomeDir(); err == nil {
+			if f, err := os.CreateTemp(home, name); err == nil {
+				return f, nil
+			}
+		}
+	}
+	return os.CreateTemp("", name)
 }
 
 // close removes the file. It may run more than once.
