@@ -54,7 +54,7 @@ func Read(path string) (data []byte, err error) {
 
 func retry(op func() error) error {
 	for deadline := time.Now().Add(retryFor); ; time.Sleep(retryDelay) {
-		if err := op(); err == nil || !busy(err) || time.Now().After(deadline) {
+		if err := op(); err == nil || !Busy(err) || time.Now().After(deadline) {
 			return err
 		}
 	}

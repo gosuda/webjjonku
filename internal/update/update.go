@@ -22,6 +22,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/platform"
 	"gosuda.org/webjjonku/internal/release"
+	"gosuda.org/webjjonku/internal/sharedfile"
 )
 
 // The two programs of a release.
@@ -149,7 +150,6 @@ func (u Updater) Install(ctx context.Context, version string) (file string, err 
 	if file, err = u.file(); err != nil {
 		return "", err
 	}
-	// This needs the right to change the folder. Without it, a download would be for nothing.
 	done, err := alone(file)
 	if err != nil {
 		return "", err
@@ -158,7 +158,7 @@ func (u Updater) Install(ctx context.Context, version string) (file string, err 
 	clean(file)
 	// The new file is beside the old one, so that it can take its place in one step.
 	dir, name := beside(file)
-	fresh, err := os.CreateTemp(dir, name+"*.new"+ending())
+	fresh, err := create(dir, name+"*.new"+ending())
 	if err != nil {
 		return "", err
 	}
@@ -214,21 +214,58 @@ func beside(file string) (dir, prefix string) {
 	return filepath.Dir(file), "." + filepath.Base(file) + "."
 }
 
+// create makes a new file in the folder of a program. Without the right to do this, a
+// download would be for nothing.
+func create(dir, pattern string) (*os.File, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if errors.Is(err, os.ErrPermission) {
+		err = fmt.Errorf("%w: %s", ErrFolder, dir)
+	}
+	return f, err
+}
+
 // alone lets one process at a time update a program.
 func alone(file string) (done func(), err error) {
 	dir, prefix := beside(file)
 	name := filepath.Join(dir, prefix+"lock")
-	lock := flock.New(name)
+	lock := flock.New(name, flock.SetPermissions(0o644)) // another user can come after root
 	held, err := lock.TryLock()
-	switch {
-	case errors.Is(err, os.ErrPermission):
-		return nil, fmt.Errorf("%w: %s", ErrFolder, dir)
-	case err != nil:
-		return nil, err
-	case !held:
+	if errors.Is(err, os.ErrPermission) || sharedfile.Busy(err) {
+		// Windows can refuse the file also while another process removes it.
+		probe, err := create(dir, prefix+"*.new")
+		if err != nil {
+			return nil, err
+		}
+		_ = probe.Close()
+		_ = os.Remove(probe.Name())
 		return nil, ErrBusy
 	}
-	return func() { _ = lock.Unlock(); _ = os.Remove(name) }, nil
+	if err != nil {
+		return nil, err
+	}
+	// The process before this one can have removed the file after this one opened it. Then the
+	// name is free for the next process, and this lock stops nobody.
+	if !held || !same(lock, name) {
+		_ = lock.Unlock()
+		return nil, ErrBusy
+	}
+	return func() {
+		removed := os.Remove(name) == nil
+		_ = lock.Unlock()
+		if !removed { // Windows keeps a file that somebody has open
+			_ = os.Remove(name)
+		}
+	}, nil
+}
+
+// same reports whether a lock still is the file with a name.
+func same(lock *flock.Flock, name string) bool {
+	mine, err := lock.Stat()
+	if err != nil {
+		return false
+	}
+	now, err := os.Stat(name)
+	return err == nil && os.SameFile(mine, now)
 }
 
 // ByHand reports whether only the person can install a new version. On a Mac the control

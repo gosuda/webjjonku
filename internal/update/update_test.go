@@ -111,6 +111,10 @@ func TestCheckFindsANewerVersionWithAFile(t *testing.T) {
 func TestInstallReplacesTheProgram(t *testing.T) {
 	page, u := installed(t)
 	page.Publish(t, update.CLI, next, updatetest.Program(t, "0.9.0"))
+	stopped := filepath.Join(filepath.Dir(u.Path), "."+filepath.Base(u.Path)+".1.new") // an update before this one
+	if err := os.WriteFile(stopped, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	file, err := u.Install(t.Context(), next)
 	if err != nil {
 		t.Fatal(err)
@@ -217,20 +221,41 @@ func TestInstallKeepsTheProgramAfterAProblem(t *testing.T) {
 }
 
 func TestInstallNeedsTheRightToChangeTheFolder(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("a folder that refuses its owner needs a Unix user other than root")
+	if os.Geteuid() == 0 {
+		t.Skip("nothing refuses root")
 	}
-	page, u := installed(t)
-	dir := filepath.Dir(u.Path)
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
+	for _, left := range []string{"", "lock", "1.new"} { // by an update with more rights that was stopped
+		page, u := installed(t)
+		dir := filepath.Dir(u.Path)
+		if left != "" {
+			if err := os.WriteFile(filepath.Join(dir, "."+filepath.Base(u.Path)+"."+left), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		readOnly(t, dir)
+		if _, err := u.Install(t.Context(), next); !errors.Is(err, update.ErrFolder) || !strings.Contains(err.Error(), dir) {
+			t.Errorf("left %q: err = %v", left, err)
+		}
+		if asked := page.Asked(); len(asked) > 0 {
+			t.Errorf("it asked for %v before it knew that it cannot install", asked)
+		}
 	}
-	defer os.Chmod(dir, 0o700)
-	if _, err := u.Install(t.Context(), next); !errors.Is(err, update.ErrFolder) || !strings.Contains(err.Error(), dir) {
-		t.Errorf("err = %v", err)
+}
+
+// readOnly takes the right to change a folder away until the end of the test.
+func readOnly(t *testing.T, dir string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		return
 	}
-	if asked := page.Asked(); len(asked) > 0 {
-		t.Errorf("it asked for %v before it knew that it cannot install", asked)
+	const everyone = "*S-1-1-0"
+	t.Cleanup(func() { _ = exec.Command("icacls", dir, "/remove:d", everyone).Run() })
+	if out, err := exec.Command("icacls", dir, "/deny", everyone+":(WD,AD,DC)").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
 	}
 }
 
@@ -291,7 +316,8 @@ func TestTheNextStartRemovesWhatAStoppedUpdateLeft(t *testing.T) {
 	page.Publish(t, update.CLI, next, updatetest.Program(t, "0.9.0"))
 	defer page.Hold()()
 	stopped := exec.Command(os.Args[0], "-test.run", "^TestHelperInstall$")
-	stopped.Env = append(os.Environ(), "HELPER_INSTALL="+u.Path, "HELPER_PAGE="+page.URL)
+	temp := t.TempDir()
+	stopped.Env = append(os.Environ(), "HELPER_INSTALL="+u.Path, "HELPER_PAGE="+page.URL, "TMPDIR="+temp, "TMP="+temp, "TEMP="+temp)
 	if err := stopped.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -302,6 +328,9 @@ func TestTheNextStartRemovesWhatAStoppedUpdateLeft(t *testing.T) {
 	_ = stopped.Wait()
 	if len(updatetest.Beside(t, u.Path)) == 0 {
 		t.Fatal("the stopped update left nothing, so this test shows nothing")
+	}
+	if elsewhere, err := os.ReadDir(temp); err != nil || len(elsewhere) > 0 {
+		t.Errorf("nobody removes %v, %v", elsewhere, err)
 	}
 	panel := filepath.Join(filepath.Dir(u.Path), ".webjjonku-gui.1.new") // of another program
 	if err := os.WriteFile(panel, nil, 0o600); err != nil {
