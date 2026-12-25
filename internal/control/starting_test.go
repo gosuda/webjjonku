@@ -144,12 +144,16 @@ func TestAFolderThatDoesNotAnswerDelaysNoState(t *testing.T) {
 	}
 	answer, looks := make(chan struct{}), make(chan string, 100)
 	real := stat
+	responsive, err := real(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stat = func(path string) (os.FileInfo, error) {
 		looks <- path
 		if path == far {
 			<-answer
 		}
-		return real(path)
+		return responsive, nil
 	}
 	t.Cleanup(func() { stat = real })
 	t.Cleanup(func() { close(answer) })
