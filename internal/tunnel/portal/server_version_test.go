@@ -77,6 +77,19 @@ func TestAVersionOfTheServerThatTheHubCannotUse(t *testing.T) {
 	}
 }
 
+// The server can move to such a version later. The one that it had is no better than the others then.
+func TestAServerThatMovesToAVersionThatNobodyPublished(t *testing.T) {
+	s := newStage(t, toRelayOne, nil)
+	s.officially("v2.8.0", "v2.9.0", "v2.10.0")
+	at := attempts{pause: s.firstPause}
+	for _, step := range []struct{ server, want string }{{"v2.8.0", "v2.8.0"}, {"v2.10.5", "v2.10.0"}} {
+		s.answer(runs(step.server))
+		if err := s.ensureProgram(t.Context(), &at); err != nil || at.version != step.want {
+			t.Errorf("the server runs %s: version %q, error %v, want %s", step.server, at.version, err, step.want)
+		}
+	}
+}
+
 // A server that does not answer now gives no reason to change the version.
 func TestAServerThatDoesNotAnswerChangesNothing(t *testing.T) {
 	s := newStage(t, toRelayOne, nil)

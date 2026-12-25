@@ -103,13 +103,13 @@ func (r releases) ensure(ctx context.Context, wanted string, onDownload func(ver
 	if err = r.install(ctx, version, limit, onDownload); err == nil {
 		return version, problem, nil
 	}
-	if newest != "" {
-		return newest, err, nil
-	}
 	if wanted != "" && ctx.Err() == nil { // a server can run a version that nobody published
 		if version, _, other := r.ensure(ctx, "", onDownload); other == nil {
 			return version, err, nil
 		}
+	}
+	if newest != "" {
+		return newest, err, nil
 	}
 	return "", nil, err
 }
