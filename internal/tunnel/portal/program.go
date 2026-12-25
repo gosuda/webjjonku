@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -103,9 +104,14 @@ func (r releases) ensure(ctx context.Context, wanted string, onDownload func(ver
 	if err = r.install(ctx, version, limit, onDownload); err == nil {
 		return version, problem, nil
 	}
-	if wanted != "" && ctx.Err() == nil { // a server can run a version that nobody published
-		if version, _, other := r.ensure(ctx, "", onDownload); other == nil {
-			return version, err, nil
+	// A server can run a version that nobody published. Then the newest one is the best choice.
+	// After another problem, one that is here is better than a second download.
+	if wanted != "" && ctx.Err() == nil && (newest == "" || errors.Is(err, release.ErrNoFile)) {
+		other, _ := r.newest(ctx)
+		if other = cmp.Or(other, newest, testedVersion); other != wanted {
+			if version, _, failed := r.ensure(ctx, other, onDownload); failed == nil {
+				return version, err, nil
+			}
 		}
 	}
 	if newest != "" {

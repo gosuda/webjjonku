@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,9 @@ import (
 	"path"
 	"slices"
 )
+
+// ErrNoFile means that nobody published a file, or that it is gone.
+var ErrNoFile = errors.New("no such file")
 
 // Page is the place of all releases of one project, such as https://github.com/gosuda/webjjonku/releases.
 type Page struct {
@@ -70,7 +74,11 @@ func (p Page) Get(ctx context.Context, from string, to io.Writer, limit int64) e
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return fmt.Errorf("%w: %s answered %s", ErrNoFile, from, resp.Status)
+	default:
 		return fmt.Errorf("%s answered %s", from, resp.Status)
 	}
 	n, err := io.Copy(to, io.LimitReader(resp.Body, limit+1))

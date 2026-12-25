@@ -165,3 +165,34 @@ func (s *stage) answer(text string) {
 		http.NotFound(w, r)
 	}))
 }
+
+// A published version can have a problem now. With a version that works, that is a reason to
+// wait, and not to take one that the server does not run.
+func TestAProblemWithTheVersionOfTheServer(t *testing.T) {
+	programs := map[string]string{"v2.8.0": "eight", "v2.9.0": "nine", "v2.10.0": "ten"}
+	for name, c := range map[string]struct {
+		installed, server, want string
+		downloads               []string
+	}{
+		"another version works":             {"v2.8.0", "v2.9.0", "v2.8.0", []string{"v2.9.0"}},
+		"another version works, the newest": {"v2.8.0", "v2.10.0", "v2.8.0", []string{"v2.10.0"}},
+		"no version is here":                {"", "v2.9.0", "v2.10.0", []string{"v2.9.0", "v2.10.0"}},
+		"no version is here, the newest":    {"", "v2.10.0", "", []string{"v2.10.0"}},
+	} {
+		s := newSite(t, "v2.8.0", programs)
+		r := s.releases(t.TempDir())
+		if c.installed != "" {
+			r.mustEnsure(t, c.installed, programs[c.installed])
+		}
+		s.set("v2.10.0")
+		s.downloads = nil
+		s.checksums[c.server] = strings.Repeat("0", 64)
+		version, problem, err := r.ensure(t.Context(), c.server, quietly)
+		if version != c.want || (err != nil) != (c.want == "") || !strings.Contains(fmt.Sprint(problem, err), "download Portal "+c.server) {
+			t.Errorf("%s: version %q, problem %v, error %v, want %q", name, version, problem, err, c.want)
+		}
+		if !slices.Equal(s.downloads, c.downloads) {
+			t.Errorf("%s: downloads %v, want %v", name, s.downloads, c.downloads)
+		}
+	}
+}
