@@ -113,11 +113,11 @@ func (a *app) draftOf(id string) ggui.Binding[string] {
 		}
 		return savedText(r.Get(a.state), id)
 	}, func(u ggui.UI, text string) {
-		if s, _ := settings.ByID(id); s.Secret {
-			text = strings.TrimSpace(text) // nobody sees a space there, and one alone would remove the secret
-		}
 		u.Set(d.text, text)
 		edited := text != savedText(u.Peek(a.state), id)
+		if s, _ := settings.ByID(id); s.Secret {
+			edited = strings.TrimSpace(text) != "" // nobody sees a space there, and one alone would remove the secret
+		}
 		if edited && !u.Peek(d.open) {
 			u.Set(a.wanted, buttonsOf(id))
 		}
@@ -334,16 +334,15 @@ func (a *app) remove(u ggui.UI, id, item string) {
 // mainFolder offers the saved folders and any folder inside them.
 func (a *app) mainFolder() ggui.Widget {
 	id := settings.ActiveRoot
-	options := fromList(a, func(v view) []string {
-		list := append([]string{""}, saved[[]string](v, settings.Roots)...)
-		if now := saved[string](v, id); !slices.Contains(list, now) {
+	folder := chosen[string](a, id)
+	options := ggui.Derived(func(r ggui.Read) []string {
+		list := append([]string{""}, saved[[]string](r.Get(a.state), settings.Roots)...)
+		if now := r.Get(folder); !slices.Contains(list, now) {
 			list = append(list, now)
 		}
 		return list
-	})
-	choice := ui.Select(ggui.Bind(func(r ggui.Read) string { return saved[string](r.Get(a.state), id) },
-		func(u ggui.UI, folder string) { a.save(u, map[string]any{id: folder}) })).
-		BindOptions(options).Format(func(folder string) string {
+	}).WithEqual(slices.Equal)
+	choice := ui.Select(folder).BindOptions(options).Format(func(folder string) string {
 		if folder == "" {
 			return a.t("The first folder in the list")
 		}

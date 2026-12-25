@@ -61,6 +61,7 @@ func TestHomeOffersANewVersion(t *testing.T) {
 		s.hold = make(chan struct{})
 		w := openWindow(t, s, Options{Web: c.web})
 		w.wait("WebJjonku v0.9.0 is available")
+		w.wait("You have v0.8.2.")
 		w.press("Update now")
 		w.wait("WebJjonku v0.9.0 is on its way")
 		if _, still := w.FindSemantics(ggui.RoleButton, "Update now"); still {

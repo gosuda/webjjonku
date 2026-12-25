@@ -326,6 +326,22 @@ func TestTheReasonOfAFailedStartStays(t *testing.T) {
 		t.Fatalf("after the correction: problem = %v", st.StartProblem)
 	}
 
+	gone := filepath.Join(realDir(t), "gone")
+	if err := os.Mkdir(gone, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	res := save(t, s, map[string]any{"roots": []string{gone}})
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, s.StartHub(t.Context(), profile), api.CodeFolderMissing)
+	if _, err := s.Undo(t.Context(), profile, res.UndoID); err != nil {
+		t.Fatal(err)
+	}
+	if st := state(t, s); st.StartProblem != nil {
+		t.Fatalf("after an undo of the reason: problem = %v", st.StartProblem)
+	}
+
 	cfg = onDisk(t, dir)
 	cfg.Roots = []string{filepath.Join(dir, "missing")}
 	if err := config.SaveAtomic(dir, cfg); err != nil {

@@ -172,6 +172,58 @@ func TestASpaceDoesNotRemoveASecret(t *testing.T) {
 	w.want(s)
 }
 
+// The end of each word is the end of the text for a moment, while a person types it.
+func TestASecretKeepsTheSpacesBetweenItsWords(t *testing.T) {
+	s := newService(func(cfg *config.Config, _ *api.State) {
+		cfg.Tunnel.Provider, cfg.Relay.URL = "relay", "https://relay.example.com"
+	})
+	w := openWindow(t, s, Options{})
+	enter := func(page, name string) {
+		w.Tap(page)
+		w.Click(w.find(ggui.RoleTextField, name).Rect.Center())
+		for _, key := range "correct horse battery staple " { // the last space is an accident
+			w.Text(string(key))
+		}
+		w.Settle(time.Second)
+		w.Key("enter")
+	}
+	enter("Connect an app", "Your own fixed key") // which can have none, and must not become another key
+	w.wait("Spaces and the characters / ? # \\ are not possible.")
+	w.want(s)
+	enter("Remote access", "Relay server password")
+	w.want(s, `save default {"relay.token":"correct horse battery staple"} []`)
+}
+
+func TestTheMainFolderShowsTheChoiceWhileItsSaveWaits(t *testing.T) {
+	for folder, choose := range map[string]func(window){
+		"/blog": func(w window) {
+			w.Click(w.find(ggui.RoleSelect, "Main folder").Rect.Center())
+			w.Settle(time.Second)
+			w.Click(w.find(ggui.RoleOption, "/blog").Rect.Center())
+		},
+		"/shop/api": func(w window) { // the list does not offer this one before
+			w.press("Choose a folder inside")
+			w.Click(w.find(ggui.RoleTextField, "Folder path").Rect.Center())
+			w.Key("cmd+a")
+			w.Text("/shop/api")
+			w.press("Choose this folder")
+		},
+	} {
+		s := slowDirs{newService(func(cfg *config.Config, _ *api.State) { cfg.Roots = []string{"/shop", "/blog"} }), nil}
+		s.hold = make(chan struct{})
+		w := openWindow(t, s, Options{Web: true})
+		w.Tap("Folders")
+		choose(w)
+		w.want(s.service, fmt.Sprintf(`save default {"activeRoot":%q} []`, folder))
+		w.Settle(time.Second)
+		if got := w.find(ggui.RoleSelect, "Main folder").Value; got != folder {
+			t.Errorf("the list shows %q while the save of %s waits", got, folder)
+		}
+		close(s.hold)
+		w.wait("Saved")
+	}
+}
+
 func TestTwoClicksCloseAFolderOnce(t *testing.T) {
 	s := newService(func(_ *config.Config, st *api.State) {
 		st.Phase = api.PhaseRunning

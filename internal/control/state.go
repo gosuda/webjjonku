@@ -323,6 +323,7 @@ func (s *Service) Undo(ctx context.Context, name, undoID string) (api.SaveResult
 		if out, err = s.write(ctx, p, before, after, entry.before); err != nil {
 			return err
 		}
+		p.setStartProblem(nil)
 		p.undo = slices.Delete(p.undo, i, i+1)
 		if entry.autoStart {
 			return s.choose(func(c *panelChoices) {

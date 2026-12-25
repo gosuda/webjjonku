@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/ironpark/ggui"
 	"github.com/ironpark/ggui/ui"
@@ -25,7 +26,7 @@ type news struct {
 
 func (a *app) news() *ggui.DerivedValue[news] {
 	return from(a, func(v view) news {
-		n := news{step: v.Update.Step, version: v.Update.Version, mine: v.Version, page: v.Update.Page, byHand: v.Update.ByHand}
+		n := news{step: v.Update.Step, version: v.Update.Version, mine: "v" + strings.TrimPrefix(v.Version, "v"), page: v.Update.Page, byHand: v.Update.ByHand}
 		if v.Update.Problem != nil {
 			n.problem = v.Update.Problem.Message
 		}
