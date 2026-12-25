@@ -5,11 +5,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"gosuda.org/webjjonku/internal/auth"
 	"gosuda.org/webjjonku/internal/config"
+	api "gosuda.org/webjjonku/internal/controlapi"
 	"gosuda.org/webjjonku/internal/hub"
 	"gosuda.org/webjjonku/internal/lock"
 )
@@ -131,9 +133,12 @@ func TestAHubThatStartsDuringAChangeOfTheKeysGetsItToo(t *testing.T) {
 // state every second, and it shows the folders of every profile.
 func TestAFolderThatDoesNotAnswerDelaysNoState(t *testing.T) {
 	s, dir, _ := serviceIn(t)
-	near, far := t.TempDir(), filepath.Join(t.TempDir(), "far")
+	far := filepath.Join(t.TempDir(), "far")
 	cfg := config.Default()
-	cfg.Roots = []string{near, far}
+	for range 10 {
+		cfg.Roots = append(cfg.Roots, t.TempDir())
+	}
+	cfg.Roots = append(cfg.Roots, far) // the time for the others ends just before the one for this
 	if err := config.SaveAtomic(dir, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -157,12 +162,16 @@ func TestAFolderThatDoesNotAnswerDelaysNoState(t *testing.T) {
 		if took := time.Since(begin); took > 2*lookTime+time.Second {
 			t.Fatalf("the state took %s", took)
 		}
-		missing := map[string]bool{}
-		for _, f := range st.Folders {
-			missing[f.Path] = f.Missing
-		}
-		if missing[near] || !missing[far] {
-			t.Fatalf("missing = %v", missing)
+		for _, folders := range [][]api.Folder{st.Folders, st.Profiles[0].Folders} {
+			var missing []string
+			for _, f := range folders {
+				if f.Missing {
+					missing = append(missing, f.Path)
+				}
+			}
+			if want := []string{far}; !slices.Equal(missing, want) {
+				t.Fatalf("missing = %q, want only %q", missing, want)
+			}
 		}
 	}
 	var far1 int

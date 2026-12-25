@@ -119,10 +119,14 @@ func (s *Service) look(folder string) *look {
 func (l *look) result(folder string) (target string, exists bool) {
 	select {
 	case <-l.done:
-		return l.target, l.exists
 	case <-time.After(time.Until(l.began.Add(lookTime))):
-		return folder, false
+		select { // the time can be over because of another folder, and this one has answered
+		case <-l.done:
+		default:
+			return folder, false
+		}
 	}
+	return l.target, l.exists
 }
 
 // folders lists what is open in a running Hub, and then the saved folders that are not.
