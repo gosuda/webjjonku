@@ -1,4 +1,5 @@
 //go:generate go run gen.go
+//go:generate go run gen.go -module gui -package ./cmd/webjjonku-gui
 
 // Package licenses embeds the project license, Go standard library license
 // notices, and all transitive Go module licenses compiled into release binaries.

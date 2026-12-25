@@ -41,7 +41,7 @@ webjjonku up
 1. 해당 프로필의 Hub가 없으면 첫 번째 터미널에서 `webjjonku _hub`를 백그라운드로 실행합니다. macOS와 Linux에서는 `0600` Unix 소켓으로 `backend`를 연결합니다. Windows에서는 인증된 루프백 TCP를 사용합니다. macOS와 Linux에서도 소켓 경로가 너무 길거나 소켓을 열 수 없으면 루프백 TCP를 사용합니다.
 2. 각 터미널에서 `direnv`, `mise` 등 필요한 도구를 먼저 활성화하세요. Hub는 연결 시점의 셸 환경을 디렉터리별로 메모리에 보관합니다. `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, `AWS_PROFILE` 등은 그대로 전달되며, WebJjonku가 내부용으로 지정한 `WEBJJONKU_*` 변수만 제외됩니다. 도구가 다른 인증 정보를 사용할 수 있으니 주의하세요.
 3. 두 번째 터미널은 실행 중인 Hub에 `frontend`를 연결합니다. 이미 실행 중인 Hub의 시작 설정은 바뀌지 않습니다.
-4. 두 디렉터리에 같은 Magic Link 또는 `/mcp` 주소로 접근할 수 있습니다. 터미널 1에서 `Ctrl-C`를 누르면 `backend`만 분리되고 `frontend`는 그대로 유지됩니다. 마지막 터미널까지 종료되면 5초 뒤 Hub도 자동으로 정리됩니다(`--keep-hub` 미지정 시).
+4. 두 디렉터리에 같은 Magic Link 또는 `/mcp` 주소로 접근할 수 있습니다. 터미널 1에서 `Ctrl-C`를 누르면 `backend`만 분리되고 `frontend`는 그대로 유지됩니다. 마지막 터미널까지 종료되면 5초 뒤 Hub도 자동으로 정리됩니다(`--keep-hub` 미지정 시). [`webjjonku-gui`](gui.md)로 폴더를 저장한 Hub도 계속 실행되며, 끝내려면 `webjjonku down`을 실행하세요. `up --foreground`로 실행한 Hub는 항상 그 터미널과 함께 끝납니다.
 
 ---
 

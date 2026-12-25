@@ -87,3 +87,39 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go test -tags e2e -count=1 ./tests/e2e
+
+  gui:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    defaults:
+      run:
+        working-directory: gui
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: gui/go.mod
+          cache-dependency-path: gui/go.sum
+
+      - name: Build the program and its web page
+        run: |
+          sh ../scripts/build-gui.sh linux
+          cmp THIRD_PARTY_LICENSES.txt build/THIRD_PARTY_LICENSES.txt
+          cmp ../LICENSE build/LICENSE
+          test "$(ls build)" = "$(printf 'LICENSE\nTHIRD_PARTY_LICENSES.txt\nwebjjonku-gui-linux-amd64')"
+
+      - name: Go vet
+        run: go vet ./... && GOOS=js GOARCH=wasm go vet ./cmd/webjjonku-gui
+
+      - name: Tests and scoreboard
+        run: go test -count=1 -timeout 30m ./...
+
+      - name: License notices are current
+        working-directory: internal/licenses
+        run: |
+          go run gen.go -module gui -package ./cmd/webjjonku-gui
+          git diff --exit-code -- ../../gui/THIRD_PARTY_LICENSES.txt

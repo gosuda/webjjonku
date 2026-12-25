@@ -41,7 +41,7 @@ Leave both terminals open. Run `webjjonku status` in a third terminal using the 
 1. If no Hub is running for the profile, Terminal 1 starts a detached `webjjonku _hub` process. It attaches `backend` through a `0600` Unix socket on macOS and Linux. Windows uses authenticated loopback TCP, as do macOS and Linux if the socket path is too long or the socket cannot listen.
 2. Activate `direnv`, `mise`, or `nvm` first. The Hub captures the shell environment for `backend`, including `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, and `PATH`. It removes designated internal `WEBJJONKU_*` variables. Tools can still use other credentials.
 3. Terminal 2 attaches `frontend` with its own environment. It joins the running Hub without changing its startup settings.
-4. Both directories use the same registered Magic Link or `/mcp` URL. Pressing `Ctrl-C` in Terminal 1 detaches only `backend`; `frontend` stays live. When the last terminal disconnects, the Hub stops after 5 seconds unless `--keep-hub` is passed.
+4. Both directories use the same registered Magic Link or `/mcp` URL. Pressing `Ctrl-C` in Terminal 1 detaches only `backend`; `frontend` stays live. When the last terminal disconnects, the Hub stops after 5 seconds unless `--keep-hub` is passed. A Hub also keeps running after you save a folder in it with [`webjjonku-gui`](gui.md); run `webjjonku down` to stop it. A Hub of `up --foreground` always stops with its own terminal.
 
 ---
 

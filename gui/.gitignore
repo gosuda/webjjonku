@@ -1,0 +1,3 @@
+/build/
+/internal/webserver/assets/main.wasm.gz
+/internal/webserver/assets/wasm_exec.js

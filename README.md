@@ -6,6 +6,7 @@ Register the local server (the Hub) once in your HTTP MCP client. Run `webjjonku
 
 - **Workspaces:** Each attached directory has an alias and a snapshot of its terminal's environment. Detach one directory without disconnecting the others.
 - **Profiles:** Run separate Hubs for work and personal projects, each with its own settings, access keys, and Git email rules.
+- **Control panel:** [`webjjonku-gui`](docs/en/gui.md) shows and changes every setting in a window or in your browser.
 - **Tools:** The [32 built-in tools](docs/en/tools-and-hashline.md) cover files, search, edits, shell commands, Git, and project context.
 
 Run this in a project directory after installation. The example shows only the first two output lines:
@@ -52,7 +53,7 @@ Check for `Status:     running` and `[api]` under `Mounts (1)`. Connect a local 
 
 **Keep connection details private.** The Magic Link contains a key. The banner, `status`, and JSON output can include credentials. Do not paste them into a chat, issue, or screenshot.
 
-Press `Ctrl+C` to detach `api`. After the last terminal disconnects, the Hub stops unless you used `--keep-hub`. To stop the Hub and detach all projects immediately, run `webjjonku down --profile demo`.
+Press `Ctrl+C` to detach `api`. After the last terminal disconnects, the Hub stops unless you used `--keep-hub` or saved a folder in it with `webjjonku-gui`. A Hub of `up --foreground` always stops with its own terminal. To stop the Hub and detach all projects immediately, run `webjjonku down --profile demo`.
 
 ## Features
 
@@ -121,6 +122,7 @@ webjjonku --profile review doctor
 | Topic | English | 한국어 |
 | --- | --- | --- |
 | Installation, profiles, and web clients | [Getting started](docs/en/getting-started.md) | [시작하기](docs/ko/getting-started.md) |
+| Control panel in a window or a browser | [Control panel](docs/en/gui.md) | [관리 프로그램](docs/ko/gui.md) |
 | Instructions for a connected assistant | [System prompts](docs/en/system-prompt.md) | [시스템 프롬프트](docs/ko/system-prompt.md) |
 | Hub, authentication, and tunnels | [Architecture and security](docs/en/architecture-and-security.md) | [아키텍처 및 보안](docs/ko/architecture-and-security.md) |
 | Tool arguments, file tags, and patch syntax | [Tools and Hashline v2](docs/en/tools-and-hashline.md) | [도구 및 Hashline v2](docs/ko/tools-and-hashline.md) |
@@ -137,6 +139,8 @@ CGO_ENABLED=0 go test -count=1 ./...
 CGO_ENABLED=1 go test -race -count=1 ./...
 CGO_ENABLED=0 go test -tags e2e -count=1 ./tests/e2e
 ```
+
+The control panel is a module of its own. Run `go vet ./...` and `go test -count=1 ./...` in [gui](gui) too.
 
 For reproducible release builds, see [repro-build.sh](scripts/repro-build.sh) and [verify-repro.sh](scripts/verify-repro.sh).
 

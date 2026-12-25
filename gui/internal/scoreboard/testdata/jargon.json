@@ -1,0 +1,6 @@
+[
+  "annotation", "IPC", "yamux", "mount", "daemon", "flock", "stdout", "stderr", "CIDR", "loopback",
+  "boolean", "null", "regex", "argv", "subprocess", "hashline", "transport", "runtime", "middleware",
+  "payload", "enum", "어노테이션", "마운트", "데몬", "루프백", "불리언", "페이로드", "런타임",
+  "트랜스포트", "미들웨어"
+]
