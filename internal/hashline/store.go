@@ -42,7 +42,8 @@ type ApplyOptions struct {
 	Unmask func(string) (string, error)
 	// Prepare, when non-nil, runs before the first write, and an error ends the edit. It gets
 	// the canonical paths of the files that change. An edit that does not work or changes
-	// nothing does not call it. Other edits do not wait for it, so it can take long.
+	// nothing does not call it. If another file has to change afterwards, it runs again for
+	// that one. Other edits do not wait for it, so it can take long.
 	Prepare func(paths []string) error
 }
 

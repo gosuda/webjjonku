@@ -80,32 +80,37 @@ func (s *EditStore) ApplyWithOptions(ctx context.Context, input string, fs FileI
 	}
 
 	chatID := normalizeEditChatID(opts.ChatID)
-	stage := func() (*applyBatch, ApplyResult, error) { return s.stage(ctx, input, fs, patch, chatID) }
-	if opts.Prepare != nil {
-		// Only an edit that works and changes a file needs it.
+	var prepared []string
+	apply := func() (res ApplyResult, unprepared []string, err error) {
 		s.applyMu.Lock()
-		b, res, err := stage()
-		s.applyMu.Unlock()
+		defer s.applyMu.Unlock()
+		b, res, err := s.stage(ctx, input, fs, patch, chatID)
 		if b == nil {
+			return res, nil, err
+		}
+		if opts.Prepare != nil {
+			unprepared = slices.DeleteFunc(b.changes(), func(path string) bool { return slices.Contains(prepared, path) })
+			if len(unprepared) > 0 {
+				return ApplyResult{}, unprepared, nil
+			}
+		}
+		if err := commitStaged(ctx, fs, b.staged); err != nil {
+			return ApplyResult{}, nil, err
+		}
+		res = s.recordCommittedSections(chatID, b.staged, b.warnings)
+		s.commitClipboardAndResetNoop(chatID, b.clip)
+		return res, nil, nil
+	}
+	for {
+		res, unprepared, err := apply()
+		if len(unprepared) == 0 {
 			return res, err
 		}
-		if err := opts.Prepare(b.changes()); err != nil {
+		if err := opts.Prepare(unprepared); err != nil {
 			return ApplyResult{}, err
 		}
+		prepared = append(prepared, unprepared...) // a file can change now, so look at them again
 	}
-
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	b, res, err := stage()
-	if b == nil {
-		return res, err
-	}
-	if err := commitStaged(ctx, fs, b.staged); err != nil {
-		return ApplyResult{}, err
-	}
-	res = s.recordCommittedSections(chatID, b.staged, b.warnings)
-	s.commitClipboardAndResetNoop(chatID, b.clip)
-	return res, nil
 }
 
 // stage works out what a patch changes, and writes nothing. Without a change, the batch is
