@@ -28,15 +28,9 @@ func (a *app) setting(id string) ggui.Widget {
 	case id == settings.ActiveRoot:
 		return a.mainFolder()
 	case s.Kind == settings.KindBool:
-		return a.row(id, ui.Switch(ggui.Bind(
-			func(r ggui.Read) bool { return saved[bool](r.Get(a.state), id) },
-			func(u ggui.UI, on bool) { a.save(u, map[string]any{id: on}) },
-		), "").Name(a.label(id)))
+		return a.row(id, ui.Switch(chosen[bool](a, id), "").Name(a.label(id)))
 	case s.Kind == settings.KindChoice:
-		return a.row(id, ui.Select(ggui.Bind(
-			func(r ggui.Read) string { return saved[string](r.Get(a.state), id) },
-			func(u ggui.UI, v string) { a.save(u, map[string]any{id: v}) },
-		)).Options(s.Choices).Format(func(v string) string { return a.t(catalog.Choice(id, v)) }).Name(a.label(id)))
+		return a.row(id, ui.Select(chosen[string](a, id)).Options(s.Choices).Format(func(v string) string { return a.t(catalog.Choice(id, v)) }).Name(a.label(id)))
 	case s.Kind == settings.KindList:
 		return a.list(id)
 	default:
@@ -44,11 +38,22 @@ func (a *app) setting(id string) ggui.Widget {
 	}
 }
 
+// chosen binds a control that saves at once. It shows the choice also while the save waits,
+// for example for a Hub that starts.
+func chosen[T any](a *app, id string) ggui.Binding[T] {
+	return ggui.Bind(func(r ggui.Read) T {
+		if v, waits := r.Get(a.waiting)[id].(T); waits {
+			return v
+		}
+		return saved[T](r.Get(a.state), id)
+	}, func(u ggui.UI, v T) { a.save(u, map[string]any{id: v}) })
+}
+
 // row puts the label, the help, and every note about a setting around its control.
 func (a *app) row(id string, control ggui.Widget) ggui.Widget {
 	e, _ := catalog.ByID(id)
 	s, _ := settings.ByID(id)
-	field := ui.Field(a.label(id), a.focus[id].Attach(control)).Help(a.t(e.Help)).BindError(a.problems[id])
+	field := ui.Field(a.label(id), a.focus[id].Attach(control)).Help(a.t(e.Help)).BindError(a.advice(id))
 	var body ggui.Widget = field
 	if s.Kind == settings.KindBool {
 		body = switchLook(field.Horizontal())
@@ -108,13 +113,16 @@ func (a *app) draftOf(id string) ggui.Binding[string] {
 		}
 		return savedText(r.Get(a.state), id)
 	}, func(u ggui.UI, text string) {
+		if s, _ := settings.ByID(id); s.Secret {
+			text = strings.TrimSpace(text) // nobody sees a space there, and one alone would remove the secret
+		}
 		u.Set(d.text, text)
 		edited := text != savedText(u.Peek(a.state), id)
 		if edited && !u.Peek(d.open) {
 			u.Set(a.wanted, buttonsOf(id))
 		}
 		u.Set(d.open, edited)
-		u.Set(a.problems[id], "")
+		u.Set(a.problems[id], problem{})
 	})
 }
 
@@ -147,7 +155,7 @@ func (a *app) saveButtons(group ...string) ggui.Widget {
 			ui.Button(a.t("Discard"), func(u ggui.UI) {
 				for _, id := range group {
 					u.Set(a.drafts[id].open, false)
-					u.Set(a.problems[id], "")
+					u.Set(a.problems[id], problem{})
 				}
 			}).Outline(),
 		).Gap(8), a.spot(spots...))

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,6 +60,9 @@ type draft struct {
 	open *ggui.StateValue[bool]
 }
 
+// problem says why a value was refused: an English sentence and a detail of the computer.
+type problem struct{ fix, detail string }
+
 // typed is a draft of a profile that is not shown.
 type typed struct {
 	text string
@@ -93,8 +97,9 @@ type app struct {
 	failures *ggui.StateValue[failures]
 
 	drafts   map[string]draft
-	left     map[string]map[string]typed         // the drafts of the profiles that the person left
-	problems map[string]*ggui.StateValue[string] // by setting ID, shown at the field
+	left     map[string]map[string]typed          // the drafts of the profiles that the person left
+	problems map[string]*ggui.StateValue[problem] // by setting ID, shown at the field
+	waiting  *ggui.StateValue[map[string]any]     // by setting ID, the values of saves that run
 	sections map[string]*ggui.StateValue[bool]
 	focus    map[string]*ggui.FocusRef // by entry ID
 	search   ggui.FocusRef
@@ -133,14 +138,15 @@ func Build(host ggui.Host, service api.API, opts Options) ggui.Widget {
 			failures: ggui.State(failures{}),
 			drafts:   map[string]draft{},
 			left:     map[string]map[string]typed{},
-			problems: map[string]*ggui.StateValue[string]{},
+			problems: map[string]*ggui.StateValue[problem]{},
+			waiting:  ggui.State(map[string]any{}),
 			sections: map[string]*ggui.StateValue[bool]{sectionPortal: ggui.State(false)},
 			focus:    map[string]*ggui.FocusRef{},
 		}
 		a.loc = i18n.New(a.lang, catalog.Korean())
 		for _, e := range catalog.All() {
 			a.focus[e.ID] = &ggui.FocusRef{}
-			a.problems[e.ID] = ggui.State("")
+			a.problems[e.ID] = ggui.State(problem{})
 			a.drafts[e.ID] = draft{ggui.State(""), ggui.State(false)}
 		}
 		host.Shortcut("cmd+k", a.search.Focus)
@@ -164,6 +170,20 @@ func startLanguage(chosen string) string {
 
 // t returns a sentence in the chosen language.
 func (a *app) t(sentence string, args ...any) string { return a.loc.S(sentence, args...) }
+
+// advice is the problem at a field in the language of now.
+func (a *app) advice(id string) ggui.Readable[string] { return ggui.Map(a.problems[id], a.sentence) }
+
+func (a *app) sentence(p problem) string {
+	text := ""
+	if p.fix != "" {
+		text = a.t(p.fix)
+	}
+	if p.detail != "" {
+		text += "\n" + a.t("Details: %s", p.detail)
+	}
+	return text
+}
 
 func (a *app) label(id string) string {
 	e, _ := catalog.ByID(id)
@@ -302,15 +322,22 @@ func (a *app) do(profile string, call work, done func(ggui.UI, *api.Error)) {
 // until it ends.
 func (a *app) operate(u ggui.UI, profile string, call work, done func(ggui.UI, *api.Error)) {
 	if u.Peek(a.busy) { // a button in a message does not wait
-		ui.Toast(a.t("One moment"), a.t("Another step still runs. Try again when it ends.")).Info().Show(u)
+		a.notYet(u)
 		return
 	}
 	u.Set(a.busy, true)
 	a.refresh() // shows the phase while the work runs
 	a.do(profile, call, func(u ggui.UI, err *api.Error) {
 		u.Set(a.busy, false)
+		if a.shows(u, profile) {
+			u.Set(a.checked, api.Doctor{}) // it was about the Hub from before
+		}
 		done(u, err)
 	})
+}
+
+func (a *app) notYet(u ggui.UI) {
+	ui.Toast(a.t("One moment"), a.t("Another step still runs. Try again when it ends.")).Info().Show(u)
 }
 
 // about adds the name of the profile to a message if the person sees another one now.
@@ -378,13 +405,22 @@ func (a *app) save(u ggui.UI, values map[string]any) {
 func (a *app) send(u ggui.UI, r request) {
 	if a.shows(u, r.profile) {
 		values := r.on(u.Peek(a.state))
+		for id := range r.values {
+			if _, waits := u.Peek(a.waiting)[id]; waits {
+				a.notYet(u)
+				return
+			}
+		}
 		for id := range values {
-			u.Set(a.problems[id], "")
+			u.Set(a.problems[id], problem{})
 		}
 		if bad := refused(u.Peek(a.state), encoded(values)); bad != nil {
 			a.reject(u, r, bad)
 			return
 		}
+		now := maps.Clone(u.Peek(a.waiting))
+		maps.Copy(now, r.values)
+		u.Set(a.waiting, now)
 	}
 	var res api.SaveResult
 	a.do(r.profile, func(ctx context.Context, profile string) (err error) {
@@ -399,6 +435,11 @@ func (a *app) send(u ggui.UI, r request) {
 		res, err = a.api.Save(ctx, profile, encoded(r.on(now)), r.confirmed)
 		return err
 	}, func(u ggui.UI, err *api.Error) {
+		if a.shows(u, r.profile) {
+			now := maps.Clone(u.Peek(a.waiting))
+			maps.DeleteFunc(now, func(id string, _ any) bool { _, ends := r.values[id]; return ends })
+			u.Set(a.waiting, now)
+		}
 		switch {
 		case err == nil:
 			a.settle(u, r)
@@ -428,7 +469,7 @@ func (a *app) settle(u ggui.UI, r request) {
 	}
 	for id, d := range a.drafts {
 		if !u.Peek(d.open) {
-			u.Set(a.problems[id], "")
+			u.Set(a.problems[id], problem{})
 		}
 	}
 }
@@ -481,11 +522,16 @@ func (a *app) reject(u ggui.UI, r request, err *api.Error) {
 		a.explain(u, r.profile, err)
 		return
 	}
-	text := a.t(e.Fix)
-	if isFolder(err.Field) && err.Message != "" { // the disk has many reasons
-		text += "\n" + a.t("Details: %s", err.Message)
+	why := problem{fix: e.Fix}
+	if isFolder(err.Field) { // the disk has many reasons
+		why.detail = err.Message
 	}
-	u.Set(a.problems[err.Field], text)
+	u.Set(a.problems[err.Field], why)
+	if u.Peek(a.page) != string(e.Page) || u.Peek(a.query) != "" { // the person went on meanwhile
+		ui.Toast(a.label(err.Field), a.sentence(why)).Error().Duration(15*time.Second).
+			Action(a.t("Open"), func(u ggui.UI) { a.open(u, e) }).Show(u)
+		return
+	}
 	a.focus[err.Field].Focus()
 	u.Set(a.wanted, endOf(err.Field))
 }
@@ -521,6 +567,9 @@ func (a *app) undo(profile, id string) {
 
 // open leaves the search and shows one entry on its page.
 func (a *app) open(u ggui.UI, e catalog.Entry) {
+	if e.ID == catalog.DoPortal && portalNow(u.Peek(a.state)) == "" {
+		e, _ = catalog.ByID(settings.TunnelProvider) // the page Home has no button for Portal then
+	}
 	a.leave(u)
 	u.Set(a.query, "")
 	u.Set(a.page, string(e.Page))
@@ -581,7 +630,8 @@ func (a *app) selectProfile(u ggui.UI, name string) {
 	for id, d := range a.drafts {
 		u.Set(d.text, a.left[name][id].text)
 		u.Set(d.open, a.left[name][id].open)
-		u.Set(a.problems[id], "")
+		u.Set(a.problems[id], problem{})
 	}
+	u.Set(a.waiting, map[string]any{})
 	a.refresh()
 }

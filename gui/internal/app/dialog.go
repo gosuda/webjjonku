@@ -19,10 +19,35 @@ import (
 	"gosuda.org/webjjonku/internal/settings"
 )
 
-// ask shows what follows from an action, one sentence per line, before it runs.
+// ask shows what follows from an action before it runs.
 func (a *app) ask(u ggui.UI, title string, lines []string, yes string, action ggui.Action) {
-	u.Present(ui.AlertDialog(title, strings.Join(lines, "\n")).
-		Confirm(yes, action).Cancel(a.t("Cancel")).Destructive())
+	var dialog ggui.OverlayHandle
+	dialog = a.question(u, title, lines,
+		a.cancel(&dialog), answer(&dialog, yes, action).Destructive())
+}
+
+// question shows sentences, one per line, above the buttons that answer it.
+func (a *app) question(u ggui.UI, title string, lines []string, buttons ...ggui.Widget) ggui.OverlayHandle {
+	return u.Present(ui.Dialog(title, scrolls(widget.Text(strings.Join(lines, "\n")).Color(soft))).
+		Footer(buttons...).CloseButton(false).Dismissible(false))
+}
+
+func (a *app) cancel(dialog *ggui.OverlayHandle) *ui.ButtonWidget {
+	return ui.Button(a.t("Cancel"), func(ggui.UI) { dialog.Dismiss() }).Outline()
+}
+
+// answer closes the dialog before the action, because an action can open the next one.
+func answer(dialog *ggui.OverlayHandle, label string, action ggui.Action) *ui.ButtonWidget {
+	return ui.Button(label, func(ggui.UI) {
+		dialog.Dismiss()
+		ggui.RunAction(action)
+	})
+}
+
+// scrolls makes the content of a dialog scroll in a low window, so that the buttons below it
+// stay in sight.
+func scrolls(content ggui.Widget) ggui.Widget {
+	return widget.Flexible(widget.Scroll(content).FadeEdges(14))
 }
 
 func (a *app) askRisks(u ggui.UI, profile string, risks []settings.Risk, action ggui.Action) {
@@ -251,7 +276,7 @@ func (a *app) saveFolder(u ggui.UI, profile, path string) {
 
 func (a *app) detach(u ggui.UI, f api.Folder) {
 	profile := u.Peek(a.profile)
-	a.do(profile, func(ctx context.Context, profile string) error {
+	a.operate(u, profile, func(ctx context.Context, profile string) error {
 		return a.api.Detach(ctx, profile, f.MountID)
 	}, func(u ggui.UI, err *api.Error) {
 		if err != nil {
@@ -295,31 +320,32 @@ func (a *app) mayClose() bool {
 	if len(hubs) > 0 {
 		lines = append(lines, a.t("\"Stop the Hub and close\" also disconnects every app and every other folder of: %s", strings.Join(hubs, ", ")))
 	}
-	confirm := a.t("Close")
-	if len(hubs) > 0 {
-		confirm = a.t("Close, keep the Hub running")
-	}
-	dialog := ui.AlertDialog(a.t("Close this window?"), strings.Join(lines, "\n")).
-		Confirm(confirm, func(ggui.UI) { a.opts.Quit() }).Cancel(a.t("Cancel"))
-	if len(hubs) > 0 {
-		dialog = dialog.Secondary(a.t("Stop the Hub and close"), func(u ggui.UI) {
-			shown := u.Peek(a.profile)
-			a.read(shown, func(ctx context.Context, _ string) error {
-				var errs []error
-				for _, profile := range hubs {
-					errs = append(errs, a.api.StopHub(ctx, profile))
-				}
-				return errors.Join(errs...)
-			}, func(u ggui.UI, err *api.Error) {
-				if err != nil {
-					a.explain(u, shown, err)
-					return
-				}
-				a.opts.Quit()
-			})
+	quit := func(ggui.UI) { a.opts.Quit() }
+	stop := func(u ggui.UI) {
+		shown := u.Peek(a.profile)
+		a.read(shown, func(ctx context.Context, _ string) error {
+			var errs []error
+			for _, profile := range hubs {
+				errs = append(errs, a.api.StopHub(ctx, profile))
+			}
+			return errors.Join(errs...)
+		}, func(u ggui.UI, err *api.Error) {
+			if err != nil {
+				a.explain(u, shown, err)
+				return
+			}
+			a.opts.Quit()
 		})
 	}
-	ggui.RunAction(func(u ggui.UI) { a.closing = u.Present(dialog) })
+	buttons := []ggui.Widget{a.cancel(&a.closing), answer(&a.closing, a.t("Close"), quit)}
+	if len(hubs) > 0 { // three buttons are too wide for one row
+		buttons = []ggui.Widget{widget.Expanded(widget.Column(
+			answer(&a.closing, a.t("Close, keep the Hub running"), quit),
+			answer(&a.closing, a.t("Stop the Hub and close"), stop).Outline(),
+			a.cancel(&a.closing),
+		).Gap(8).Stretch())}
+	}
+	ggui.RunAction(func(u ggui.UI) { a.closing = a.question(u, a.t("Close this window?"), lines, buttons...) })
 	return false
 }
 
@@ -400,9 +426,9 @@ func (a *app) listFolders(u ggui.UI, title string, use func(ggui.UI, string)) {
 	}
 	enter := func(u ggui.UI, dir string) { open(u, dir, nil) }
 	field = ui.TextField(location).OnSubmit(func(dir string) { ggui.RunAction(func(u ggui.UI) { enter(u, dir) }) })
-	body := widget.Column(
+	body := widget.Flexible(widget.Column(
 		ui.Field(a.t("Folder path"), field).BindError(problem),
-		ggui.View(shown, func(l api.DirList) ggui.Widget {
+		widget.Flexible(ggui.View(shown, func(l api.DirList) ggui.Widget {
 			var rows []ggui.Widget
 			if l.Path != "" && l.Path != "/" { // the parent of C:\ is the list of drives
 				rows = append(rows, ui.Button(a.t("Up one folder"), func(u ggui.UI) { enter(u, l.Parent) }).Ghost().Start())
@@ -414,10 +440,10 @@ func (a *app) listFolders(u ggui.UI, title string, use func(ggui.UI, string)) {
 				rows = append(rows, ui.Caption(a.t("The list is too long. Enter the path of the folder above.")))
 			}
 			return widget.Box(widget.Scroll(widget.Column(rows...).Gap(2).Stretch())).Height(280)
-		}),
-	).Gap(12).Stretch()
+		})),
+	).Gap(12).Stretch())
 	dialog = u.Present(ui.Dialog(title, body).Footer(
-		ui.Button(a.t("Cancel"), func(ggui.UI) { dialog.Dismiss() }).Outline(),
+		a.cancel(&dialog),
 		// The chosen folder is the one in the field, also if the list still shows another one.
 		ui.Button(a.t("Choose this folder"), func(u ggui.UI) {
 			open(u, u.Peek(location), func(u ggui.UI) {
@@ -447,15 +473,15 @@ func (a *app) newProfile(u ggui.UI) {
 			a.tell(u, chosen, a.t("Profile created"), chosen)
 		})
 	}
-	body := widget.Column(
+	body := scrolls(widget.Column(
 		widget.Text(a.t("A profile has its own settings, folders, keys, and Hub.")),
 		ui.Field(a.t("Profile name"), ui.TextField(name).Placeholder("work").
 			OnSubmit(func(string) { ggui.RunAction(create) })).BindError(problem),
 		ui.Field(a.t("Only let apps read"), ui.Switch(limited, "").Name(a.t("Only let apps read"))).
 			Help(a.t("Apps cannot change files, run commands, or push commits. You can allow it later.")).Horizontal(),
-	).Gap(16).Stretch()
+	).Gap(16).Stretch())
 	dialog = u.Present(ui.Dialog(a.t("New profile"), body).Footer(
-		ui.Button(a.t("Cancel"), func(ggui.UI) { dialog.Dismiss() }).Outline(),
+		a.cancel(&dialog),
 		ui.Button(a.t("Create profile"), create),
 	))
 }

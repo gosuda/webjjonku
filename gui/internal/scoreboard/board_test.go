@@ -47,7 +47,7 @@ var areas = []struct {
 	}},
 	{"C. The words are clear", []row{
 		{id: "C1", title: "Label and help", points: 4, run: rowTexts, what: "each setting has a name and an explanation in both languages, and no sentence lacks Korean"},
-		{id: "C2", title: "Plain words", points: 3, run: rowPlainWords, what: "names and explanations are short and use no program terms"},
+		{id: "C2", title: "Plain words", points: 3, run: rowPlainWords, what: "names and explanations are short, and hold no term from the list of program terms"},
 		{id: "C3", title: "Errors", points: 3, run: rowErrors, what: "each error says in both languages what to do next"},
 		{id: "C4", title: "Your review: wording", points: 10, review: "wording", what: "you say that the words are clear"},
 	}},
@@ -61,8 +61,8 @@ var areas = []struct {
 	{"E. It works for every person and computer", []row{
 		{id: "E1", title: "Keyboard", points: 4, run: rowKeyboard, what: "the Tab key reaches every control, and each kind of control works without a mouse"},
 		{id: "E2", title: "Names", points: 2, run: rowNames, what: "a screen reader can name every control in both languages (macOS and Windows)"},
-		{id: "E3", title: "Sizes", points: 2, run: rowSizes, what: "each page fits in a small, a medium, and a wide window, in both languages"},
-		{id: "E4", title: "Platforms", points: 2, run: rowPlatforms, what: "the panel builds without cgo for Windows, macOS, Linux, and the browser"},
+		{id: "E3", title: "Sizes", points: 2, run: rowSizes, what: "each page and each dialog fits in a small, a medium, and a wide window that is low, in both languages"},
+		{id: "E4", title: "Platforms", points: 2, run: rowPlatforms, what: "the program builds without cgo for Windows, macOS, Linux, and the browser"},
 	}},
 }
 

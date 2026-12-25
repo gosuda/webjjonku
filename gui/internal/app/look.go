@@ -23,10 +23,12 @@ const (
 	pageWidth  = 960
 	sideWidth  = 240
 	nameWidth  = 172
-	unit       = 11 // a row of the page list is four of them high
-	reach      = 10 // how far the frame of a found entry goes over its edges
-	itemPad    = 10 // the space beside the text of a row that is a link
-	foldPad    = 14 // and of a closed section
+	unit       = 11  // a row of the page list is four of them high
+	lowUnit    = 8   // the same in a low window
+	lowWindow  = 600 // the smallest height that shows the whole list with its usual rows
+	reach      = 10  // how far the frame of a found entry goes over its edges
+	itemPad    = 10  // the space beside the text of a row that is a link
+	foldPad    = 14  // and of a closed section
 )
 
 var (
@@ -135,6 +137,17 @@ func dot(s state) ggui.Widget {
 			c.StrokeCircle(at, 4.5, 1.2, quiet)
 		}
 	})
+}
+
+// byHeight shows one of two arrangements. It is what widget.Responsive is for the width.
+func byHeight(limit float64, high, low ggui.Widget) ggui.Widget {
+	shown := high
+	return ggui.FromFuncs(func(c ggui.Constraints, env ggui.Env) ggui.Size {
+		if shown = high; c.MaxH < limit {
+			shown = low
+		}
+		return ggui.MeasureWidget(shown, c, env)
+	}, func(c *ggui.Canvas, r ggui.Rect) { c.Paint(shown, r) })
 }
 
 // drawing is a picture of a fixed size. It has no meaning of its own for a screen reader.

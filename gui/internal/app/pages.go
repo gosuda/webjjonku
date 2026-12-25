@@ -81,9 +81,12 @@ func (a *app) frame() ggui.Widget {
 		Footer(theme.Override(func(t *theme.Tokens) {
 			t.InputBorder, t.Input = color.NRGBA{}, color.NRGBA{}
 		}, widget.Column(language).Stretch()))
+	rowsOf := func(unit float64) ggui.Widget {
+		return theme.Override(func(t *theme.Tokens) { t.Space = layout.Px(unit) }, list)
+	}
 	return widget.Responsive(narrow,
 		widget.Row(
-			theme.Override(func(t *theme.Tokens) { t.Space = layout.Px(unit) }, list),
+			byHeight(lowWindow, rowsOf(unit), rowsOf(lowUnit)),
 			widget.Expanded(content),
 		).Stretch(),
 		widget.Column(
@@ -241,7 +244,9 @@ func (a *app) results(query string) ggui.Widget {
 				page = a.t(p.Name)
 			}
 		}
-		items = append(items, linkRow(ui.Item(a.t(e.Label), a.t(e.Help)).Footer(ui.Caption(page).Color(sky)).
+		// The description of an item ends after two lines, and the help must not.
+		items = append(items, linkRow(ui.Item(a.t(e.Label), "").
+			Footer(widget.Column(ui.Caption(a.t(e.Help)), ui.Caption(page).Color(sky)).Gap(6).Stretch()).
 			OnTap(func() { ggui.RunAction(func(u ggui.UI) { a.open(u, e) }) }), a.t(e.Label), a.t(e.Help), page))
 	}
 	return widget.Column(ui.Title(a.t("Search results")), ruled(6, items...)).Gap(26).Stretch()
@@ -259,8 +264,8 @@ func linkRow(row *ui.ItemWidget, texts ...string) ggui.Widget {
 type banner struct {
 	lost, configError, pending string
 	noAnswer                   string   // why the running Hub tells nothing
-	start                      api.Code // why the Hub did not start with this program
-	startDetail                string
+	start                      api.Code // why the last start failed
+	startDetail, freePort      string
 }
 
 func (a *app) banners() ggui.Widget {
@@ -275,7 +280,7 @@ func (a *app) banners() ggui.Widget {
 		}
 		b.pending, b.noAnswer = strings.Join(v.RestartPending, ","), v.NoAnswer
 		if v.StartProblem != nil {
-			b.start, b.startDetail = v.StartProblem.Code, v.StartProblem.Message
+			b.start, b.startDetail, b.freePort = v.StartProblem.Code, v.StartProblem.Message, v.StartProblem.Suggestion
 		}
 		return b
 	}), func(b banner) ggui.Widget {
@@ -300,8 +305,13 @@ func (a *app) banners() ggui.Widget {
 		}
 		if b.start != "" {
 			title, next := catalog.Problem(b.start)
-			rows = append(rows, warning(a.t("The Hub did not start with this program: %s", a.t(title)),
-				a.t(next)+"\n"+a.t("Details: %s", b.startDetail), nil))
+			var fix ggui.Widget
+			if port, bad := strconv.Atoi(b.freePort); bad == nil && b.start == api.CodePortInUse {
+				fix = ui.Button(a.t("Use port %d", port), func(u ggui.UI) { a.save(u, map[string]any{"port": port}) }).
+					Outline().Size(ui.ButtonSmall)
+			}
+			rows = append(rows, warning(a.t("The Hub did not start: %s", a.t(title)),
+				a.t(next)+"\n"+a.t("Details: %s", b.startDetail), fix))
 		}
 		if b.pending != "" {
 			rows = append(rows, message(ion, ui.Alert(a.t("Some changes wait for a restart"),
@@ -712,7 +722,7 @@ func (a *app) foldersPage() []ggui.Widget {
 	}).BindDisabled(a.busy)
 	form := widget.Column(
 		switchLook(ui.Field(a.label(id), a.focus[id].Attach(ui.Switch(a.keep, "").Name(a.label(id)))).
-			Help(a.t(e.Help)).BindError(a.problems[id]).Horizontal()),
+			Help(a.t(e.Help)).BindError(a.advice(id)).Horizontal()),
 		ggui.If(ggui.Not(a.keep), a.forNow),
 		widget.Row(a.focus[catalog.DoAttach].Attach(button)),
 	).Gap(16).Stretch()
@@ -1030,14 +1040,19 @@ func (a *app) checks(res api.Doctor) ggui.Widget {
 			mark, result, fix = off, "Not running", "Start the Hub on the page Home, so that apps can connect. Then check again."
 		case c.Name == "portal_program" && !c.OK:
 			mark, result, fix = off, "Not downloaded yet", "The Hub downloads it when it opens the outside connection."
+		case c.Detail == "not_initialized":
+			mark, result, fix = off, "Not made yet", "The Hub makes it when it opens the outside connection."
 		case !c.OK && c.Optional:
 			mark, result = off, "Not installed (optional)"
 		case !c.OK:
 			mark, result, fix = trouble, "Problem", checkFixes[c.Name]
 		}
 		detail := c.Detail
-		if c.Name == "failures" && c.OK {
+		switch {
+		case c.Name == "failures" && c.OK:
 			detail = a.t("Recorded: %s", c.Detail)
+		case detail == "not_initialized":
+			detail = ""
 		}
 		row := []ggui.Widget{widget.Row(widget.Expanded(widget.Text(name).Weight(ggui.WeightMedium)),
 			widget.Text(a.t(result)).Color(mark.color())).Gap(12)}
@@ -1124,6 +1139,6 @@ func (a *app) openFailure(u ggui.UI, rec api.Failure) {
 	}
 	var dialog ggui.OverlayHandle
 	dialog = u.Present(ui.Dialog(a.t("Recorded problem"),
-		widget.Box(widget.Scroll(widget.Column(rows...).Gap(10).Stretch())).MaxHeight(420)).
+		scrolls(widget.Column(rows...).Gap(10).Stretch())).
 		Footer(ui.Button(a.t("Close"), func(ggui.UI) { dialog.Dismiss() }).Outline()))
 }

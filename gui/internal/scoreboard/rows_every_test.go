@@ -187,6 +187,11 @@ func (x *panel) focused() (ggui.SemNode, bool) { return x.p.Semantics().Focused(
 
 // inFront returns the controls that a person can use now: those of the open dialog, or all.
 func (x *panel) inFront() []ggui.SemNode {
+	return slices.DeleteFunc(x.front(), func(n ggui.SemNode) bool { return !isControl(n) || n.Disabled })
+}
+
+// front returns what is in the open dialog, or everything if none is open.
+func (x *panel) front() []ggui.SemNode {
 	all := x.nodes()
 	front := -1
 	for i, n := range all {
@@ -200,7 +205,7 @@ func (x *panel) inFront() []ggui.SemNode {
 		for at := i; at >= 0 && !inside; at = all[at].Parent {
 			inside = at == front
 		}
-		if inside && isControl(n) && !n.Disabled {
+		if inside {
 			out = append(out, n)
 		}
 	}
@@ -423,19 +428,22 @@ func rowSizes(s *scorer) {
 	}
 }
 
-// fits goes through all pages and the folder dialog. Every control and every text must be between the left and
-// the right edge of the window, no button may be narrower than its text needs, no
-// sentence may become a narrow column, and no text may be cut. Only the name of a folder
-// may be, because its card also shows the whole path.
+// fits goes through all pages, the search, and the dialogs in a low window. Every control and
+// every text must be between the left and the right edge of the window, no button may be
+// smaller than its text needs, no sentence may become a narrow column, and no text may be cut.
+// Only the name of a folder may be, because its card also shows the whole path. The buttons
+// that answer a dialog must be in sight without a scroll.
 func fits(x *panel, width float64) {
 	x.t.Helper()
-	const wide, tall, narrowest = 1280, 700, 120
+	const wide, tall, low, narrowest = 1280, 1000, 480, 120
 	const folders = "folder dialog"
 	var drawn *inspect.Frame
 	x.p.OnInspect(func(f *inspect.Frame) { drawn = f })
-	places := map[string]func(*panel){}
-	for _, p := range catalog.Pages() {
-		places["page "+string(p.Page)] = func(x *panel) { x.fillPage(p.Page) }
+	places := maps.Clone(surfaces)
+	places["long question"] = func(x *panel) {
+		x.goTo(catalog.Home)
+		x.press(x.label(catalog.DoRestart))
+		x.waitFor(x.text("Restart the Hub?"))
 	}
 	if x.web {
 		places[folders] = folderDialog
@@ -444,25 +452,26 @@ func fits(x *panel, width float64) {
 		x.keys("escape")
 		x.p.Resize(ggui.Sz(wide, tall))
 		show(x)
-		needs := map[string]float64{}
-		for _, n := range x.nodes() {
+		needs := map[string]ggui.Size{}
+		for _, n := range x.front() {
 			// The folders of the list are as wide as the dialog, and not as their text.
 			listed := place == folders && n.Name != x.text("Cancel") && n.Name != x.text("Choose this folder")
 			if n.Role == ggui.RoleButton && !listed {
-				needs[n.Name] = n.Full.Size.W
+				needs[n.Name] = n.Full.Size
 			}
 		}
 		x.keys("escape")
-		x.p.Resize(ggui.Sz(width, tall))
+		x.p.Resize(ggui.Sz(width, low))
 		show(x)
 		x.p.Frame()
+		dialog := slices.ContainsFunc(x.nodes(), func(n ggui.SemNode) bool { return n.Role == ggui.RoleDialog })
 		for _, n := range drawn.Nodes {
 			if text, ok := n.Instance.(*widget.TextWidget); ok && text.Truncated() && text.String() != longName {
 				x.t.Errorf("%s: the text %q is cut", place, text)
 			}
 		}
 		var before []ggui.SemNode
-		for _, n := range x.nodes() {
+		for _, n := range x.front() {
 			if n.Name == "" && n.Value == "" {
 				continue
 			}
@@ -470,14 +479,20 @@ func fits(x *panel, width float64) {
 				x.t.Errorf("%s: %s %q goes from %.0f to %.0f in a window of %.0f", place, n.Role, n.Name,
 					n.Full.Origin.X, n.Full.Origin.X+n.Full.Size.W, width)
 			}
-			if n.Role == ggui.RoleButton && n.Full.Size.W < needs[n.Name]-0.5 {
-				x.t.Errorf("%s: %s %q is cut from %.0f to %.0f", place, n.Role, n.Name, needs[n.Name], n.Full.Size.W)
+			need, button := needs[n.Name]
+			if button = button && n.Role == ggui.RoleButton; button && (n.Full.Size.W < need.W-0.5 || n.Full.Size.H < need.H-0.5) {
+				x.t.Errorf("%s: %s %q is cut from %v to %v", place, n.Role, n.Name, need, n.Full.Size)
+			}
+			if dialog && button && !whole(n) {
+				x.t.Errorf("%s: only a scroll shows the button %q", place, n.Name)
 			}
 			if n.Role == ggui.RoleText && len(n.Name) > 40 && n.Full.Size.W < narrowest {
 				x.t.Errorf("%s: the text %q is only %.0f wide", place, n.Name, n.Full.Size.W)
 			}
 			for _, other := range before {
-				if place != folders && (isControl(n) || isControl(other)) && meet(n.Rect, other.Rect) {
+				// The heading of a dialog has the place of the whole line, also below its button.
+				line := dialog && (n.Role == ggui.RoleHeading || other.Role == ggui.RoleHeading)
+				if place != folders && !line && (isControl(n) || isControl(other)) && meet(n.Rect, other.Rect) {
 					x.t.Errorf("%s: %s %q goes into %s %q", place, n.Role, n.Name, other.Role, other.Name)
 				}
 			}
@@ -515,7 +530,7 @@ func rowPlatforms(s *scorer) {
 			goos, arch, _ := strings.Cut(target, "/")
 			oneBuild.Lock()
 			defer oneBuild.Unlock()
-			cmd := exec.Command("go", "build", "../app")
+			cmd := exec.Command("go", "build", "-o", filepath.Join(t.TempDir(), "program"), "../../cmd/webjjonku-gui")
 			cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+arch)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Errorf("%v\n%s", err, out)

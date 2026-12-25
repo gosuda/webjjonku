@@ -28,7 +28,7 @@ The points for your review change only in [gui-review.json](gui-review.json), an
 | Row | Score | Checks | What is checked |
 | --- | --- | --- | --- |
 | C1 Label and help | 4 / 4 | 35 of 35 | each setting has a name and an explanation in both languages, and no sentence lacks Korean |
-| C2 Plain words | 3 / 3 | 47 of 47 | names and explanations are short and use no program terms |
+| C2 Plain words | 3 / 3 | 47 of 47 | names and explanations are short, and hold no term from the list of program terms |
 | C3 Errors | 3 / 3 | 27 of 27 | each error says in both languages what to do next |
 | C4 Your review: wording | 0 / 10 | your decision | you say that the words are clear |
 
@@ -48,8 +48,8 @@ The points for your review change only in [gui-review.json](gui-review.json), an
 | --- | --- | --- | --- |
 | E1 Keyboard | 4 / 4 | 20 of 20 | the Tab key reaches every control, and each kind of control works without a mouse |
 | E2 Names | 2 / 2 | 12 of 12 | a screen reader can name every control in both languages (macOS and Windows) |
-| E3 Sizes | 2 / 2 | 6 of 6 | each page fits in a small, a medium, and a wide window, in both languages |
-| E4 Platforms | 2 / 2 | 7 of 7 | the panel builds without cgo for Windows, macOS, Linux, and the browser |
+| E3 Sizes | 2 / 2 | 6 of 6 | each page and each dialog fits in a small, a medium, and a wide window that is low, in both languages |
+| E4 Platforms | 2 / 2 | 7 of 7 | the program builds without cgo for Windows, macOS, Linux, and the browser |
 
 ## Checks that do not pass
 
