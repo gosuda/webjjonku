@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/user"
 	"runtime"
 
 	"github.com/spf13/cobra"
 
 	"gosuda.org/webjjonku/internal/control"
+	"gosuda.org/webjjonku/internal/platform"
 	"gosuda.org/webjjonku/internal/update"
 )
 
@@ -53,9 +56,10 @@ func runUpdate(c *cobra.Command, flags *cliFlags, checkOnly bool) error {
 			next = found.Latest
 		}
 	}
+	// The program can be a new one now, so this question is no reason to fail.
 	restart, err := outdatedHubs(ctx, flags.configDir, next)
 	if err != nil {
-		return err
+		fmt.Fprintln(c.ErrOrStderr(), "The hubs that still run an older version are not known:", err)
 	}
 
 	out := &cliOutput{w: c.OutOrStdout()}
@@ -86,8 +90,12 @@ func runUpdate(c *cobra.Command, flags *cliFlags, checkOnly bool) error {
 	}
 	if len(restart) > 0 {
 		fmt.Fprintln(out, "These hubs still run an older version. Stop each one, and then start it again with 'webjjonku up':")
+		at := ""
+		if flags.configDir != "" {
+			at = ` --config-dir "` + flags.configDir + `"`
+		}
 		for _, profile := range restart {
-			fmt.Fprintf(out, "  webjjonku down --profile %s\n", profile)
+			fmt.Fprintf(out, "  webjjonku down --profile %s%s\n", profile, at)
 		}
 	}
 	return out.err
@@ -117,11 +125,14 @@ func withRights(err error) error {
 
 // outdatedHubs returns the profiles whose running hub is older than a version.
 func outdatedHubs(ctx context.Context, configDir, version string) ([]string, error) {
+	if person := os.Getenv("SUDO_USER"); configDir == "" && os.Getenv(platform.EnvConfigDir) == "" && person != "" && !atHome(person) {
+		return nil, fmt.Errorf("this is not the account of %s. Run 'webjjonku update --check' without sudo", person)
+	}
 	s := control.New(control.Options{BaseConfigDir: configDir, Version: version})
 	defer s.Close()
 	st, err := s.State(ctx, "")
 	if err != nil {
-		return nil, fmt.Errorf("look for running hubs: %w", err)
+		return nil, err
 	}
 	profiles := []string{}
 	for _, p := range st.Profiles {
@@ -130,4 +141,15 @@ func outdatedHubs(ctx context.Context, configDir, version string) ([]string, err
 		}
 	}
 	return profiles, nil
+}
+
+// atHome reports whether this process uses the home folder of a person. With sudo, some
+// systems keep it and others change it to the one of root.
+func atHome(person string) bool {
+	u, err := user.Lookup(person)
+	if err != nil {
+		return false
+	}
+	home, err := os.UserHomeDir()
+	return err == nil && home == u.HomeDir
 }

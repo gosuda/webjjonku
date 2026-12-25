@@ -90,7 +90,7 @@ func TestUpdateNamesTheHubsThatStillRunTheOldVersion(t *testing.T) {
 	if out, _, err = execCLI(t, "--config-dir", dir, "update"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "webjjonku down --profile work") || strings.Contains(out, "--profile new") {
+	if !strings.Contains(out, "webjjonku down --profile work --config-dir \""+dir+"\"\n") || strings.Contains(out, "--profile new") {
 		t.Errorf("the update says:\n%s", out)
 	}
 }
@@ -162,5 +162,43 @@ func TestUpdateWithNothingToInstall(t *testing.T) {
 		if out, _, err := execCLI(t, "--config-dir", t.TempDir(), "update", "--check"); err != nil || !strings.Contains(out, "v0.9.0") {
 			t.Errorf("the check for %s says %v:\n%s", version, err, out)
 		}
+	}
+}
+
+// The program is new then, and only the question for the Hubs has no answer.
+func TestUpdateSaysThatItWorkedWithoutTheHubs(t *testing.T) {
+	noConfig := func(value string) func(*testing.T) {
+		return func(t *testing.T) {
+			t.Setenv("WEBJJONKU_CONFIG_DIR", "")
+			for _, name := range []string{"HOME", "XDG_CONFIG_HOME", "APPDATA"} {
+				t.Setenv(name, value)
+			}
+		}
+	}
+	for name, c := range map[string]struct {
+		prepare func(*testing.T)
+		want    string
+	}{
+		"no home folder": {noConfig(""), "are not known"},
+		// sudo uses the home folder of root, where the Hubs of the person are not visible.
+		"sudo": {func(t *testing.T) {
+			noConfig(t.TempDir())(t)
+			t.Setenv("SUDO_USER", "nobody-with-this-name")
+		}, "without sudo"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, file := updatable(t, "0.8.2")
+			c.prepare(t)
+			out, said, err := execCLI(t, "update")
+			if err != nil || !strings.Contains(out, "Updated from 0.8.2 to v0.9.0") || !strings.Contains(said, c.want) {
+				t.Errorf("err = %v, out:\n%s\nerr:\n%s", err, out, said)
+			}
+			if out, _, err = execCLI(t, "--json", "update", "--check"); err != nil || !strings.Contains(out, `"restart": null`) {
+				t.Errorf("err = %v, JSON:\n%s", err, out)
+			}
+			if got := updatetest.Says(t, file); got != "0.9.0" {
+				t.Errorf("the program says %s", got)
+			}
+		})
 	}
 }

@@ -80,9 +80,10 @@ With `--tunnel portal`, the Hub connects through the official [Portal program](h
 
 - **Checks before the change:** The command compares the download with the SHA-256 checksum of the release, and starts the new program once. If one of them fails, the old program stays. The checksum comes from GitHub over HTTPS. To also prove how the file was built, download the archive yourself and use the `gh attestation verify` command from the release notes.
 - **Running Hubs:** A Hub keeps its version until it stops. The command lists each profile with an older Hub. Run `webjjonku down --profile <name>`, and then `webjjonku up` again in its folders.
-- **Rights:** If your account cannot change the folder of the program, the command says so. Run it again with `sudo`, or on Windows in a terminal of an administrator.
+- **Rights:** If your account cannot change the folder of the program, the command says so. Run it again with `sudo`, or on Windows in a terminal of an administrator. With `sudo`, it may not see your Hubs. It then asks you to run `webjjonku update --check` without `sudo`, which lists them.
+- **An update that stops in the middle:** The next `webjjonku up` or `webjjonku update` removes what it left. On Windows, the old program has the name `webjjonku.exe.<number>.old` for a moment. If `webjjonku.exe` is missing after a power failure, rename that file back.
 - **Your own build:** A build without a version number cannot tell whether a release is newer, so it installs nothing.
-- **Scripts:** With `--json`, the result has `current`, `latest`, `updateAvailable`, `updated`, `path`, and `restart` (the profiles with an older Hub).
+- **Scripts:** With `--json`, the result has `current`, `latest`, `updateAvailable`, `updated`, `path`, and `restart` (the profiles with an older Hub, or `null` if they are not known).
 - **Versions up to v0.8.2** do not have this command. Install a newer one from the releases page once.
 
 ### `webjjonku config` subcommands
