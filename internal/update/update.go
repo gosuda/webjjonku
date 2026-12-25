@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gofrs/flock"
+
 	"gosuda.org/webjjonku/internal/platform"
 	"gosuda.org/webjjonku/internal/release"
 )
@@ -45,6 +47,8 @@ var (
 	ErrNoFile = errors.New("the release has no file for this program on this system")
 	// ErrFolder means that the person who runs this program cannot change its folder.
 	ErrFolder = errors.New("this user cannot change the folder of the program")
+	// ErrBusy means that another process updates the same program.
+	ErrBusy = errors.New("another update of this program runs now")
 )
 
 // Updater looks for a newer version of one program and installs it.
@@ -145,14 +149,17 @@ func (u Updater) Install(ctx context.Context, version string) (file string, err 
 	if file, err = u.file(); err != nil {
 		return "", err
 	}
-	removeOld(file)
-	// The new file is beside the old one, so that it can take its place in one step. Make it
-	// first: without the right to do so, a download would be for nothing.
-	fresh, err := os.CreateTemp(filepath.Dir(file), "."+u.Program+"-*.new"+ending())
+	// This needs the right to change the folder. Without it, a download would be for nothing.
+	done, err := alone(file)
 	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			return "", fmt.Errorf("%w: %s", ErrFolder, filepath.Dir(file))
-		}
+		return "", err
+	}
+	defer done()
+	clean(file)
+	// The new file is beside the old one, so that it can take its place in one step.
+	dir, name := beside(file)
+	fresh, err := os.CreateTemp(dir, name+"*.new"+ending())
+	if err != nil {
 		return "", err
 	}
 	defer os.Remove(fresh.Name())
@@ -172,11 +179,56 @@ func (u Updater) Install(ctx context.Context, version string) (file string, err 
 	return file, replace(file, fresh.Name())
 }
 
-// Clean removes the old program that an update left because it still ran.
+// Clean removes what earlier updates left: an old program that still ran, or the files of an
+// update that was stopped.
 func (u Updater) Clean() {
-	if file, err := u.file(); err == nil {
-		removeOld(file)
+	file, err := u.file()
+	if err != nil || len(leftovers(file)) == 0 {
+		return
 	}
+	if done, err := alone(file); err == nil {
+		defer done()
+		clean(file)
+	}
+}
+
+func clean(file string) {
+	for _, left := range leftovers(file) {
+		_ = os.Remove(left)
+	}
+}
+
+func leftovers(file string) (files []string) {
+	dir, prefix := beside(file)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if name := e.Name(); strings.HasPrefix(name, prefix) && strings.Contains(name, ".new") || isOld(filepath.Base(file), name) {
+			files = append(files, filepath.Join(dir, name))
+		}
+	}
+	return files
+}
+
+// beside returns the folder of a program, and how the names of the files for its update start.
+func beside(file string) (dir, prefix string) {
+	return filepath.Dir(file), "." + filepath.Base(file) + "."
+}
+
+// alone lets one process at a time update a program.
+func alone(file string) (done func(), err error) {
+	dir, prefix := beside(file)
+	name := filepath.Join(dir, prefix+"lock")
+	lock := flock.New(name)
+	held, err := lock.TryLock()
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		return nil, fmt.Errorf("%w: %s", ErrFolder, dir)
+	case err != nil:
+		return nil, err
+	case !held:
+		return nil, ErrBusy
+	}
+	return func() { _ = lock.Unlock(); _ = os.Remove(name) }, nil
 }
 
 // ByHand reports whether only the person can install a new version. On a Mac the control
@@ -231,12 +283,12 @@ func (u Updater) sum(ctx context.Context, version string) (string, error) {
 }
 
 // download writes the program of a version, after it compared the archive with its checksum.
-func (u Updater) download(ctx context.Context, version string, to io.Writer) error {
+func (u Updater) download(ctx context.Context, version string, to *os.File) error {
 	want, err := u.sum(ctx, version)
 	if err != nil {
 		return err
 	}
-	archive, err := os.CreateTemp("", u.Program+"-*.archive")
+	archive, err := os.CreateTemp(filepath.Dir(to.Name()), filepath.Base(to.Name())+".*.archive")
 	if err != nil {
 		return err
 	}

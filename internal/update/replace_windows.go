@@ -4,10 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"gosuda.org/webjjonku/internal/sharedfile"
 )
 
 const oldEnding = ".old"
@@ -16,27 +17,26 @@ const oldEnding = ".old"
 // a program that runs, but it lets it have another name.
 func replace(file, fresh string) error {
 	old := fmt.Sprintf("%s.%d%s", file, time.Now().UnixNano(), oldEnding)
-	if err := os.Rename(file, old); err != nil {
+	if err := sharedfile.Replace(file, old); err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			return fmt.Errorf("%w: %w", ErrFolder, err)
 		}
 		return err
 	}
-	if err := os.Rename(fresh, file); err != nil {
-		return errors.Join(err, os.Rename(old, file))
+	if err := sharedfile.Replace(fresh, file); err != nil {
+		if back := sharedfile.Replace(old, file); back != nil {
+			return fmt.Errorf("%w; the old program is now %s: %w", err, old, back)
+		}
+		return err
 	}
 	_ = os.Remove(old) // it works if the program does not run
 	return nil
 }
 
-// removeOld removes the old programs that still ran during an earlier update of a file.
-func removeOld(file string) {
-	entries, _ := os.ReadDir(filepath.Dir(file))
-	for _, e := range entries {
-		number, ours := strings.CutPrefix(e.Name(), filepath.Base(file)+".")
-		number, old := strings.CutSuffix(number, oldEnding)
-		if _, err := strconv.ParseInt(number, 10, 64); ours && old && err == nil {
-			_ = os.Remove(filepath.Join(filepath.Dir(file), e.Name()))
-		}
-	}
+// isOld reports whether a file is a program that still ran during its update.
+func isOld(program, name string) bool {
+	number, ours := strings.CutPrefix(name, program+".")
+	number, old := strings.CutSuffix(number, oldEnding)
+	_, err := strconv.ParseInt(number, 10, 64)
+	return ours && old && err == nil
 }

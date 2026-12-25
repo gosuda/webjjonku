@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"gosuda.org/webjjonku/internal/release"
 	"gosuda.org/webjjonku/internal/update"
 	"gosuda.org/webjjonku/internal/update/updatetest"
 )
@@ -250,4 +254,72 @@ func TestInstallStops(t *testing.T) {
 	if left := updatetest.Beside(t, u.Path); len(left) > 0 || updatetest.Says(t, u.Path) != "0.8.2" {
 		t.Errorf("it leaves %v", left)
 	}
+}
+
+// Two terminals, or a terminal and the control panel, can want the same update.
+func TestOnlyOneUpdateRunsAtATime(t *testing.T) {
+	page, u := installed(t)
+	page.Publish(t, update.CLI, next, updatetest.Program(t, "0.9.0"))
+	release := page.Hold()
+	defer release()
+	first := make(chan error)
+	go func() {
+		_, err := u.Install(t.Context(), next)
+		first <- err
+	}()
+	for len(page.Asked()) == 0 {
+		runtime.Gosched()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, err := u.Install(ctx, next); !errors.Is(err, update.ErrBusy) {
+		t.Errorf("the second update says %v", err)
+	}
+	u.Clean() // another start of the program does not disturb it
+	release()
+	if err := <-first; err != nil {
+		t.Errorf("the first update says %v", err)
+	}
+	if left := updatetest.Beside(t, u.Path); len(left) > 0 || updatetest.Says(t, u.Path) != "0.9.0" {
+		t.Errorf("the updates leave %v and the version %s", left, updatetest.Says(t, u.Path))
+	}
+}
+
+// A computer can stop at any moment.
+func TestTheNextStartRemovesWhatAStoppedUpdateLeft(t *testing.T) {
+	page, u := installed(t)
+	page.Publish(t, update.CLI, next, updatetest.Program(t, "0.9.0"))
+	defer page.Hold()()
+	stopped := exec.Command(os.Args[0], "-test.run", "^TestHelperInstall$")
+	stopped.Env = append(os.Environ(), "HELPER_INSTALL="+u.Path, "HELPER_PAGE="+page.URL)
+	if err := stopped.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for !slices.ContainsFunc(page.Asked(), func(r string) bool { return strings.HasSuffix(r, updatetest.Archive(update.CLI, next)) }) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = stopped.Process.Kill()
+	_ = stopped.Wait()
+	if len(updatetest.Beside(t, u.Path)) == 0 {
+		t.Fatal("the stopped update left nothing, so this test shows nothing")
+	}
+	panel := filepath.Join(filepath.Dir(u.Path), ".webjjonku-gui.1.new") // of another program
+	if err := os.WriteFile(panel, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u.Clean()
+	if left := updatetest.Beside(t, u.Path); len(left) != 1 {
+		t.Errorf("after the next start there are %v", left)
+	}
+}
+
+// TestHelperInstall is the process that TestTheNextStartRemovesWhatAStoppedUpdateLeft stops.
+func TestHelperInstall(t *testing.T) {
+	file := os.Getenv("HELPER_INSTALL")
+	if file == "" {
+		t.Skip("a part of another test")
+	}
+	u := update.Updater{Page: release.Page{URL: os.Getenv("HELPER_PAGE"), Client: http.DefaultClient}, Program: update.CLI, Version: "0.8.2", Path: file}
+	_, err := u.Install(t.Context(), next)
+	t.Error("the update ended:", err)
 }
