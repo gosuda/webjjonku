@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -490,11 +491,14 @@ func (p *profile) canOpen(roots []string, active string) error {
 	return m.Close()
 }
 
-// portFree tries twice, because the same test in another program holds the port for a
-// moment.
+// portFree tries more than once, because the same test in another program holds the port for
+// a moment. On Linux, two tests at the same moment can both fail. The pauses differ, so that
+// they do not meet again.
 func portFree(port int) bool {
-	for try := range 2 {
-		time.Sleep(time.Duration(try) * 50 * time.Millisecond)
+	for try := range 4 {
+		if try > 0 {
+			time.Sleep(20*time.Millisecond + rand.N(60*time.Millisecond))
+		}
 		ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 		if err == nil {
 			return ln.Close() == nil

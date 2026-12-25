@@ -268,8 +268,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if addr == "" {
 		addr = "127.0.0.1:3847"
 	}
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", addr)
+	ln, err := listen(ctx, addr)
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", addr, err)
 	}
@@ -278,6 +277,21 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// listen tries more than once, because the control panel opens a port for a moment to learn
+// if it is free.
+func listen(ctx context.Context, addr string) (ln net.Listener, err error) {
+	var lc net.ListenConfig
+	for try := range 4 {
+		if try > 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if ln, err = lc.Listen(ctx, "tcp", addr); err == nil || ctx.Err() != nil {
+			break
+		}
+	}
+	return ln, err
 }
 
 // StartWithListener starts serving HTTP requests in the background on an arbitrary
