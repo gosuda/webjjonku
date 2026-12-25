@@ -604,6 +604,7 @@ var fsClientErrors = []error{
 	workspace.ErrRootNotFound,
 	workspace.ErrWriteDenied,
 	gitops.ErrSnapshotPending,
+	gitops.ErrWaited,
 	gitops.ErrManagerClosed,
 }
 

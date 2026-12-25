@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/webjjonku/internal/artifact"
@@ -70,13 +71,14 @@ type projectOpen struct {
 	workTree string        // Git reads all files in it, also those outside the project
 	done     chan struct{} // closed at the end of the snapshot
 	err      error         // valid after done
-	again    bool          // an earlier one failed, so no change is refused because of this one
+	cancel   context.CancelCauseFunc
+	inVain   atomic.Bool // a change waited for this one and gave up
 }
 
-func (o *projectOpen) failed() bool {
+func (o *projectOpen) ended() bool {
 	select {
 	case <-o.done:
-		return o.err != nil
+		return true
 	default:
 		return false
 	}
@@ -193,20 +195,41 @@ func (m *CheckpointManager) Close() error {
 	return errors.Join(errs...)
 }
 
-type waitEndCtxKey struct{}
+// Wait controls how the operations of one call wait for other operations on the same
+// repository, and tells what happened. One call uses it at a time.
+type Wait struct {
+	End  time.Time       // the limit for all of them together
+	Gone <-chan struct{} // closes when nobody needs the answer any more, or nil
 
-// ContextWithWaitEnd limits how long all operations under ctx together wait for other
-// operations on the same repository.
-func ContextWithWaitEnd(ctx context.Context, end time.Time) context.Context {
-	return context.WithValue(ctx, waitEndCtxKey{}, end)
+	// Again is set after RecordPreMutation waited and returned ErrWaited. The call changed
+	// nothing yet, so it can start again, and must check everything again.
+	Again bool
+	// Refused is set after the wait was too long.
+	Refused bool
+
+	known []*projectOpen // the call waited for them, so it does not try them again
+}
+
+type waitCtxKey struct{}
+
+func waitOf(ctx context.Context) *Wait {
+	w, _ := ctx.Value(waitCtxKey{}).(*Wait)
+	return w
+}
+
+// ContextWithWait makes all operations under ctx wait as w says.
+func ContextWithWait(ctx context.Context, w *Wait) context.Context {
+	return context.WithValue(ctx, waitCtxKey{}, w)
 }
 
 // wait returns nil when ready gives a value. It gives up when the caller or the manager
-// ends, and at the limit of ContextWithWaitEnd.
+// ends, and at the limits of ContextWithWait.
 func (m *CheckpointManager) wait(ctx context.Context, ready <-chan struct{}) error {
-	if end, ok := ctx.Value(waitEndCtxKey{}).(time.Time); ok {
+	var gone <-chan struct{}
+	if w := waitOf(ctx); w != nil {
+		gone = w.Gone
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, end)
+		ctx, cancel = context.WithDeadline(ctx, w.End)
 		defer cancel()
 	}
 	select {
@@ -219,6 +242,8 @@ func (m *CheckpointManager) wait(ctx context.Context, ready <-chan struct{}) err
 		return nil
 	case <-m.ctx.Done():
 		return ErrManagerClosed
+	case <-gone:
+		return ErrSnapshotPending
 	case <-ctx.Done():
 		return ErrSnapshotPending
 	}
@@ -264,17 +289,47 @@ func (m *CheckpointManager) startProjectOpen(ctx context.Context, repoDir string
 	if m.closed {
 		return nil, ErrManagerClosed
 	}
-	if st.open == nil || st.open.failed() {
-		open := &projectOpen{workTree: workTree(canonicalRepoKey(dir)), done: make(chan struct{}), again: st.open != nil}
-		st.open = open
-		// The snapshot is for all callers, so it does not end with this one.
-		ctx = ContextWithEnv(m.ctx, envFromContext(ctx))
-		m.background.Go(func() {
-			defer close(open.done)
-			open.err = m.takeProjectOpen(ctx, st)
-		})
+	last, w := st.open, waitOf(ctx)
+	if last != nil && (!last.ended() || last.err == nil || last.inVain.Load() || w != nil && slices.Contains(w.known, last)) {
+		return last, nil
 	}
-	return st.open, nil
+	open := &projectOpen{workTree: workTree(canonicalRepoKey(dir)), done: make(chan struct{})}
+	st.open = open
+	// The snapshot is for all callers, so it does not end with this one.
+	ctx, open.cancel = context.WithCancelCause(ContextWithEnv(m.ctx, envFromContext(ctx)))
+	m.background.Go(func() {
+		defer close(open.done)
+		defer open.cancel(nil)
+		open.err = m.takeProjectOpen(ctx, st)
+		if errors.Is(context.Cause(ctx), errProjectClosed) {
+			open.err = errProjectClosed
+		}
+	})
+	return open, nil
+}
+
+// CloseProjects stops the first snapshots of the folders that are not open any more. A
+// complete one stays, for the case that the folder opens again.
+func (m *CheckpointManager) CloseProjects(isOpen func(dir string) bool) {
+	running := map[*repoCheckpointState]*projectOpen{}
+	m.mu.RLock()
+	for _, st := range m.repos {
+		if st.open != nil && !(st.open.ended() && st.open.err == nil) {
+			running[st] = st.open
+		}
+	}
+	m.mu.RUnlock()
+	for st, open := range running {
+		if isOpen(st.repoDir) {
+			continue
+		}
+		open.cancel(errProjectClosed)
+		m.mu.Lock()
+		if st.open == open {
+			st.open = nil
+		}
+		m.mu.Unlock()
+	}
 }
 
 // EnsureProjectOpen waits until the initial synthetic snapshot for repoDir is recorded,
@@ -320,19 +375,34 @@ func (m *CheckpointManager) takeProjectOpen(ctx context.Context, st *repoCheckpo
 // waits for the first snapshots of other projects that read the files of repoDir. With
 // the snapshots, a change waits for no diff, which has its base already. A folder
 // that can have no snapshot, for example because it has no repository, is no error. Git
-// gets another chance at each call after a failure, and only the wait for it is limited.
+// gets another chance at each call after a failure, but not after one that needed so long
+// that a change gave up. Then git_head is the base of the diffs.
 func (m *CheckpointManager) RecordPreMutation(ctx context.Context, repoDir string) error {
 	if err := m.StartProjectOpen(ctx, repoDir); errors.Is(err, ErrManagerClosed) {
 		return fmt.Errorf("nothing was changed: %w", err)
 	}
+	w, waited := waitOf(ctx), false
 	for _, open := range m.opensWith(repoDir) {
-		err := m.waitProjectOpen(ctx, open)
-		if open.again && errors.Is(err, ErrSnapshotPending) && ctx.Err() == nil {
+		if open.ended() {
 			continue
 		}
-		if errors.Is(err, ErrSnapshotPending) || errors.Is(err, ErrManagerClosed) {
+		err := m.waitProjectOpen(ctx, open)
+		if pending := errors.Is(err, ErrSnapshotPending); pending || errors.Is(err, ErrManagerClosed) {
+			if w != nil && pending {
+				w.Refused = true
+				if !time.Now().Before(w.End) {
+					open.inVain.Store(true)
+				}
+			}
 			return fmt.Errorf("nothing was changed: %w", err)
 		}
+		if w != nil {
+			w.known, waited = append(w.known, open), true
+		}
+	}
+	if waited {
+		w.Again = true
+		return fmt.Errorf("nothing was changed: %w", ErrWaited)
 	}
 	return nil
 }

@@ -202,6 +202,17 @@ func handleWriteStdin(deps *Deps) func(ctx context.Context, rawArgs json.RawMess
 	}
 }
 
+// HasInput reports whether a call of write_stdin sends text to its command. Other calls only
+// read or stop it.
+func HasInput(rawArgs json.RawMessage) bool {
+	var args struct {
+		Chars     string `json:"chars"`
+		ForceKill bool   `json:"force_kill"`
+	}
+	_ = json.Unmarshal(rawArgs, &args)
+	return args.Chars != "" && args.Chars != "\u0003" && !args.ForceKill
+}
+
 func resolveExecWorkdir(ws *workspace.Manager, chatID, workspaceRef, requested string) (root, workdir string, err error) {
 	const attachFirst = "attach a workspace before running exec_command"
 	if strings.TrimSpace(workspaceRef) == "" {

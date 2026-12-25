@@ -596,6 +596,10 @@ func (r *Runtime) AttachMount(ctx context.Context, mount workspace.Mount) (works
 
 func (r *Runtime) DetachMount(ctx context.Context, id string) error {
 	change, err := r.workspace.DetachMountWithChange(id)
+	r.checkpoints.CloseProjects(func(dir string) bool {
+		_, err := r.workspace.ResolvePath(dir)
+		return err == nil
+	})
 	r.moveArtifacts()
 	if change.Before != change.After {
 		r.OnWorkspaceSwitch(ctx, change.After)

@@ -659,8 +659,7 @@ func (s *Server) serveMagicMCP(w http.ResponseWriter, r *http.Request, boundPort
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	req := normalizeMCPAccept(r)
-	s.streamableHandler.ServeHTTP(w, req)
+	s.callMCP(w, normalizeMCPAccept(r))
 }
 
 func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
@@ -692,8 +691,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req := normalizeMCPAccept(r)
-	s.streamableHandler.ServeHTTP(w, req)
+	s.callMCP(w, normalizeMCPAccept(r))
 }
 
 func (s *Server) checkRateLimit(w http.ResponseWriter, r *http.Request, limiter *keyedLimiter) bool {
@@ -725,6 +723,13 @@ func (s *Server) effectivePublicBaseURL(r *http.Request) string {
 		scheme = "https"
 	}
 	return normalizePublicBase(scheme + "://" + r.Host + s.basePath)
+}
+
+// callMCP answers one call. The MCP library does not end a call together with its request, so
+// the tools get to know when the client is gone.
+func (s *Server) callMCP(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	s.streamableHandler.ServeHTTP(w, r.WithContext(chatctx.WithClientGone(ctx, ctx.Done())))
 }
 
 func normalizeMCPAccept(r *http.Request) *http.Request {

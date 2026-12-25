@@ -45,6 +45,10 @@ var (
 	ErrManagerClosed = errors.New("checkpoint manager is closed")
 	// ErrSnapshotPending indicates that Git still reads the files of a repository.
 	ErrSnapshotPending = errors.New("a Git snapshot of this project is not ready yet; try again in a minute")
+	// ErrWaited indicates that a change waited for a snapshot, see Wait.
+	ErrWaited = errors.New("files, permissions, and folders can be different now; look at them again")
+	// errProjectClosed ends the first snapshot of a folder that closed.
+	errProjectClosed = errors.New("the folder is closed")
 )
 
 // CommitRequest configures a git commit operation.
