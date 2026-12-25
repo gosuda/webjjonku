@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"gosuda.org/webjjonku/internal/chatctx"
+	"gosuda.org/webjjonku/internal/settings"
 )
 
 const (
@@ -60,6 +61,9 @@ type Mount struct {
 	Env      []string `json:"-"`
 	GitName  string   `json:"gitName,omitempty"`
 	GitEmail string   `json:"gitEmail,omitempty"`
+	// Target is the settings.Target of Root when the folder opened. Root can become a link
+	// to another folder later.
+	Target string `json:"-"`
 }
 
 // ResolvedPath is a verified canonical path contained inside an allowed workspace root.
@@ -169,9 +173,10 @@ func NewManager(roots []string, activeRoot string, opts ...Option) (*Manager, er
 		if !m.hasRootLocked(canon) {
 			m.roots = append(m.roots, canon)
 			m.mounts = append(m.mounts, &Mount{
-				ID:    "static:" + canon,
-				Alias: m.uniqueAliasLocked(filepath.Base(canon)),
-				Root:  canon,
+				ID:     "static:" + canon,
+				Alias:  m.uniqueAliasLocked(filepath.Base(canon)),
+				Root:   canon,
+				Target: settings.Target(canon),
 			})
 		}
 	}
@@ -216,9 +221,10 @@ func (m *Manager) AddRoot(dir string) (string, error) {
 	if !m.hasRootLocked(canon) {
 		m.roots = append(m.roots, canon)
 		m.mounts = append(m.mounts, &Mount{
-			ID:    "static:" + canon,
-			Alias: m.uniqueAliasLocked(filepath.Base(canon)),
-			Root:  canon,
+			ID:     "static:" + canon,
+			Alias:  m.uniqueAliasLocked(filepath.Base(canon)),
+			Root:   canon,
+			Target: settings.Target(canon),
 		})
 	}
 	return canon, nil

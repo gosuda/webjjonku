@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"gosuda.org/webjjonku/internal/mcpserver"
 	"gosuda.org/webjjonku/internal/platform"
 	"gosuda.org/webjjonku/internal/relay"
+	"gosuda.org/webjjonku/internal/settings"
 	"gosuda.org/webjjonku/internal/transport"
 	"gosuda.org/webjjonku/internal/tunnel"
 	_ "gosuda.org/webjjonku/internal/tunnel/portal"
@@ -57,6 +59,8 @@ type Hub struct {
 	configDir   string
 	profile     string
 	keepHub     bool
+	portSaved   bool     // a person chose the port for the next start
+	kept        []string // folders that were saved during this run
 	idleTimeout time.Duration
 	logger      zerolog.Logger
 	onEvent     func(Event)
@@ -64,6 +68,9 @@ type Hub struct {
 	lockHandle   *lock.Handle
 	ipcToken     string
 	runtime      *mcpserver.Runtime
+	bootCfg      *config.Config
+	runRoots     []string          // folders of the start command that were not saved then
+	targets      map[string]string // the folder that each saved entry led to when this run read it
 	authEngine   *auth.Engine
 	transportSrv *transport.Server
 	ipcLn        net.Listener
@@ -75,19 +82,21 @@ type Hub struct {
 	tunnelProvider string
 	relayURL       string
 	tunnelState    string
-	relayConnected atomic.Bool
+	relayConnected bool
 	ctx            context.Context
 	cancel         context.CancelFunc
 
-	mu        sync.Mutex
-	lockMu    sync.Mutex
-	nextSubID uint64
-	subs      map[uint64]*subscriber
-	attachers int
-	hadAttach bool
-	idleTimer *time.Timer
-	closed    bool
-	wg        sync.WaitGroup
+	mu     sync.Mutex
+	lockMu sync.Mutex
+	// settingsMu lets one change of settings open and close folders at a time.
+	settingsMu sync.Mutex
+	nextSubID  uint64
+	subs       map[uint64]*subscriber
+	attachers  int
+	hadAttach  bool
+	idleTimer  *time.Timer
+	closed     bool
+	wg         sync.WaitGroup
 }
 
 type boot struct {
@@ -259,16 +268,17 @@ func profileRoute(cfg *config.Config, profile, provider string) (prefix, relayUR
 	return config.ProfilePathPrefix(prefix, profile), relayURL
 }
 
-func (b *boot) authConfig() config.AuthConfig {
-	effectiveAuthCfg := b.cfg.Auth
-	if b.tunnelProvider == config.TunnelProviderPortal {
-		effectiveAuthCfg.MagicLinkEnabled = false
-		if !effectiveAuthCfg.OAuthEnabled && !effectiveAuthCfg.BearerEnabled {
-			effectiveAuthCfg.OAuthEnabled = true
-			effectiveAuthCfg.BearerEnabled = true
+// EffectiveAuth returns the sign-in methods in effect with a tunnel provider. Portal
+// uses Local TLS with OAuth 2.1 or Bearer (/mcp) only.
+func EffectiveAuth(authCfg config.AuthConfig, provider string) config.AuthConfig {
+	if provider == config.TunnelProviderPortal {
+		authCfg.MagicLinkEnabled = false
+		if !authCfg.OAuthEnabled && !authCfg.BearerEnabled {
+			authCfg.OAuthEnabled = true
+			authCfg.BearerEnabled = true
 		}
 	}
-	return effectiveAuthCfg
+	return authCfg
 }
 
 func (b *boot) startTransport() error {
@@ -277,7 +287,7 @@ func (b *boot) startTransport() error {
 	authEngine, err := auth.NewEngine(auth.Options{
 		ConfigDir:  b.configDir,
 		Profile:    b.profile,
-		AuthConfig: b.authConfig(),
+		AuthConfig: EffectiveAuth(b.cfg.Auth, b.tunnelProvider),
 		TrustProxy: b.cfg.TrustProxy,
 	})
 	if err != nil {
@@ -374,6 +384,7 @@ func (b *boot) startIPC() error {
 func (b *boot) buildHub() {
 	hubCtx, hubCancel := context.WithCancel(b.parentCtx)
 	b.hubCtx = hubCtx
+	runRoots, targets := b.folders()
 	h := &Hub{
 		configDir:      b.configDir,
 		profile:        b.profile,
@@ -384,6 +395,9 @@ func (b *boot) buildHub() {
 		lockHandle:     b.lockHandle,
 		ipcToken:       b.lockHandle.Info().IPCToken,
 		runtime:        b.rt,
+		bootCfg:        b.rt.Config(),
+		runRoots:       runRoots,
+		targets:        targets,
 		authEngine:     b.authEngine,
 		transportSrv:   b.transportSrv,
 		ipcLn:          b.ipcLn,
@@ -413,6 +427,25 @@ func (b *boot) buildHub() {
 	}
 }
 
+// folders returns the folders of the start command that are not saved, and the folder of
+// each saved entry. It takes the first ones from the workspace, because the start command
+// can also name one with a path such as ".".
+func (b *boot) folders() (run []string, targets map[string]string) {
+	targets = map[string]string{}
+	for _, m := range b.rt.Workspace().Mounts() {
+		run = append(run, m.Target)
+	}
+	saved, err := config.Load(b.configDir)
+	if err != nil {
+		return run, targets
+	}
+	for _, entry := range saved.Roots {
+		targets[entry] = settings.Target(entry)
+		run = without(run, []string{targets[entry]})
+	}
+	return run, targets
+}
+
 func (b *boot) shouldTunnel() bool {
 	switch b.tunnelProvider {
 	case config.TunnelProviderRelay:
@@ -437,25 +470,38 @@ func (b *boot) startTunnel() {
 		OnEvent:       b.onTunnel,
 	})
 	if tErr != nil {
-		b.rt.RecordFailure(failure.Input{
-			Class:     failure.ClassRelay,
-			Component: b.tunnelProvider,
-			Error:     tErr.Error(),
-			Detail:    "tunnel init",
+		b.onTunnel(tunnel.Event{
+			Time: time.Now().UTC(), State: tunnel.StateFailed, Provider: b.tunnelProvider,
+			Summary: "tunnel init", Err: tErr,
 		})
 		b.logger.Warn().Err(tErr).Str("provider", b.tunnelProvider).Msg("failed to initialize tunnel provider")
 		return
 	}
 	b.h.wg.Go(func() {
 		if runErr := tp.Run(b.hubCtx); runErr != nil && b.hubCtx.Err() == nil {
+			if !b.tunnelFailed() {
+				b.onTunnel(tunnel.Event{
+					Time: time.Now().UTC(), State: tunnel.StateFailed, Provider: b.tunnelProvider,
+					Summary: "tunnel run", Err: runErr,
+				})
+			}
 			b.logger.Warn().Err(runErr).Str("provider", b.tunnelProvider).Msg("tunnel provider exited with error")
 		}
 	})
 }
 
+// tunnelFailed reports whether the provider already said that the connection failed.
+func (b *boot) tunnelFailed() bool {
+	b.h.mu.Lock()
+	defer b.h.mu.Unlock()
+	return b.h.tunnelState == string(tunnel.StateFailed)
+}
+
 func (b *boot) onTunnel(ev tunnel.Event) {
+	if ev.State == tunnel.StateReady {
+		b.applyTunnelReady(ev) // first, so that a connected Hub has its address
+	}
 	b.noteTunnel(ev)
-	b.applyTunnelState(ev)
 	event, ok := tunnelEventToHubEvent(ev)
 	if !ok {
 		return
@@ -464,22 +510,19 @@ func (b *boot) onTunnel(ev tunnel.Event) {
 	b.h.broadcast(event)
 }
 
+// noteTunnel stores the state for Status.
 func (b *boot) noteTunnel(ev tunnel.Event) {
 	b.h.mu.Lock()
 	defer b.h.mu.Unlock()
-	b.h.tunnelState = string(ev.State)
+	// The certificate monitor can warn during the wait for the server, which goes on.
+	if ev.State != tunnel.StateWarning || b.h.tunnelState != string(tunnel.StatePendingApproval) {
+		b.h.tunnelState = string(ev.State)
+	}
 	if ev.RelayURL != "" {
 		b.h.relayURL = ev.RelayURL
 	}
-}
-
-func (b *boot) applyTunnelState(ev tunnel.Event) {
-	switch ev.State {
-	case tunnel.StateReady:
-		b.h.relayConnected.Store(true)
-		b.applyTunnelReady(ev)
-	case tunnel.StateConnecting, tunnel.StatePendingApproval, tunnel.StateDisconnected, tunnel.StateFailed:
-		b.h.relayConnected.Store(false)
+	if ev.State != tunnel.StateWarning { // a warning changes nothing about whether it works
+		b.h.relayConnected = ev.State == tunnel.StateReady
 	}
 }
 
@@ -601,7 +644,16 @@ func (h *Hub) Status() Status {
 	h.mu.Lock()
 	relayURL := h.relayURL
 	tunnelState := h.tunnelState
+	connected := h.relayConnected
+	keepsRunning := h.keepHub
+	portSaved := h.portSaved
+	kept := slices.Clone(h.kept)
 	h.mu.Unlock()
+	cfg := h.runtime.Config()
+	boot := *h.bootCfg
+	if portSaved || cfg.Port == info.Port {
+		boot.Port = info.Port // the Hub listens there, also after a start with --port 0
+	}
 	return Status{
 		Profile:        h.profile,
 		ConfigDir:      h.configDir,
@@ -611,7 +663,7 @@ func (h *Hub) Status() Status {
 		LocalBaseURL:   h.localBaseURL,
 		PublicBaseURL:  h.transportSrv.PublicBaseURL(),
 		RelayURL:       relayURL,
-		RelayConnected: h.relayConnected.Load(),
+		RelayConnected: connected,
 		TunnelProvider: h.tunnelProvider,
 		TunnelState:    tunnelState,
 		MagicURL:       h.authEngine.MagicURL(),
@@ -620,7 +672,13 @@ func (h *Hub) Status() Status {
 		ApproveKey:     h.authEngine.ApproveKey(),
 		Auth:           h.authEngine.Status(),
 		Mounts:         h.runtime.Workspace().Mounts(),
-		Config:         h.runtime.Config(),
+		Config:         cfg,
+
+		AcceptsSettings: true,
+		KeepsRunning:    keepsRunning,
+		KeptFolders:     kept,
+		MainFolder:      h.runtime.ActiveRoot(),
+		RestartPending:  settings.Pending(&boot, cfg),
 	}
 }
 
@@ -643,14 +701,28 @@ func (h *Hub) applyConfigPatch(p *ConfigPatch) error {
 	if p == nil {
 		return errors.New("missing configPatch")
 	}
-	_, err := h.runtime.UpdateConfig(func(cfg *config.Config) error {
+	change := func(cfg *config.Config) error {
 		if err := patchWriteTunnel(cfg, p); err != nil {
 			return err
 		}
 		patchShieldConfig(cfg, p)
 		patchRelaySnap(cfg, p)
+		if len(p.Settings) == 0 {
+			return nil // UpdateConfig checks the fields of a command
+		}
+		return settings.Apply(cfg, p.Settings)
+	}
+	if len(p.Settings) > 0 {
+		if err := h.applySettings(change); err != nil {
+			return err
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		_, port := p.Settings["port"]
+		h.portSaved = h.portSaved || port
 		return nil
-	})
+	}
+	_, err := h.runtime.UpdateConfig(change)
 	return err
 }
 

@@ -414,19 +414,37 @@ func (r *Runtime) Config() *config.Config {
 	return cloneConfig(r.cfg)
 }
 
+// UpdateConfig changes the running config and saves all of it.
 func (r *Runtime) UpdateConfig(mutate func(*config.Config) error) (*config.Config, error) {
+	return r.updateConfig(mutate, false)
+}
+
+// UpdateSaved makes the same change to the running config and to config.json, each on
+// its own, so that the options of one run do not become permanent.
+func (r *Runtime) UpdateSaved(mutate func(*config.Config) error) (*config.Config, error) {
+	return r.updateConfig(mutate, true)
+}
+
+func (r *Runtime) updateConfig(mutate func(*config.Config) error, keepFile bool) (*config.Config, error) {
 	r.mu.Lock()
 	next := cloneConfig(r.cfg)
-	if err := mutate(next); err != nil {
-		r.mu.Unlock()
-		return nil, err
-	}
-	if err := next.Validate(); err != nil {
+	if err := changeConfig(next, mutate); err != nil {
 		r.mu.Unlock()
 		return nil, err
 	}
 	if r.configDir != "" {
-		if err := config.SaveAtomic(r.configDir, next); err != nil {
+		saved := next
+		if keepFile {
+			var err error
+			if saved, err = config.Load(r.configDir); err == nil {
+				err = changeConfig(saved, mutate)
+			}
+			if err != nil {
+				r.mu.Unlock()
+				return nil, err
+			}
+		}
+		if err := config.SaveAtomic(r.configDir, saved); err != nil {
 			r.mu.Unlock()
 			return nil, fmt.Errorf("save config atomically: %w", err)
 		}
@@ -446,6 +464,13 @@ func (r *Runtime) UpdateConfig(mutate func(*config.Config) error) (*config.Confi
 	}
 
 	return resultCopy, nil
+}
+
+func changeConfig(cfg *config.Config, mutate func(*config.Config) error) error {
+	if err := mutate(cfg); err != nil {
+		return err
+	}
+	return cfg.Validate()
 }
 
 func (r *Runtime) SetForceReadOnlyAnnotations(enabled bool) error {
@@ -571,10 +596,23 @@ func (r *Runtime) AttachMount(ctx context.Context, mount workspace.Mount) (works
 
 func (r *Runtime) DetachMount(ctx context.Context, id string) error {
 	change, err := r.workspace.DetachMountWithChange(id)
+	r.moveArtifacts()
 	if change.Before != change.After {
 		r.OnWorkspaceSwitch(ctx, change.After)
 	}
 	return err
+}
+
+// moveArtifacts keeps new long outputs, which come from all projects, out of a folder that
+// closed.
+func (r *Runtime) moveArtifacts() {
+	root := r.artifactStore.Root()
+	if root == r.configDir {
+		return
+	}
+	if _, err := r.workspace.ResolvePath(root); err != nil {
+		r.artifactStore.MoveTo(r.configDir)
+	}
 }
 
 // OnWorkspaceSwitch updates per-root stores (search, skills, checkpoints)

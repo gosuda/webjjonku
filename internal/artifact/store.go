@@ -67,37 +67,48 @@ type ProcessedOutput struct {
 // Store manages thread-safe atomic artifact spills under
 // <workspaceRoot>/.webjjonku/artifacts/<sessionID>/<N>.log.
 type Store struct {
-	mu              sync.RWMutex // guards nextID, scannedSessions, entries
-	baseDir         string
-	nextID          int
-	scannedSessions map[string]bool
-	entries         map[int]ArtifactMeta
+	mu          sync.RWMutex // guards all fields
+	root        string       // the folder with the new artifacts; each entry has a path of its own
+	nextID      int
+	scannedDirs map[string]bool
+	entries     map[int]ArtifactMeta
 }
 
 // NewStore creates a Store rooted at workspaceRoot.
 func NewStore(workspaceRoot string) *Store {
-	baseDir := ""
-	if strings.TrimSpace(workspaceRoot) != "" {
-		baseDir = filepath.Join(workspaceRoot, ".webjjonku", "artifacts")
-	}
 	s := &Store{
-		baseDir:         baseDir,
-		nextID:          1,
-		scannedSessions: make(map[string]bool),
-		entries:         make(map[int]ArtifactMeta),
+		nextID:      1,
+		scannedDirs: make(map[string]bool),
+		entries:     make(map[int]ArtifactMeta),
 	}
-	if baseDir != "" {
-		s.scanExistingRootLocked()
-	}
+	s.MoveTo(workspaceRoot)
 	return s
 }
+
+// MoveTo makes the store write new artifacts under workspaceRoot. The earlier ones stay
+// readable where they are.
+func (s *Store) MoveTo(workspaceRoot string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.root = ""
+	if strings.TrimSpace(workspaceRoot) != "" {
+		s.root = workspaceRoot
+		s.scanExistingRootLocked()
+	}
+}
+
+// Root returns the folder that new artifacts go to, or an empty string.
+func (s *Store) Root() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.root
+}
+
+func artifactsDir(root string) string { return filepath.Join(root, ".webjjonku", "artifacts") }
 
 // Spill writes raw bytes atomically to <workspaceRoot>/.webjjonku/artifacts/<sessionID>/<N>.log,
 // enforcing the 16 MiB disk cap (3 MiB head + 13 MiB rolling tail).
 func (s *Store) Spill(sessionID string, raw []byte) (ArtifactRef, error) {
-	if s == nil || s.baseDir == "" {
-		return ArtifactRef{}, ErrStoreUnavailable
-	}
 	totalBytes := int64(len(raw))
 	if totalBytes <= MaxDiskBytes {
 		return s.SpillParts(sessionID, raw, nil, totalBytes, 0)
@@ -112,14 +123,18 @@ func (s *Store) Spill(sessionID string, raw []byte) (ArtifactRef, error) {
 // When droppedBytes > 0, an explicit truncation marker is inserted between head
 // and tail; when droppedBytes == 0, no truncation marker is inserted.
 func (s *Store) SpillParts(sessionID string, head, tail []byte, totalBytes, droppedBytes int64) (ArtifactRef, error) {
-	if s == nil || s.baseDir == "" {
+	if s == nil {
+		return ArtifactRef{}, ErrStoreUnavailable
+	}
+	root := s.Root()
+	if root == "" {
 		return ArtifactRef{}, ErrStoreUnavailable
 	}
 	if err := validateSessionID(sessionID); err != nil {
 		return ArtifactRef{}, err
 	}
 
-	sessionDir := filepath.Join(s.baseDir, sessionID)
+	sessionDir := filepath.Join(artifactsDir(root), sessionID)
 	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
 		return ArtifactRef{}, fmt.Errorf("create artifact dir %q: %w", sessionDir, err)
 	}
@@ -130,9 +145,9 @@ func (s *Store) SpillParts(sessionID string, head, tail []byte, totalBytes, drop
 	}
 
 	s.mu.Lock()
-	if !s.scannedSessions[sessionID] {
+	if !s.scannedDirs[sessionDir] {
 		s.scanSessionDirLocked(sessionDir)
-		s.scannedSessions[sessionID] = true
+		s.scannedDirs[sessionDir] = true
 	}
 	s.mu.Unlock()
 
@@ -326,7 +341,8 @@ func ProcessCommandOutput(store *Store, sessionID, cmd string, exitCode int, raw
 }
 
 func (s *Store) scanExistingRootLocked() {
-	entries, err := os.ReadDir(s.baseDir)
+	dir := artifactsDir(s.root)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
@@ -338,8 +354,9 @@ func (s *Store) scanExistingRootLocked() {
 		if validateSessionID(name) != nil {
 			continue
 		}
-		s.scanSessionDirLocked(filepath.Join(s.baseDir, name))
-		s.scannedSessions[name] = true
+		sessionDir := filepath.Join(dir, name)
+		s.scanSessionDirLocked(sessionDir)
+		s.scannedDirs[sessionDir] = true
 	}
 }
 

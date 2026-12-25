@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -325,4 +326,33 @@ func TestMountsAliasRoutingEnvIsolationAndDotGitGuard(t *testing.T) {
 	checkMountEnv(t, f)
 	detachMounts(t, f)
 	checkDotGitGuard(t, f)
+}
+
+func TestRenameMountKeepsTheFolderAndDropsTheTerminal(t *testing.T) {
+	t.Parallel()
+	mgr, err := NewManager(nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+	root := t.TempDir()
+	old, err := mgr.AttachMount(Mount{ID: "terminal", Alias: "shop", Root: root, Env: []string{"TOKEN=x"}, GitEmail: "a@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.AttachMount(Mount{ID: "other", Root: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ids := range [][2]string{{"missing", "new"}, {"terminal", "other"}} {
+		if err := mgr.RenameMount(ids[0], ids[1]); !errors.Is(err, ErrRootNotFound) {
+			t.Fatalf("%q to %q: %v", ids[0], ids[1], err)
+		}
+	}
+	if err := mgr.RenameMount("terminal", "new"); err != nil {
+		t.Fatal(err)
+	}
+	want := Mount{ID: "new", Alias: "shop", Root: old.Root, Target: old.Target}
+	if got := mgr.Mounts()[0]; !reflect.DeepEqual(got, want) || mgr.EnvForPath(old.Root) != nil || mgr.ActiveRoot() != old.Root {
+		t.Fatalf("%+v, want %+v", got, want)
+	}
 }

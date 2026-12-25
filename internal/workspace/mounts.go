@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"gosuda.org/webjjonku/internal/settings"
 )
 
 // MountChange records the default root on either side of a single mount mutation.
@@ -30,6 +32,7 @@ func (m *Manager) attachMount(in Mount, validate func(string) (string, error)) (
 	if err != nil {
 		return Mount{}, MountChange{}, err
 	}
+	target := settings.Target(canon)
 	aliasBase := sanitizeMountAlias(in.Alias)
 	if aliasBase == "" {
 		aliasBase = sanitizeMountAlias(filepath.Base(canon))
@@ -74,6 +77,7 @@ func (m *Manager) attachMount(in Mount, validate func(string) (string, error)) (
 		Env:      envCopy,
 		GitName:  strings.TrimSpace(in.GitName),
 		GitEmail: strings.TrimSpace(in.GitEmail),
+		Target:   target,
 	}
 	m.mounts = append(m.mounts, mt)
 	if !m.hasRootLocked(canon) {
@@ -94,6 +98,7 @@ func (m *Manager) attachMount(in Mount, validate func(string) (string, error)) (
 		Root:     mt.Root,
 		GitName:  mt.GitName,
 		GitEmail: mt.GitEmail,
+		Target:   mt.Target,
 	}, MountChange{Before: before, After: m.activeRoot}, closeErr
 }
 
@@ -120,6 +125,21 @@ func (m *Manager) DetachMountWithChange(id string) (MountChange, error) {
 	root := m.removeMountLocked(idx)
 	err := m.releaseMountRootLocked(root)
 	return MountChange{Before: before, After: m.activeRoot}, err
+}
+
+// RenameMount gives a mount another ID and wipes what it got from its terminal. The mount
+// stays open all the time, so that no chat loses its folder.
+func (m *Manager) RenameMount(id, newID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := m.findMountIndexLocked(id)
+	if idx < 0 || m.findMountIndexLocked(newID) >= 0 {
+		return fmt.Errorf("mount %q: %w", id, ErrRootNotFound)
+	}
+	mt := m.mounts[idx]
+	clear(mt.Env)
+	mt.ID, mt.Env, mt.GitName, mt.GitEmail = newID, nil, "", ""
+	return nil
 }
 
 func (m *Manager) findMountIndexLocked(id string) int {
@@ -162,6 +182,7 @@ func (m *Manager) Mounts() []Mount {
 			Root:     mt.Root,
 			GitName:  mt.GitName,
 			GitEmail: mt.GitEmail,
+			Target:   mt.Target,
 		})
 	}
 	return out

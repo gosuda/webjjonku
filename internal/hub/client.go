@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -168,58 +169,182 @@ func EnsureHubAndAttach(ctx context.Context, resolvedConfigDir string, attachReq
 		return nil, err
 	}
 
-	bin := strings.TrimSpace(spawnOpts.BinaryPath)
+	// A Hub that needs longer goes on, so that the next `up` finds it.
+	_, _, err = startHub(ctx, resolvedConfigDir, spawnOpts, true, func() (*Status, error) {
+		if sess, err = Attach(ctx, resolvedConfigDir, attachReq); err != nil {
+			return nil, err
+		}
+		return &sess.Status, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// StartDetached starts a background Hub without attaching a directory, and waits until
+// it answers. It returns the running Hub's status if another process started it first, and
+// own is false then. The process that it starts survives only as the Hub that answers.
+func StartDetached(ctx context.Context, resolvedConfigDir string, spawnOpts SpawnHubOptions) (st *Status, own bool, err error) {
+	ask := func() (*Status, error) { return QueryStatus(ctx, resolvedConfigDir) }
+	if st, err := ask(); err == nil {
+		return st, false, nil
+	}
+	return startHub(ctx, resolvedConfigDir, spawnOpts, false, ask)
+}
+
+// startHub starts a Hub and asks until one answers, or until its own stops with a reason.
+// With patient, its own Hub goes on after the timeout or the end of ctx.
+func startHub(ctx context.Context, configDir string, opts SpawnHubOptions, patient bool, ask func() (*Status, error)) (st *Status, own bool, err error) {
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return nil, false, fmt.Errorf("create config directory: %w", err)
+	}
+	reason, err := os.CreateTemp(configDir, ".hub-start-*.txt")
+	if err != nil {
+		return nil, false, fmt.Errorf("create startup error file: %w", err)
+	}
+	defer func() { _ = os.Remove(reason.Name()) }()
+	if err := reason.Close(); err != nil {
+		return nil, false, err
+	}
+
+	opts.ExtraArgs = append(slices.Clone(opts.ExtraArgs), "--start-error-file", reason.Name())
+	timeout := time.After(opts.startupTimeout())
+	for {
+		child, err := spawnChild(ctx, opts)
+		if err != nil {
+			return nil, false, err
+		}
+		giveUp := func(err error) (*Status, bool, error) {
+			if !patient {
+				child.kill()
+			}
+			return nil, false, err
+		}
+		lastErr := ErrHubOffline
+		for stopped := false; !stopped; {
+			select {
+			case <-ctx.Done():
+				return giveUp(ctx.Err())
+			case <-timeout:
+				return giveUp(fmt.Errorf("timed out waiting for profile hub to start: %w", lastErr))
+			case <-child.exited:
+				stopped = true
+			case <-time.After(50 * time.Millisecond):
+			}
+			if st, lastErr = ask(); lastErr == nil {
+				own := st.PID == child.pid
+				if !own {
+					// It would become a Hub that nobody asked for if the other one stops
+					// before it looks at the lock.
+					child.kill()
+				}
+				return st, own, nil
+			}
+		}
+		text, _ := os.ReadFile(reason.Name())
+		if len(text) == 0 {
+			return nil, false, errors.New("the hub stopped during startup")
+		}
+		// lock.ReadLive holds the profile lock for a moment, so a status query from any
+		// process can make a new Hub stop with this error. Start it again.
+		if string(text) != lock.ErrAlreadyRunning.Error() {
+			return nil, false, errors.New(string(text))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// child is a started Hub process. A caller can live for days, so it collects its children.
+type child struct {
+	pid    int
+	kill   func() // returns when the process is gone
+	exited <-chan struct{}
+}
+
+func spawnChild(ctx context.Context, opts SpawnHubOptions) (*child, error) {
+	cmd, err := spawnHub(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_ = cmd.Wait()
+	}()
+	return &child{
+		pid:    cmd.Process.Pid,
+		exited: exited,
+		kill: func() {
+			_ = cmd.Process.Kill()
+			<-exited
+		},
+	}, nil
+}
+
+// maxStartError bounds the reason that a Hub reports for a failed start.
+const maxStartError = 4 << 10
+
+// ReportStartError writes the reason for a failed start where startHub reads it. The file is
+// gone if nobody waits any longer.
+func ReportStartError(path string, cause error) error {
+	text := cause.Error()
+	if len(text) > maxStartError {
+		text = strings.ToValidUTF8(text[:maxStartError], "")
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(text)
+	return errors.Join(err, f.Close())
+}
+
+func (o SpawnHubOptions) startupTimeout() time.Duration {
+	if o.StartupTimeout > 0 {
+		return o.StartupTimeout
+	}
+	return 8 * time.Second
+}
+
+// spawnHub starts the hidden `_hub` command, detached from this terminal.
+func spawnHub(ctx context.Context, opts SpawnHubOptions) (*exec.Cmd, error) {
+	bin := strings.TrimSpace(opts.BinaryPath)
 	if bin == "" {
-		exe, exeErr := os.Executable()
-		if exeErr != nil {
-			return nil, fmt.Errorf("resolve executable: %w", exeErr)
+		exe, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("resolve executable: %w", err)
 		}
 		bin = exe
 	}
 
 	args := []string{"_hub"}
-	if strings.TrimSpace(spawnOpts.ConfigDir) != "" {
-		args = append(args, "--config-dir", spawnOpts.ConfigDir)
+	if strings.TrimSpace(opts.ConfigDir) != "" {
+		args = append(args, "--config-dir", opts.ConfigDir)
 	}
-	if strings.TrimSpace(spawnOpts.Profile) != "" {
-		args = append(args, "--profile", spawnOpts.Profile)
+	if strings.TrimSpace(opts.Profile) != "" {
+		args = append(args, "--profile", opts.Profile)
 	}
-	args = append(args, spawnOpts.ExtraArgs...)
+	args = append(args, opts.ExtraArgs...)
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	cmd := exec.CommandContext(context.WithoutCancel(ctx), bin, args...)
-	if len(spawnOpts.ExtraEnv) > 0 {
-		cmd.Env = append(os.Environ(), spawnOpts.ExtraEnv...)
+	if len(opts.ExtraEnv) > 0 {
+		cmd.Env = append(os.Environ(), opts.ExtraEnv...)
 	}
 	configureDetachedProcess(cmd)
-
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("spawn background hub: %w", err)
 	}
-	// Release child handle so it runs independently of this terminal.
-	_ = cmd.Process.Release()
-
-	timeout := spawnOpts.StartupTimeout
-	if timeout <= 0 {
-		timeout = 8 * time.Second
-	}
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		sess, err := Attach(ctx, resolvedConfigDir, attachReq)
-		if err == nil {
-			return sess, nil
-		}
-		lastErr = err
-		time.Sleep(50 * time.Millisecond)
-	}
-	return nil, fmt.Errorf("timed out waiting for profile hub to start: %w", lastErr)
+	return cmd, nil
 }
+
+const (
+	replyTimeout    = 5 * time.Second
+	settingsTimeout = 15 * time.Second // the Hub also opens and closes folders
+)
 
 func sendOnce(ctx context.Context, configDir string, req Request) (*Status, error) {
 	info, conn, err := dialLiveHub(ctx, configDir)
@@ -229,7 +354,15 @@ func sendOnce(ctx context.Context, configDir string, req Request) (*Status, erro
 	defer conn.Close()
 
 	req.Token = info.IPCToken
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	limit := replyTimeout
+	if req.ConfigPatch != nil && len(req.ConfigPatch.Settings) > 0 {
+		limit = settingsTimeout
+	}
+	deadline := time.Now().Add(limit)
+	if earlier, ok := ctx.Deadline(); ok && earlier.Before(deadline) {
+		deadline = earlier
+	}
+	_ = conn.SetDeadline(deadline)
 	if err := writeIPCMessage(conn, req); err != nil {
 		return nil, err
 	}

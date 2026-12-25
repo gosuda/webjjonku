@@ -1,13 +1,11 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,26 +14,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"gosuda.org/webjjonku/internal/config"
-	"gosuda.org/webjjonku/internal/gitops"
 	"gosuda.org/webjjonku/internal/hub"
-	"gosuda.org/webjjonku/internal/security"
 )
-
-var notableCredentialEnvKeys = []string{
-	"GH_CONFIG_DIR",
-	"GH_TOKEN",
-	"GITHUB_TOKEN",
-	"GIT_CONFIG_GLOBAL",
-	"GIT_AUTHOR_EMAIL",
-	"GIT_SSH_COMMAND",
-	"AWS_PROFILE",
-	"AWS_CONFIG_FILE",
-	"KUBECONFIG",
-	"GOOGLE_APPLICATION_CREDENTIALS",
-	"DIRENV_DIR",
-	"MISE_SHELL",
-	"VIRTUAL_ENV",
-}
 
 func newUpCmd(flags *cliFlags) *cobra.Command {
 	hf := &hubStartFlags{}
@@ -61,7 +41,7 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 				return err
 			}
 
-			attachReq := makeUpAttachReq(c.Context(), absDir, alias)
+			attachReq := hub.NewAttachRequest(c.Context(), absDir, alias, os.Environ())
 
 			var fgHub *hub.Hub
 			if foreground {
@@ -93,7 +73,7 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 				sess:     sess,
 				gitName:  attachReq.GitName,
 				gitEmail: attachReq.GitEmail,
-				envKeys:  detectNotableEnvKeys(attachReq.Env),
+				envKeys:  hub.NotableEnvKeys(attachReq.Env),
 			}
 			if flags.json {
 				response.err = writeCLIJSON(response, upAttachPayload(banner))
@@ -148,20 +128,6 @@ func resolveUpDir(args []string) (string, error) {
 		return "", fmt.Errorf("directory %q does not exist or is not a directory", absDir)
 	}
 	return absDir, nil
-}
-
-func makeUpAttachReq(ctx context.Context, absDir, alias string) hub.AttachRequest {
-	scrubbedEnv := security.ScrubEnv(os.Environ())
-	envCtx := gitops.ContextWithEnv(ctx, scrubbedEnv)
-	gitName, gitEmail := gitops.EffectiveIdentity(envCtx, absDir)
-	return hub.AttachRequest{
-		Alias:    strings.TrimSpace(alias),
-		Root:     absDir,
-		Env:      scrubbedEnv,
-		GitName:  gitName,
-		GitEmail: gitEmail,
-		PID:      os.Getpid(),
-	}
 }
 
 func startForegroundHub(c *cobra.Command, configDir, profile string, hf *hubStartFlags) (*hub.Hub, error) {
@@ -315,11 +281,18 @@ func (r *liveRenderer) eventFunc(flags *cliFlags) func(hub.Event) {
 
 func newInternalHubCmd(flags *cliFlags) *cobra.Command {
 	hf := &hubStartFlags{}
+	var startErrorFile string
 	cmd := &cobra.Command{
 		Use:    "_hub",
 		Hidden: true,
 		Short:  "Internal background profile Hub daemon",
-		RunE: func(c *cobra.Command, args []string) error {
+		RunE: func(c *cobra.Command, args []string) (err error) {
+			started := false
+			defer func() {
+				if err != nil && !started && startErrorFile != "" {
+					_ = hub.ReportStartError(startErrorFile, err)
+				}
+			}()
 			cwd, _ := os.Getwd()
 			profile, _, configDir, err := resolveProfileAndDir(cwd, flags)
 			if err != nil {
@@ -345,11 +318,13 @@ func newInternalHubCmd(flags *cliFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			started = true
 			defer func() { _ = h.Close() }()
 			return h.Wait()
 		},
 	}
 	bindHubStartFlags(cmd, hf)
+	cmd.Flags().StringVar(&startErrorFile, "start-error-file", "", "Write the reason here if the hub cannot start")
 	return cmd
 }
 
@@ -413,24 +388,6 @@ func buildSpawnHubArgs(cmd *cobra.Command, f *hubStartFlags) (args []string, ext
 		}
 	}
 	return args, extraEnv
-}
-
-func detectNotableEnvKeys(env []string) []string {
-	present := make(map[string]struct{}, len(env))
-	for _, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if ok && strings.TrimSpace(v) != "" {
-			present[k] = struct{}{}
-		}
-	}
-	var found []string
-	for _, k := range notableCredentialEnvKeys {
-		if _, ok := present[k]; ok {
-			found = append(found, k)
-		}
-	}
-	sort.Strings(found)
-	return found
 }
 
 func printUpBanner(w io.Writer, b upBanner) {

@@ -71,7 +71,8 @@ type Status struct {
 	BearerEnabled    bool   `json:"bearerEnabled"`
 	OAuthEnabled     bool   `json:"oauthEnabled"`
 	UsingStaticKey   bool   `json:"usingStaticKey"`
-	ActiveClients    int    `json:"activeClients"`
+	ActiveClients    int    `json:"activeClients"`   // registered, also after a sign-out
+	SignedInClients  int    `json:"signedInClients"` // with a token that works
 	ActiveTokens     int    `json:"activeTokens"`
 	MagicURL         string `json:"magicUrl,omitempty"`
 	MCPURL           string `json:"mcpUrl,omitempty"`
@@ -341,6 +342,9 @@ func (e *Engine) Status() Status {
 		UsingStaticKey:   e.cfg.StaticKey != "",
 		ActiveClients:    len(e.state.Clients),
 		ActiveTokens:     activeToks,
+	}
+	if e.cfg.OAuthEnabled {
+		st.SignedInClients = len(e.signedInLocked(now))
 	}
 	if e.publicBaseURL != "" {
 		st.MCPURL = e.publicBaseURL + "/mcp"
