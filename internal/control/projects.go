@@ -52,6 +52,8 @@ func (s *Service) summary(ctx context.Context, p *profile) api.Profile {
 	var st *hub.Status
 	// Asking can disturb a Hub that starts now, so ask only when idle.
 	if p.currentPhase() == "" {
+		ctx, cancel := context.WithTimeout(ctx, summaryTime)
+		defer cancel()
 		if live, err := p.live(ctx); err == nil && live != nil && live.Config != nil {
 			st = live
 		}
@@ -75,8 +77,10 @@ func (s *Service) summary(ctx context.Context, p *profile) api.Profile {
 	return out
 }
 
-// lookTime is how long the state waits for a folder.
-const lookTime = 500 * time.Millisecond
+const (
+	summaryTime = 2 * time.Second        // how long the state waits for the Hub of any profile
+	lookTime    = 500 * time.Millisecond // and for a folder
+)
 
 var stat = os.Stat // tests change it
 

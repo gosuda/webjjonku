@@ -56,6 +56,7 @@ func (s *Service) State(ctx context.Context, name string) (api.State, error) {
 	}
 	if st != nil && st.Config != nil {
 		out.Phase = api.PhaseRunning
+		p.setStartProblem(nil)
 		out.Values = values(st.Config)
 		cfg, err := p.load()
 		if err != nil {
@@ -272,6 +273,7 @@ func (s *Service) Save(ctx context.Context, name string, vals map[string]json.Ra
 		if out, err = s.write(ctx, p, before, after, vals); err != nil || len(out.Changed) == 0 {
 			return err
 		}
+		p.setStartProblem(nil)
 		if err := p.release(ctx, newFolders(after, before)); err != nil {
 			return err
 		}

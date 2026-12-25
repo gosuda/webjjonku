@@ -77,7 +77,7 @@ type profile struct {
 	hubPID   int // the Hub that this process started, which can be gone
 	relayLog relayLog
 
-	startProblem *api.Error // why the start with the program failed
+	startProblem *api.Error // why the last start failed
 }
 
 // relayLog is the newest recorded problem of the outside connection.
@@ -238,6 +238,15 @@ func (p *profile) setStartProblem(problem *api.Error) {
 	p.startProblem = problem
 }
 
+// keepStartProblem keeps the reason of a failed start until a Hub runs or a setting changes.
+func (p *profile) keepStartProblem(err error) {
+	if err == nil {
+		p.setStartProblem(nil)
+	} else {
+		p.setStartProblem(asProblem(err))
+	}
+}
+
 func (p *profile) currentPhase() api.Phase {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -340,11 +349,12 @@ func (s *Service) StartHub(ctx context.Context, name string) error {
 	return s.run(ctx, name, s.start)
 }
 
-func (s *Service) start(ctx context.Context, p *profile) error {
+func (s *Service) start(ctx context.Context, p *profile) (err error) {
 	p.setStartProblem(nil)
 	if st, err := p.live(ctx); err != nil || st != nil {
 		return err
 	}
+	defer func() { p.keepStartProblem(err) }()
 	cfg, err := p.load()
 	if err != nil {
 		return err
@@ -588,7 +598,9 @@ func (s *Service) RestartHub(ctx context.Context, name string, confirmed []setti
 			return err
 		}
 		p.setPhase(api.PhaseStarting)
-		return s.launch(ctx, p)
+		err = s.launch(ctx, p)
+		p.keepStartProblem(err)
+		return err
 	})
 }
 

@@ -190,3 +190,33 @@ func TestTheListOpensAFolderWithASpaceAtTheEnd(t *testing.T) {
 		}
 	}
 }
+
+// Every page of the panel shows all profiles, so a Hub that hangs must not stop the others.
+func TestASilentHubDelaysNoOtherProfile(t *testing.T) {
+	t.Parallel()
+	s, _, _ := serviceIn(t)
+	if err := s.CreateProfile(t.Context(), "work", false); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.profile("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // nobody answers there
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	held, err := lock.Acquire(p.dir, lock.InstanceInfo{IPCNetwork: "tcp", IPCAddress: ln.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = held.Release() })
+	begin := time.Now()
+	if _, err := s.State(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(begin); took > 4*time.Second {
+		t.Errorf("the state of another profile took %s", took)
+	}
+}

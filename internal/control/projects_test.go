@@ -307,6 +307,48 @@ func TestAFailedStartWithTheProgramIsShown(t *testing.T) {
 	}
 }
 
+// A message about a failed start goes away after a moment, and the person still needs the
+// reason then. It ends when the person corrects a setting or when a Hub runs.
+func TestTheReasonOfAFailedStartStays(t *testing.T) {
+	t.Parallel()
+	s, dir := newService(t, nil)
+	cfg := onDisk(t, dir)
+	cfg.Roots = []string{filepath.Join(dir, "missing")}
+	if err := config.SaveAtomic(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, s.StartHub(t.Context(), profile), api.CodeFolderMissing)
+	if st := state(t, s); st.StartProblem == nil || st.StartProblem.Code != api.CodeFolderMissing {
+		t.Fatalf("after a failed start: problem = %v", st.StartProblem)
+	}
+	save(t, s, map[string]any{"roots": []string{}})
+	if st := state(t, s); st.StartProblem != nil {
+		t.Fatalf("after the correction: problem = %v", st.StartProblem)
+	}
+
+	cfg = onDisk(t, dir)
+	cfg.Roots = []string{filepath.Join(dir, "missing")}
+	if err := config.SaveAtomic(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, s.StartHub(t.Context(), profile), api.CodeFolderMissing)
+	cfg.Roots = nil
+	if err := config.SaveAtomic(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	startWith(t, dir, "--keep-hub")
+	if st := state(t, s); st.Phase != api.PhaseRunning {
+		t.Fatalf("phase = %s", st.Phase)
+	}
+	if err := hub.SendShutdown(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, s, func(st api.State) bool { return st.Phase == api.PhaseOffline })
+	if st := state(t, s); st.StartProblem != nil {
+		t.Fatalf("after another start: problem = %v", st.StartProblem)
+	}
+}
+
 // The program and a second click also start a Hub that runs already. A folder that was
 // deleted in the meantime is no reason to report a failed start.
 func TestStartingARunningHubSucceeds(t *testing.T) {

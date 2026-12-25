@@ -66,7 +66,7 @@ type State struct {
 
 	Phase     Phase `json:"phase"`
 	AutoStart bool  `json:"autoStart"` // the control panel starts this Hub when it opens
-	// StartProblem is why that start failed, until the next start.
+	// StartProblem is why the last start failed, until a Hub runs or a setting changes.
 	StartProblem *Error `json:"startProblem,omitempty"`
 	// NoAnswer is why a Hub that runs tells nothing. The rest of the state is then the one
 	// of a stopped Hub, with the PID of the running one.
