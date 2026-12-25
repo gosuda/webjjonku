@@ -38,6 +38,7 @@ func (s *Service) State(ctx context.Context, name string) (api.State, error) {
 		Credentials: hub.NotableEnvKeys(security.ScrubEnv(s.opts.Environ())),
 		Language:    choices.Language,
 		AutoStart:   choices.AutoStart[p.name],
+		Update:      s.updateState(),
 	}
 	out.HomeDir, _ = os.UserHomeDir()
 	if out.Profiles, err = s.listProfiles(ctx); err != nil {

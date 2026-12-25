@@ -60,4 +60,10 @@ var calls = map[string]func(context.Context, api.API, webclient.Request) (any, e
 	"SetAutoStart": func(ctx context.Context, a api.API, r webclient.Request) (any, error) {
 		return nil, a.SetAutoStart(ctx, r.Profile, r.On)
 	},
+	"LookForUpdate": func(ctx context.Context, a api.API, r webclient.Request) (any, error) {
+		return nil, a.LookForUpdate(ctx)
+	},
+	"InstallUpdate": func(ctx context.Context, a api.API, r webclient.Request) (any, error) {
+		return nil, a.InstallUpdate(ctx, r.Version)
+	},
 }

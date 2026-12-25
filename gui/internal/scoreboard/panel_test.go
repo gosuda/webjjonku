@@ -29,6 +29,7 @@ import (
 	api "gosuda.org/webjjonku/internal/controlapi"
 	"gosuda.org/webjjonku/internal/settings"
 	"gosuda.org/webjjonku/internal/sharedfile"
+	"gosuda.org/webjjonku/internal/update"
 )
 
 // patience is long, because a busy computer needs many seconds to look for programs.
@@ -54,6 +55,8 @@ type setup struct {
 	size   ggui.Size
 	config func(*config.Config)
 	wrap   func(api.API) api.API
+	// updates is where the panel looks for a newer version of itself, or nil.
+	updates *update.Updater
 }
 
 var usedPorts sync.Map
@@ -122,13 +125,19 @@ func localOnly(t *testing.T) func(*config.Config) error {
 	}
 }
 
-func newService(t *testing.T, dir string) *control.Service {
+func newService(t *testing.T, dir string) *control.Service { return newServiceWith(t, dir, nil) }
+
+func newServiceWith(t *testing.T, dir string, updates *update.Updater) *control.Service {
 	t.Helper()
 	program, err := hubProgram()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return control.New(control.Options{BaseConfigDir: dir, BinaryPath: program, Version: "test", StartGuard: localOnly(t)})
+	opts := control.Options{BaseConfigDir: dir, BinaryPath: program, Version: "test", Updates: updates, StartGuard: localOnly(t)}
+	if updates != nil {
+		opts.Version = updates.Version
+	}
+	return control.New(opts)
 }
 
 // open shows the panel on a new config directory with a free port.
@@ -143,7 +152,7 @@ func open(t *testing.T, o setup) *panel {
 	if err := config.SaveAtomic(dir, cfg); err != nil {
 		t.Fatal(err)
 	}
-	s := newService(t, dir)
+	s := newServiceWith(t, dir, o.updates)
 	t.Cleanup(func() {
 		for _, name := range []string{"default", "work"} {
 			if err := s.StopHub(context.Background(), name); err != nil {

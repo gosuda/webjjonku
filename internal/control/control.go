@@ -23,6 +23,7 @@ import (
 	"gosuda.org/webjjonku/internal/hub"
 	"gosuda.org/webjjonku/internal/lock"
 	"gosuda.org/webjjonku/internal/settings"
+	"gosuda.org/webjjonku/internal/update"
 	"gosuda.org/webjjonku/internal/workspace"
 )
 
@@ -40,6 +41,8 @@ type Options struct {
 	BinaryPath    string // program that has the _hub command; empty selects this one
 	Version       string
 	Environ       func() []string // environment of attached folders; nil selects os.Environ
+	// Updates finds and installs newer versions of this program. Nil turns that off.
+	Updates *update.Updater
 	// StartGuard can refuse a Hub start. Tests use it to forbid outside connections.
 	StartGuard func(*config.Config) error
 }
@@ -48,15 +51,17 @@ type Options struct {
 type Service struct {
 	opts Options
 
-	mu       sync.Mutex // guards the maps below
+	mu       sync.Mutex // guards the maps and the update below
 	profiles map[string]*profile
 	emails   map[string]email // by folder
 	looks    map[string]*look // by folder, the ones without an answer
+	update   api.Update       // what is known about a newer version of this program
 	lookups  sync.WaitGroup   // the running questions for emails
 	closing  context.Context  // ends them
 	close    context.CancelFunc
 
-	panel sync.Mutex // guards the file with the choices of the control panel
+	panel    sync.Mutex // guards the file with the choices of the control panel
+	updating sync.Mutex // one step of an update runs at a time
 }
 
 var _ api.API = (*Service)(nil)
@@ -160,6 +165,8 @@ func (s *Service) Close() error {
 	}
 	s.close()
 	s.lookups.Wait()
+	s.updating.Lock() // it removes its half of a download first
+	defer s.updating.Unlock()
 	return errors.Join(errs...)
 }
 

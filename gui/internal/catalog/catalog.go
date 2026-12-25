@@ -77,6 +77,7 @@ const (
 	DoProfile  = "do.profile"
 	DoPortal   = "do.portal"
 	DoOpening  = "do.opening"
+	DoUpdate   = "do.update"
 )
 
 var entries = []Entry{
@@ -342,6 +343,7 @@ var entries = []Entry{
 	{ID: DoRevoke, Page: Connect, Label: msg("Sign out all apps"), Help: msg("Every app that used the approval page must ask you again."), Words: "revoke, log out, disconnect, token, leaked, 로그아웃, 연결 끊기, 모두, 취소, 유출"},
 	{ID: DoCheck, Page: Health, Label: msg("Check this computer"), Help: msg("Looks for Git, the settings file, the Hub, and helper programs."), Words: "doctor, test, diagnose, problem, not working, 진단, 점검, 문제, 안 돼, 검사"},
 	{ID: DoFailures, Page: Health, Label: msg("Recorded problems"), Help: msg("The last errors that the Hub wrote down."), Words: "failure, error, log, crash, 오류, 에러, 실패, 기록, 로그"},
+	{ID: DoUpdate, Page: Health, Label: msg("Look for updates"), Help: msg("Asks GitHub for the newest version of WebJjonku. You decide whether to install it."), Words: "update, upgrade, version, new, install, download, 업데이트, 업그레이드, 버전, 버젼, 최신, 새 버전, 설치, 다운로드"},
 	{ID: DoProfile, Page: Home, Label: msg("New profile"), Help: msg("A profile has its own settings, folders, keys, and Hub."), Words: "profile, separate, work, personal, account, 프로필, 새로 만들기, 분리, 회사용, 개인용"},
 }
 
@@ -427,6 +429,12 @@ func Problem(code api.Code) (title, next string) {
 		return msg("You use your own fixed key"), msg("Change or remove \"Your own fixed key\" on this page to get other keys.")
 	case api.CodeUndoExpired:
 		return msg("This change can no longer be undone"), msg("The setting changed again after that. Set the value that you want by hand.")
+	case api.CodeUpdateLook:
+		return msg("The newest version is not known"), msg("Check your internet connection and try again.")
+	case api.CodeUpdateFailed:
+		return msg("The update did not work"), msg("Your program did not change. Try again, or get the new version from its page on GitHub.")
+	case api.CodeUpdateFolder:
+		return msg("This program may not change its own folder"), msg("Close it, open it as administrator, and try again. Or move the program into a folder of your own.")
 	case api.CodeProfileExists:
 		return msg("This profile already exists"), msg("Choose it in the profile list, or enter another name.")
 	case api.CodeProfileName:

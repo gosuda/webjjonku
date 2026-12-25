@@ -56,6 +56,7 @@ type subscriber struct {
 // Hub is the single per-profile daemon hosting MCP Runtime, Auth, Transport,
 // optional outbound Relay Client, and the local Multi-Attach IPC server.
 type Hub struct {
+	version     string
 	configDir   string
 	profile     string
 	keepHub     bool
@@ -386,6 +387,7 @@ func (b *boot) buildHub() {
 	b.hubCtx = hubCtx
 	runRoots, targets := b.folders()
 	h := &Hub{
+		version:        b.opts.Version,
 		configDir:      b.configDir,
 		profile:        b.profile,
 		keepHub:        b.opts.KeepHub,
@@ -655,6 +657,7 @@ func (h *Hub) Status() Status {
 		boot.Port = info.Port // the Hub listens there, also after a start with --port 0
 	}
 	return Status{
+		Version:        h.version,
 		Profile:        h.profile,
 		ConfigDir:      h.configDir,
 		PID:            info.PID,

@@ -12,7 +12,7 @@ The points for your review change only in [gui-review.json](gui-review.json), an
 | --- | --- | --- | --- |
 | A1 Settings coverage | 14 / 14 | 35 of 35 | each value of config.json changes on the disk after an edit in the panel |
 | A2 `config` commands | 6 / 6 | 16 of 16 | each `webjjonku config` command has a control that works, and the panel shows what `config show` prints |
-| A3 Other commands | 10 / 10 | 8 of 8 | `up`, `down`, `serve`, `status`, `rotate-link`, `revoke`, `doctor`, and `failures` have the same effect from the panel |
+| A3 Other commands | 10 / 10 | 9 of 9 | `up`, `down`, `serve`, `status`, `rotate-link`, `revoke`, `doctor`, `failures`, and `update` have the same effect from the panel |
 
 ## B. Things are easy to find
 
@@ -28,8 +28,8 @@ The points for your review change only in [gui-review.json](gui-review.json), an
 | Row | Score | Checks | What is checked |
 | --- | --- | --- | --- |
 | C1 Label and help | 4 / 4 | 35 of 35 | each setting has a name and an explanation in both languages, and no sentence lacks Korean |
-| C2 Plain words | 3 / 3 | 47 of 47 | names and explanations are short, and hold no term from the list of program terms |
-| C3 Errors | 3 / 3 | 27 of 27 | each error says in both languages what to do next |
+| C2 Plain words | 3 / 3 | 48 of 48 | names and explanations are short, and hold no term from the list of program terms |
+| C3 Errors | 3 / 3 | 30 of 30 | each error says in both languages what to do next |
 | C4 Your review: wording | 0 / 10 | your decision | you say that the words are clear |
 
 ## D. Changes are safe

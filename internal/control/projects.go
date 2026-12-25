@@ -71,7 +71,7 @@ func (s *Service) summary(ctx context.Context, p *profile) api.Profile {
 	if st != nil {
 		rights = st.Config
 	}
-	out.Running = st != nil
+	out.Running, out.Outdated = st != nil, st != nil && s.outdated(st)
 	out.Write, out.Shell, out.Push = rights.AllowWrite, rights.AllowShell, rights.Git.AllowPush
 	out.Folders = s.folders(p, st, rights, cfg.Roots)
 	return out

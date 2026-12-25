@@ -30,6 +30,7 @@ func newUpCmd(flags *cliFlags) *cobra.Command {
 		Example: "  webjjonku up\n  webjjonku up ./backend --name api",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
+			newUpdater().Clean()
 			launchCWD, _ := os.Getwd()
 			absDir, err := resolveUpDir(args)
 			if err != nil {

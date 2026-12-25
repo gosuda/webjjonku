@@ -125,6 +125,7 @@ func NewRootCmd() *cobra.Command {
 	rootCmd.AddCommand(newConfigCmd(flags))
 	rootCmd.AddCommand(newDoctorCmd(flags))
 	rootCmd.AddCommand(newFailuresCmd(flags))
+	rootCmd.AddCommand(newUpdateCmd(flags))
 	rootCmd.AddCommand(newLicenseCmd(flags))
 	rootCmd.AddCommand(newRelayCmd())
 	setLeafArgs(rootCmd)

@@ -14,7 +14,7 @@ import (
 	"testing"
 )
 
-var update = flag.Bool("update", false, "write the measured scores to docs/gui-scoreboard.md")
+var rewrite = flag.Bool("update", false, "write the measured scores to docs/gui-scoreboard.md")
 
 const (
 	boardFile  = "../../../docs/gui-scoreboard.md"
@@ -37,7 +37,7 @@ var areas = []struct {
 	{"A. Everything can be set", []row{
 		{id: "A1", title: "Settings coverage", points: 14, run: rowSettings, what: "each value of config.json changes on the disk after an edit in the panel"},
 		{id: "A2", title: "`config` commands", points: 6, run: rowConfigCommands, what: "each `webjjonku config` command has a control that works, and the panel shows what `config show` prints"},
-		{id: "A3", title: "Other commands", points: 10, run: rowCommands, what: "`up`, `down`, `serve`, `status`, `rotate-link`, `revoke`, `doctor`, and `failures` have the same effect from the panel"},
+		{id: "A3", title: "Other commands", points: 10, run: rowCommands, what: "`up`, `down`, `serve`, `status`, `rotate-link`, `revoke`, `doctor`, `failures`, and `update` have the same effect from the panel"},
 	}},
 	{"B. Things are easy to find", []row{
 		{id: "B1", title: "Clicks", points: 8, run: rowClicks, what: "each setting is ready to use after at most 3 clicks from the first page"},
@@ -123,7 +123,7 @@ func TestScoreboard(t *testing.T) {
 		return // only a part of the rows ran
 	}
 	board := write(t, results)
-	if *update {
+	if *rewrite {
 		if err := os.WriteFile(boardFile, []byte(board), 0o644); err != nil {
 			t.Fatal(err)
 		}

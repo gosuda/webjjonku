@@ -87,6 +87,10 @@ func (r recorder) SetLanguage(_ context.Context, lang string) error {
 func (r recorder) SetAutoStart(_ context.Context, p string, on bool) error {
 	return r.told("SetAutoStart ", p, " ", on)
 }
+func (r recorder) LookForUpdate(context.Context) error { return r.told("LookForUpdate") }
+func (r recorder) InstallUpdate(_ context.Context, version string) error {
+	return r.told("InstallUpdate ", version)
+}
 
 // page is a running server and the links that it printed.
 type page struct {
@@ -205,11 +209,12 @@ func TestEveryCallPassesItsArgumentsAndItsAnswer(t *testing.T) {
 		message(c.StartHub(ctx, "a")), message(c.StopHub(ctx, "a")), message(c.RestartHub(ctx, "a", risks)),
 		message(c.Detach(ctx, "a", "m1")), message(c.RotateKeys(ctx, "a")), message(c.RevokeTokens(ctx, "a")),
 		message(c.CreateProfile(ctx, "b", true)), message(c.SetLanguage(ctx, "ko")), message(c.SetAutoStart(ctx, "a", true)),
+		message(c.LookForUpdate(ctx)), message(c.InstallUpdate(ctx, "v1.2.3")),
 	}
 	want := []string{
 		"State a", "Save a 7 [portal]", "Undo a u1", "Secrets a", "Attach a /x y [portal]", "Doctor a", "Failures a panic", "ListDirs /x",
 		"StartHub a", "StopHub a", "RestartHub a [portal]", "Detach a m1", "RotateKeys a", "RevokeTokens a",
-		"CreateProfile b true", "SetLanguage ko", "SetAutoStart a true",
+		"CreateProfile b true", "SetLanguage ko", "SetAutoStart a true", "LookForUpdate", "InstallUpdate v1.2.3",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("got  %q\nwant %q", got, want)

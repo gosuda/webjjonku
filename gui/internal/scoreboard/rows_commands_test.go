@@ -26,6 +26,8 @@ import (
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/lock"
 	"gosuda.org/webjjonku/internal/relay"
+	"gosuda.org/webjjonku/internal/update"
+	"gosuda.org/webjjonku/internal/update/updatetest"
 )
 
 const defaultProfile = "default"
@@ -41,6 +43,7 @@ var byPanel = map[string]func(*testing.T){
 	"revoke":      signsOutApps,
 	"doctor":      checksTheComputer,
 	"failures":    showsRecordedProblems,
+	"update":      installsANewVersion,
 }
 
 func rowCommands(s *scorer) {
@@ -207,6 +210,29 @@ func stopsTheHub(t *testing.T) {
 	if running(x.dir) {
 		t.Fatal("the Hub still runs")
 	}
+}
+
+// The panel replaces its own program, as the command does with its one.
+func installsANewVersion(t *testing.T) {
+	both(t, func(t *testing.T, web bool) {
+		page, file := updatetest.New(t, "v0.9.0"), updatetest.Installed(t, "0.8.2")
+		page.Publish(t, update.Panel, "v0.9.0", updatetest.Program(t, "0.9.0"))
+		x := open(t, setup{web: web, updates: &update.Updater{Page: page.Page, Program: update.Panel, Version: "0.8.2", Path: file}})
+		if x.goTo(catalog.Health); len(page.Asked()) > 0 {
+			t.Error("the panel asked before the person did")
+		}
+		x.press(x.label(catalog.DoUpdate))
+		x.waitFor(x.text("Version %s is available.", "v0.9.0"))
+		if got := updatetest.Says(t, file); got != "0.8.2" {
+			t.Fatalf("a look installed %s", got)
+		}
+		x.goTo(catalog.Home)
+		x.press(x.text("Update now"))
+		x.waitFor(x.text("WebJjonku %s is installed", "v0.9.0"))
+		if got := updatetest.Says(t, file); got != "0.9.0" {
+			t.Errorf("the program says %s", got)
+		}
+	})
 }
 
 func showsTheStatus(t *testing.T) {

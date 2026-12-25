@@ -2,6 +2,7 @@ package scoreboard
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -21,6 +22,8 @@ import (
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/settings"
+	"gosuda.org/webjjonku/internal/update"
+	"gosuda.org/webjjonku/internal/update/updatetest"
 )
 
 // controls are the roles that a person works with.
@@ -34,7 +37,8 @@ const longName = "a-project-with-a-name-that-is-much-longer-than-most-names"
 func isControl(n ggui.SemNode) bool { return slices.Contains(controls, n.Role) }
 
 // crowded is a panel on which every page shows as much as it can: folders, lists, keys, a
-// relay, a change that waits for a restart, options of this run, and a second profile.
+// relay, a change that waits for a restart, options of this run, a second profile, and a newer
+// version of this program.
 func crowded(t *testing.T, o setup) *panel {
 	t.Helper()
 	const token = "relay-shared-secret-token-12345"
@@ -49,8 +53,11 @@ func crowded(t *testing.T, o setup) *panel {
 		c.Auth.StaticKey, c.Auth.ExtraRedirectHosts = fixedKey, []string{"app.example.com"}
 		c.Git.AllowedGitEmails = []string{"*@a-company-with-a-long-name.example.com"}
 	}
+	releases := updatetest.New(t, "v0.9.0")
+	releases.Publish(t, update.Panel, "v0.9.0", nil)
+	o.updates = &update.Updater{Page: releases.Page, Program: update.Panel, Version: "0.8.2"}
 	x := open(t, o)
-	if err := x.s.CreateProfile(t.Context(), "work", true); err != nil {
+	if err := errors.Join(x.s.LookForUpdate(t.Context()), x.s.CreateProfile(t.Context(), "work", true)); err != nil {
 		t.Fatal(err)
 	}
 	recordProblem(t, x.dir)
@@ -66,6 +73,7 @@ func crowded(t *testing.T, o setup) *panel {
 	}
 	save("port", freePort(t))
 	x.until("notice about the restart", func() bool { return x.waiting() != "" })
+	x.waitFor(x.text("Update now"))
 	return x
 }
 

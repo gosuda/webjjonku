@@ -196,7 +196,7 @@ func (a *app) pageOf(key string) ggui.Widget {
 	var build func() []ggui.Widget
 	switch catalog.Page(key) {
 	case catalog.Home:
-		return a.below(a.hub(), a.homePage()...)
+		return widget.Column(a.hub(), a.under(widget.Column(a.versions(), a.banners()).Stretch(), a.homePage()...)).Stretch()
 	case catalog.Folders:
 		build = a.foldersPage
 	case catalog.Connect:
@@ -223,7 +223,11 @@ func (a *app) pageOf(key string) ggui.Widget {
 
 // below puts the messages and the sections of a page under its header, which can be empty.
 func (a *app) below(header ggui.Widget, parts ...ggui.Widget) ggui.Widget {
-	return widget.Column(header, margins(widget.Column(a.banners(), sections(parts...)).Stretch(), 34, 56)).Stretch()
+	return widget.Column(header, a.under(a.banners(), parts...)).Stretch()
+}
+
+func (a *app) under(messages ggui.Widget, parts ...ggui.Widget) ggui.Widget {
+	return margins(widget.Column(messages, sections(parts...)).Stretch(), 34, 56)
 }
 
 // moment stands where an answer comes soon.
@@ -988,7 +992,7 @@ func (a *app) healthPage() []ggui.Widget {
 			).Gap(8),
 			ggui.View(a.failures, a.failureRows),
 		).Gap(18).Stretch(), catalog.DoFailures)),
-		section(a.t("About"), ggui.View(about, func(f facts) ggui.Widget {
+		section(a.t("About"), widget.Column(ggui.View(about, func(f facts) ggui.Widget {
 			fact := func(name, value string) ggui.Widget {
 				label, text := widget.Text(a.t(name)).Color(quiet), ui.Mono(value).Selectable()
 				return widget.Responsive(420,
@@ -1000,7 +1004,7 @@ func (a *app) healthPage() []ggui.Widget {
 				rows = append(rows, fact("Process number of the Hub", strconv.Itoa(f.pid)))
 			}
 			return widget.Column(rows...).Gap(8).Stretch()
-		})),
+		}), a.updates()).Gap(20).Stretch()),
 	}
 }
 

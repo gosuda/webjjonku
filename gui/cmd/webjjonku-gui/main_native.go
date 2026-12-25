@@ -26,6 +26,7 @@ import (
 	"gosuda.org/webjjonku/internal/control"
 	api "gosuda.org/webjjonku/internal/controlapi"
 	"gosuda.org/webjjonku/internal/hub"
+	"gosuda.org/webjjonku/internal/update"
 )
 
 func main() {
@@ -126,8 +127,13 @@ func run(ctx context.Context, args []string, out io.Writer, show func(context.Co
 	if err != nil {
 		return err
 	}
-	service := control.New(control.Options{BaseConfigDir: o.configDir, Version: cli.Version})
+	updates := update.New(update.Panel, cli.Version)
+	updates.Clean()
+	service := control.New(control.Options{BaseConfigDir: o.configDir, Version: cli.Version, Updates: &updates})
 	defer func() { err = errors.Join(err, service.Close()) }()
+	if update.Known(cli.Version) {
+		go func() { _ = service.LookForUpdate(ctx) }() // the page Health says why it failed
+	}
 	if o.web {
 		return serve(ctx, service, o, profile, out)
 	}

@@ -45,6 +45,8 @@ type Options struct {
 	// are nil in a browser.
 	Owned func() []api.Owned
 	Quit  func()
+	// Open shows a web page in the browser of the person. Nil uses the one of the system.
+	Open func(url string) error
 }
 
 // view is what the pages show: the last state, and why there is no newer one.
@@ -115,6 +117,9 @@ type app struct {
 func Build(host ggui.Host, service api.API, opts Options) ggui.Widget {
 	if opts.Profile == "" {
 		opts.Profile = defaultProfile
+	}
+	if opts.Open == nil {
+		opts.Open = platform.OpenURL
 	}
 	return ggui.Component(func(b ggui.Build) ggui.Widget {
 		ctx, cancel := context.WithCancel(context.Background())

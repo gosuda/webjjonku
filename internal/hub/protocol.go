@@ -109,6 +109,8 @@ type Event struct {
 
 // Status summarizes the live state of a profile Hub.
 type Status struct {
+	// Version is the one of the program that runs the Hub. Hubs before 0.9 do not say it.
+	Version        string            `json:"version,omitempty"`
 	Profile        string            `json:"profile"`
 	ConfigDir      string            `json:"configDir"`
 	PID            int               `json:"pid"`

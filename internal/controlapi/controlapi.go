@@ -42,6 +42,11 @@ type API interface {
 	SetLanguage(ctx context.Context, lang string) error
 	// SetAutoStart chooses whether the control panel starts this Hub when it opens.
 	SetAutoStart(ctx context.Context, profile string, on bool) error
+
+	// LookForUpdate asks the official project for its newest version, and InstallUpdate puts
+	// that version in the place of this program. State.Update has the result of both.
+	LookForUpdate(ctx context.Context) error
+	InstallUpdate(ctx context.Context, version string) error
 }
 
 // Phase is the state of one profile's Hub.
@@ -63,6 +68,7 @@ type State struct {
 	Platform  string    `json:"platform"` // GOOS of the computer that runs the Hub
 	HomeDir   string    `json:"homeDir,omitempty"`
 	Language  string    `json:"language,omitempty"` // saved choice, or empty
+	Update    Update    `json:"update"`
 
 	Phase     Phase `json:"phase"`
 	AutoStart bool  `json:"autoStart"` // the control panel starts this Hub when it opens
@@ -122,6 +128,32 @@ type Profile struct {
 	Folders []Folder `json:"folders,omitempty"`
 	// Unreadable is true if the settings file does not load. Nothing else is known then.
 	Unreadable bool `json:"unreadable,omitempty"`
+	// Outdated is true if a restart of its running Hub starts a newer version.
+	Outdated bool `json:"outdated,omitempty"`
+}
+
+// UpdateStep is how far the control panel is with a newer version of itself.
+type UpdateStep string
+
+const (
+	UpdateUnknown    UpdateStep = ""           // nobody has looked, or the last look failed
+	UpdateLooking    UpdateStep = "looking"    // it asks now
+	UpdateNone       UpdateStep = "none"       // this is the newest version
+	UpdateNoNumber   UpdateStep = "no_number"  // this program does not know its own version
+	UpdateNoFile     UpdateStep = "no_file"    // the newer version has no file for this computer
+	UpdateReady      UpdateStep = "ready"      // the newer version can be installed
+	UpdateInstalling UpdateStep = "installing" // it is on its way
+	UpdateInstalled  UpdateStep = "installed"  // the next start of this program uses it
+)
+
+// Update is what the control panel knows about a newer version of itself.
+type Update struct {
+	Step    UpdateStep `json:"step,omitempty"`
+	Version string     `json:"version,omitempty"` // the newest official version
+	// Page describes that version. ByHand is true if only the person can install it, from there.
+	Page    string `json:"page,omitempty"`
+	ByHand  bool   `json:"byHand,omitempty"`
+	Problem *Error `json:"problem,omitempty"` // why the last look or installation failed
 }
 
 // Tunnel is the outside connection of a running Hub.
@@ -253,6 +285,9 @@ const (
 	CodeProfileExists        Code = "profile_exists"
 	CodeProfileName          Code = "profile_name"
 	CodeNotFound             Code = "not_found"
+	CodeUpdateLook           Code = "update_look"
+	CodeUpdateFailed         Code = "update_failed"
+	CodeUpdateFolder         Code = "update_folder"
 	CodeInternal             Code = "internal"
 )
 
@@ -261,7 +296,8 @@ func Codes() []Code {
 	return []Code{
 		CodeInvalidValue, CodeConfirmationRequired, CodePortInUse, CodeFolderMissing, CodeMainFolder,
 		CodeConfigInvalid, CodeHubStartFailed, CodeHubOutdated, CodeStaticKeyPinned, CodeUndoExpired,
-		CodeProfileExists, CodeProfileName, CodeNotFound, CodeInternal,
+		CodeProfileExists, CodeProfileName, CodeNotFound, CodeUpdateLook, CodeUpdateFailed,
+		CodeUpdateFolder, CodeInternal,
 	}
 }
 

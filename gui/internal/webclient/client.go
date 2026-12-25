@@ -26,6 +26,7 @@ type Request struct {
 	Language   string                     `json:"language,omitempty"`
 	Restricted bool                       `json:"restricted,omitempty"`
 	On         bool                       `json:"on,omitempty"`
+	Version    string                     `json:"version,omitempty"`
 }
 
 // Client calls a webserver.Server.
@@ -148,4 +149,12 @@ func (c *Client) SetLanguage(ctx context.Context, lang string) error {
 
 func (c *Client) SetAutoStart(ctx context.Context, profile string, on bool) error {
 	return c.call(ctx, "SetAutoStart", Request{Profile: profile, On: on}, nil)
+}
+
+func (c *Client) LookForUpdate(ctx context.Context) error {
+	return c.call(ctx, "LookForUpdate", Request{}, nil)
+}
+
+func (c *Client) InstallUpdate(ctx context.Context, version string) error {
+	return c.call(ctx, "InstallUpdate", Request{Version: version}, nil)
 }
