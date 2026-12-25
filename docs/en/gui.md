@@ -6,7 +6,7 @@
 
 ## Start it
 
-`webjjonku-gui` is the program from [Build it](#build-it). That section also names the file for your system.
+Get the archive `webjjonku-gui-<version>-<system>-<processor>` from [GitHub Releases](https://github.com/gosuda/webjjonku/releases), or [build the program yourself](#build-it). Releases up to v0.8.2 do not contain it. Put the program in a folder that you can change, so that it can [update itself](#updates). Windows and macOS can warn you at the first start, because the program has no signature that they know.
 
 | You want | Run |
 |----------|-----|
@@ -34,6 +34,17 @@ The first saved folder also turns on **Start the Hub when this program opens**, 
 - **A saved folder that you delete, move, or rename stops the next start of the Hub**, also for the other folders of the profile. The panel and `webjjonku up` name the folder. Take it off the list on the page **Folders**, or put it back. An entry without a full path, such as `.`, stops the start from the panel too. `webjjonku serve --root .` leaves one in the profile if you change a setting with `webjjonku config` while it runs. Take it off the list, and add the folder on the page **Folders**.
 - **A Hub that a terminal started keeps running** after you save a folder in it with this program. Stop it on the page **Home** or with `webjjonku down`. Only a Hub of `webjjonku up --foreground` or `webjjonku serve` stops with its own terminal. The saved folder then opens at the next start.
 - **The relay server** (`webjjonku relay`) and `webjjonku license` are only in the CLI.
+
+## Updates
+
+When the panel opens, it asks GitHub once for the newest version of WebJjonku. If there is a newer one, the page **Home** offers **Update now**. The page **Health** shows the version too. There you can also look again, or read what is new. The panel installs nothing without your click.
+
+- **Checks before the change:** The panel compares the download with the SHA-256 checksum of the release, and starts the new program once. If one of them fails, the old program stays.
+- **After the update:** Close the program and open it again to use the new version. For the page in a browser, stop `webjjonku-gui` in its terminal and start it again.
+- **The Hub** keeps its version until it restarts. The page **Home** says so and offers **Restart now**.
+- **macOS:** The program cannot replace itself. The panel opens the download page, and you replace the app.
+- **The CLI** is a separate program. Update it with [`webjjonku update`](cli-and-relay.md#updates).
+- **Your own build** looks by itself only if it knows its version, for example from `WEBJJONKU_VERSION`.
 
 ## The page in a browser
 

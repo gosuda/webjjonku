@@ -6,6 +6,7 @@
 
 ## Prerequisites and installation
 
+- **WebJjonku**: Get an archive for Linux, macOS, or Windows from [GitHub Releases](https://github.com/gosuda/webjjonku/releases), or build it from source as below. Later, [`webjjonku update`](cli-and-relay.md#updates) installs a newer version.
 - **Go**: `1.27.5` or newer for building from source (`CGO_ENABLED=0`).
 - **Optional tools**:
   - `git` for repository status, diff, commit, push, and worktree creation.

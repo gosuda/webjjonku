@@ -28,6 +28,7 @@ Use `webjjonku config` to change the selected profile. This page lists its `conf
 | `webjjonku config <subcmd>` | View or change profile settings through the running Hub or offline |
 | `webjjonku doctor` | Report local dependencies, config validity, profile resolution, and Hub state |
 | `webjjonku failures [id]` | List recent failures for the profile or inspect one record by ID |
+| `webjjonku update` | Install the newest official version of this program. `--check` only shows it. See [Updates](#updates) |
 | `webjjonku license [module]` | Print embedded project, Go, and dependency licenses. `--list` (`-l`) lists components without license text. Alias: `licenses` |
 | `webjjonku relay` | Run the multi-profile WebSocket+Yamux relay server |
 
@@ -72,6 +73,17 @@ With `--tunnel portal`, the Hub connects through the official [Portal program](h
 - **Systems:** Windows, macOS, and Linux on amd64 and arm64.
 - **Encryption:** The certificate and its key stay on this computer, so the Portal server cannot read the traffic. The server must support this (Local TLS).
 - **Certificate monitor:** The Portal program does it now. The variable `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` of earlier versions has no effect.
+
+### Updates
+
+`webjjonku update` replaces this program with the newest [official release](https://github.com/gosuda/webjjonku/releases). `webjjonku update --check` only shows the newest version. The CLI never looks for updates by itself. The control panel does, see [its updates](gui.md#updates).
+
+- **Checks before the change:** The command compares the download with the SHA-256 checksum of the release, and starts the new program once. If one of them fails, the old program stays. The checksum comes from GitHub over HTTPS. To also prove how the file was built, download the archive yourself and use the `gh attestation verify` command from the release notes.
+- **Running Hubs:** A Hub keeps its version until it stops. The command lists each profile with an older Hub. Run `webjjonku down --profile <name>`, and then `webjjonku up` again in its folders.
+- **Rights:** If your account cannot change the folder of the program, the command says so. Run it again with `sudo`, or on Windows in a terminal of an administrator.
+- **Your own build:** A build without a version number cannot tell whether a release is newer, so it installs nothing.
+- **Scripts:** With `--json`, the result has `current`, `latest`, `updateAvailable`, `updated`, `path`, and `restart` (the profiles with an older Hub).
+- **Versions up to v0.8.2** do not have this command. Install a newer one from the releases page once.
 
 ### `webjjonku config` subcommands
 

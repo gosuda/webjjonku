@@ -22,7 +22,9 @@ webjjonku up --profile work --name api --port 0 --read-only --no-shell --no-push
 
 ## Install
 
-[GitHub Releases](https://github.com/gosuda/webjjonku/releases) provides Linux, macOS, and Windows archives with SHA-256 checksums and build attestations. Extract the archive for your system and put the executable on your `PATH`.
+[GitHub Releases](https://github.com/gosuda/webjjonku/releases) provides Linux, macOS, and Windows archives with SHA-256 checksums and build attestations. Extract the archive `webjjonku-<version>-<system>-<processor>` for your system and put the executable on your `PATH`. The archive `webjjonku-gui-...` has the [control panel](docs/en/gui.md#start-it). Releases up to v0.8.2 do not contain it.
+
+To install a newer version later, run `webjjonku update`. The control panel offers its own updates.
 
 For a source build, install Git and Go 1.27.5 or newer. Open Bash in the [source checkout](https://github.com/gosuda/webjjonku) beside `go.mod`:
 
@@ -98,6 +100,7 @@ Only enable `--trust-proxy` when every request passes through a trusted proxy th
 | `rotate-link` / `revoke` | Replace generated keys, or revoke issued OAuth tokens. Rotating keys does not revoke issued tokens. A pinned key blocks rotation. |
 | `failures [id]` | List recent failures or inspect one by its full ID. |
 | `relay` | Run the relay server for one or more profiles. |
+| `update` | Install the newest official version. Use `--check` to only show it. |
 | `license [module]` | Read bundled licenses. Use `license --list` to list components. |
 
 Run `webjjonku up --help` for startup options. The default port is `3847`; `--port 0` requests a free one. A new Hub honors explicit overrides such as `--read-only=false`. Attaching to a running Hub does not change its settings.

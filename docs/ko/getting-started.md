@@ -6,6 +6,7 @@
 
 ## 사전 요구 사항 및 설치
 
+- **WebJjonku**: [GitHub Releases](https://github.com/gosuda/webjjonku/releases)에서 Linux, macOS, Windows용 압축 파일을 받거나 아래처럼 소스에서 빌드하세요. 그 뒤에는 [`webjjonku update`](cli-and-relay.md#업데이트)로 새 버전을 설치합니다.
 - **Go**: 소스 빌드 시 `1.27.5` 이상 (`CGO_ENABLED=0`).
 - **선택 도구**:
   - `git`: 저장소 상태, diff, 커밋, 푸시, 워크트리 생성.
