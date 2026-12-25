@@ -87,7 +87,9 @@ func handleExecCommand(deps *Deps) func(ctx context.Context, rawArgs json.RawMes
 			if subRepo, ok := findEnclosingGitRepo(workdir, rootPath); ok {
 				cpRoot = subRepo
 			}
-			_ = deps.Checkpoints.RecordPreMutation(ctx, cpRoot)
+			if err := deps.Checkpoints.RecordPreMutation(ctx, cpRoot); err != nil {
+				return ToolOutcome{IsError: true, Text: err.Error()}
+			}
 		}
 
 		res, err := deps.Exec.ExecCommand(ctx, execmgr.ExecRequest{

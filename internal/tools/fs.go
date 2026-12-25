@@ -44,29 +44,29 @@ func newConfinedFileIOWithCheckpoints(ctx context.Context, m *workspace.Manager,
 	}
 }
 
-func (f *confinedFileIO) recordPreMutation(resolved workspace.ResolvedPath) {
+func (f *confinedFileIO) recordPreMutation(resolved workspace.ResolvedPath) error {
 	if f == nil || f.checkpoints == nil {
-		return
+		return nil
 	}
 	cpRoot := resolved.Root
 	if subRepo, ok := findEnclosingGitRepo(resolved.AbsPath, resolved.Root); ok {
 		cpRoot = subRepo
 	}
-	if cpRoot == "" {
-		return
-	}
-	if f.recordedCP != nil {
-		if f.recordedCP[cpRoot] {
-			return
-		}
-		f.recordedCP[cpRoot] = true
+	if cpRoot == "" || f.recordedCP[cpRoot] {
+		return nil
 	}
 	ctx := f.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	gitCtx := gitops.ContextWithEnv(ctx, f.manager.EnvForPath(cpRoot))
-	_ = f.checkpoints.RecordPreMutation(gitCtx, cpRoot)
+	if err := f.checkpoints.RecordPreMutation(gitCtx, cpRoot); err != nil {
+		return err
+	}
+	if f.recordedCP != nil {
+		f.recordedCP[cpRoot] = true
+	}
+	return nil
 }
 
 func (f *confinedFileIO) ResolveCanonical(path string) (string, error) {
@@ -99,7 +99,9 @@ func (f *confinedFileIO) WriteFileAtomic(canonical string, data []byte, perm *os
 	if err := f.manager.CheckWriteAllowed(resolved.RelPath, f.allowShell); err != nil {
 		return 0, err
 	}
-	f.recordPreMutation(resolved)
+	if err := f.recordPreMutation(resolved); err != nil {
+		return 0, err
+	}
 	root, err := f.manager.OpenRoot(resolved.Root)
 	if err != nil {
 		return 0, err
@@ -121,7 +123,9 @@ func (f *confinedFileIO) RemoveFile(canonical string) (os.FileMode, error) {
 	if err := f.manager.CheckWriteAllowed(resolved.RelPath, f.allowShell); err != nil {
 		return 0, err
 	}
-	f.recordPreMutation(resolved)
+	if err := f.recordPreMutation(resolved); err != nil {
+		return 0, err
+	}
 	root, err := f.manager.OpenRoot(resolved.Root)
 	if err != nil {
 		return 0, err
@@ -284,15 +288,15 @@ func writeBeforeState(fileIO *confinedFileIO, resolved workspace.ResolvedPath, e
 	return writeBefore{created: true}, nil
 }
 
-func recordWriteCheckpoint(ctx context.Context, deps *Deps, resolved workspace.ResolvedPath) {
+func recordWriteCheckpoint(ctx context.Context, deps *Deps, resolved workspace.ResolvedPath) error {
 	if deps == nil || deps.Checkpoints == nil {
-		return
+		return nil
 	}
 	cpRoot := resolved.Root
 	if subRepo, ok := findEnclosingGitRepo(resolved.AbsPath, resolved.Root); ok {
 		cpRoot = subRepo
 	}
-	_ = deps.Checkpoints.RecordPreMutation(ctx, cpRoot)
+	return deps.Checkpoints.RecordPreMutation(ctx, cpRoot)
 }
 
 func writeFileOutcome(ctx context.Context, deps *Deps, chatID string, resolved workspace.ResolvedPath, content string, before writeBefore) ToolOutcome {
@@ -373,7 +377,9 @@ func handleWriteFile(ctx context.Context, deps *Deps, rawArgs json.RawMessage) T
 	if fail != nil {
 		return *fail
 	}
-	recordWriteCheckpoint(ctx, deps, resolved)
+	if err := recordWriteCheckpoint(ctx, deps, resolved); err != nil {
+		return ToolOutcome{IsError: true, Text: err.Error()}
+	}
 	if _, err := fileIO.WriteFileAtomic(resolved.AbsPath, []byte(writeContent), nil); err != nil {
 		return ToolOutcome{IsError: true, InternalFailure: isInternalFSError(ctx, err), Text: err.Error()}
 	}
@@ -477,7 +483,9 @@ func handleEdit(ctx context.Context, deps *Deps, rawArgs json.RawMessage) ToolOu
 	chatID := chatctx.FromContext(ctx)
 	activeRoot := deps.Workspace.ActiveRootFor(chatID)
 	if deps.Checkpoints != nil && activeRoot != "" {
-		_ = deps.Checkpoints.RecordPreMutation(ctx, activeRoot)
+		if err := deps.Checkpoints.RecordPreMutation(ctx, activeRoot); err != nil {
+			return ToolOutcome{IsError: true, Text: err.Error()}
+		}
 	}
 	fileIO := newConfinedFileIOWithCheckpoints(ctx, deps.Workspace, chatID, cfg.AllowShell, deps.Checkpoints)
 	res, err := deps.Edits.ApplyWithOptions(ctx, args.Input, fileIO, editApplyOptions(deps, chatID))
@@ -595,6 +603,8 @@ var fsClientErrors = []error{
 	workspace.ErrNoActiveRoot,
 	workspace.ErrRootNotFound,
 	workspace.ErrWriteDenied,
+	gitops.ErrSnapshotPending,
+	gitops.ErrManagerClosed,
 }
 
 func isInternalFSError(ctx context.Context, err error) bool {

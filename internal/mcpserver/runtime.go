@@ -134,7 +134,7 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := initWorkspaceManagers(p, ctx); err != nil {
+	if err := initWorkspaceManagers(p); err != nil {
 		return nil, err
 	}
 	if err := initSingletonManagers(p); err != nil {
@@ -145,6 +145,7 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		_ = r.Close()
 		return nil, fmt.Errorf("build initial MCP server: %w", err)
 	}
+	r.openProject(ctx, p.activeRoot)
 	return r, nil
 }
 
@@ -212,7 +213,7 @@ func runtimeDefaults(opts RuntimeOptions) (string, zerolog.Logger, func() time.T
 	return version, logger, nowFn
 }
 
-func initWorkspaceManagers(p *runtimeInit, ctx context.Context) error {
+func initWorkspaceManagers(p *runtimeInit) error {
 	p.guard = loopguard.NewGuard()
 	p.sessions = NewSessionStore(p.configDir, p.guard, p.now)
 	p.sessions.logger = p.logger
@@ -258,9 +259,6 @@ func initWorkspaceManagers(p *runtimeInit, ctx context.Context) error {
 	}
 	p.execMgr = execmgr.New(execOpts...)
 	p.checkpoints = gitops.NewCheckpointManager(p.artifactStore)
-	if p.activeRoot != "" {
-		_ = p.checkpoints.EnsureProjectOpen(ctx, p.activeRoot)
-	}
 	return nil
 }
 
@@ -605,13 +603,20 @@ func (r *Runtime) OnWorkspaceSwitch(ctx context.Context, newRoot string) {
 	})
 	r.mu.Unlock()
 
-	if newRoot != "" {
-		if err := r.checkpoints.EnsureProjectOpen(ctx, newRoot); err != nil && ctx.Err() == nil {
-			r.logger.Debug().Err(err).Msg("workspace checkpoint unavailable")
-		}
-	}
+	r.openProject(ctx, newRoot)
 	if r.workspace.ActiveRoot() == newRoot {
 		r.emitSSE("workspace", map[string]any{"root": newRoot})
+	}
+}
+
+// openProject starts the first snapshot of a project. A tool that changes files waits
+// for it.
+func (r *Runtime) openProject(ctx context.Context, root string) {
+	if root == "" {
+		return
+	}
+	if err := r.checkpoints.StartProjectOpen(ctx, root); err != nil {
+		r.logger.Debug().Err(err).Msg("workspace checkpoint unavailable")
 	}
 }
 

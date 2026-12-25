@@ -43,6 +43,8 @@ var (
 	ErrInvalidSince = errors.New("invalid show_diff since mode")
 	// ErrManagerClosed indicates the CheckpointManager has already been closed.
 	ErrManagerClosed = errors.New("checkpoint manager is closed")
+	// ErrSnapshotPending indicates that Git still reads the files of a repository.
+	ErrSnapshotPending = errors.New("a Git snapshot of this project is not ready yet; try again in a minute")
 )
 
 // CommitRequest configures a git commit operation.

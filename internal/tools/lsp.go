@@ -123,8 +123,15 @@ func guardLSPApply(ctx context.Context, deps *Deps, allowWrite bool, args lspArg
 	if !allowWrite {
 		return ToolOutcome{IsError: true, Text: "write operations are disabled (allowWrite is false)"}, true
 	}
-	if deps.Checkpoints != nil && rootPath != "" {
-		_ = deps.Checkpoints.RecordPreMutation(ctx, rootPath)
+	if rootPath != "" {
+		// rootPath can be a module in the project, and the project has the snapshot.
+		resolved, err := deps.Workspace.ResolvePathFor(chatctx.FromContext(ctx), rootPath)
+		if err == nil {
+			err = recordWriteCheckpoint(ctx, deps, resolved)
+		}
+		if err != nil {
+			return ToolOutcome{IsError: true, Text: err.Error()}, true
+		}
 	}
 	return ToolOutcome{}, false
 }

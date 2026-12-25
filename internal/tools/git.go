@@ -339,7 +339,9 @@ func handleGitCommit(deps *Deps) func(ctx context.Context, rawArgs json.RawMessa
 			return ToolOutcome{IsError: true, Text: err.Error()}
 		}
 		if deps.Checkpoints != nil {
-			_ = deps.Checkpoints.RecordPreMutation(gitCtx, workdir)
+			if err := deps.Checkpoints.RecordPreMutation(gitCtx, workdir); err != nil {
+				return ToolOutcome{IsError: true, Text: err.Error()}
+			}
 		}
 		out, err := gitops.Commit(gitCtx, workdir, gitops.CommitRequest{
 			Message:  args.Message,

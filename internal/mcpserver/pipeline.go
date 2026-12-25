@@ -31,6 +31,10 @@ const (
 	maxAuditSummaryRunes = 160
 )
 
+// snapshotWait is how long one call waits for the first Git snapshot of its projects. The
+// HTTP server ends a call after 120 s, and a call must not change files after that.
+var snapshotWait = 45 * time.Second
+
 var callIDCounter atomic.Uint64
 
 func generateCallID() string {
@@ -151,6 +155,7 @@ func (c *pipeCall) execute() {
 					Msg("panic recovered in tool execution")
 			}
 		}()
+		c.ctx = gitops.ContextWithWaitEnd(c.ctx, time.Now().Add(snapshotWait))
 		if c.prepare() {
 			return
 		}
@@ -182,7 +187,13 @@ func (c *pipeCall) prepare() bool {
 	}
 	if c.def.MutatesWorkspace && c.activeRoot != "" && c.r.checkpoints != nil {
 		gitCtx := gitops.ContextWithEnv(c.ctx, c.r.workspace.EnvForPath(c.activeRoot))
-		_ = c.r.checkpoints.RecordPreMutation(gitCtx, c.activeRoot)
+		if c.def.Name == "write_stdin" {
+			// It also reads and stops a command, which waited for the snapshot of its own folder.
+			_ = c.r.checkpoints.StartProjectOpen(gitCtx, c.activeRoot)
+		} else if err := c.r.checkpoints.RecordPreMutation(gitCtx, c.activeRoot); err != nil {
+			c.outcome = tools.ToolOutcome{IsError: true, Text: "Error: " + err.Error()}
+			return true
+		}
 	}
 	return false
 }
