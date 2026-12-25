@@ -71,7 +71,10 @@ jobs:
         run: go build ./...
 
       - name: Go vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
 
       - name: Pure Go tests
         env:
@@ -113,7 +116,11 @@ jobs:
           test "$(ls build)" = "$(printf 'LICENSE\nTHIRD_PARTY_LICENSES.txt\nwebjjonku-gui-linux-amd64')"
 
       - name: Go vet
-        run: go vet ./... && GOOS=js GOARCH=wasm go vet ./cmd/webjjonku-gui
+        run: |
+          go vet ./...
+          GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
+          GOOS=js GOARCH=wasm go vet ./cmd/webjjonku-gui
 
       - name: Tests and scoreboard
         run: go test -count=1 -timeout 30m ./...
@@ -123,3 +130,40 @@ jobs:
         run: |
           go run gen.go -module gui -package ./cmd/webjjonku-gui
           git diff --exit-code -- ../../gui/THIRD_PARTY_LICENSES.txt
+
+  # Processes, consoles, sockets, files in use, and the replacement of a program that runs
+  # work in another way on Windows. The packages that depend on that run there too.
+  windows:
+    runs-on: windows-latest
+    env:
+      CGO_ENABLED: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep the line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            gui/go.sum
+
+      - name: Build the control panel
+        run: sh scripts/build-gui.sh windows
+
+      - name: Tests
+        run: |
+          go test -count=1 ./internal/platform ./internal/gitops ./internal/settings ./internal/hub \
+            ./internal/control ./internal/cli ./internal/tunnel/portal ./internal/update
+          go test -count=1 -run NoConsoleWindow ./internal/search
+
+      - name: Tests of the control panel
+        working-directory: gui
+        run: go test -count=1 ./cmd/... ./internal/app ./internal/catalog ./internal/webserver
