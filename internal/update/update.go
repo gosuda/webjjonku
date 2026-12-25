@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -386,9 +387,18 @@ func open(archive *os.File, name string) (io.Reader, error) {
 func try(ctx context.Context, file, version string) error {
 	ctx, cancel := context.WithTimeout(ctx, tryTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, file, "--version")
-	platform.HideConsole(cmd)
-	out, err := cmd.CombinedOutput()
+	var out []byte
+	var err error
+	// A process that this one starts at the same moment, such as Git, has the open files until it
+	// really runs. Until then, a Unix system does not start a file that this one just wrote.
+	for pause := time.Millisecond; pause < 2*time.Second; pause *= 2 {
+		cmd := exec.CommandContext(ctx, file, "--version")
+		platform.HideConsole(cmd)
+		if out, err = cmd.CombinedOutput(); !errors.Is(err, syscall.ETXTBSY) {
+			break
+		}
+		time.Sleep(pause)
+	}
 	if err != nil {
 		return fmt.Errorf("the new program does not start: %w: %s", err, bytes.TrimSpace(out))
 	}
