@@ -11,6 +11,7 @@ import (
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/hub"
 	"gosuda.org/webjjonku/internal/lock"
+	"gosuda.org/webjjonku/internal/platform"
 	"gosuda.org/webjjonku/internal/update"
 	"gosuda.org/webjjonku/internal/update/updatetest"
 )
@@ -92,6 +93,31 @@ func TestUpdateNamesTheHubsThatStillRunTheOldVersion(t *testing.T) {
 	}
 	if !strings.Contains(out, "webjjonku down --profile work --config-dir \""+dir+"\"\n") || strings.Contains(out, "--profile new") {
 		t.Errorf("the update says:\n%s", out)
+	}
+	// A person copies this line. In a Windows terminal, \" is a part of the text.
+	if out, _, err = execCLI(t, "--config-dir", dir+string(filepath.Separator), "update", "--check"); err != nil || !strings.Contains(out, "--config-dir \""+dir+"\"\n") {
+		t.Errorf("err = %v, the check says:\n%s", err, out)
+	}
+}
+
+// In a terminal of root, the Hubs of root are the visible ones.
+func TestUpdateWithSudoNamesTheVisibleHubs(t *testing.T) {
+	updatable(t, "0.8.2")
+	home := t.TempDir()
+	for name, value := range map[string]string{"WEBJJONKU_CONFIG_DIR": "", "HOME": home, "XDG_CONFIG_HOME": home, "APPDATA": home, "SUDO_USER": "nobody-with-this-name"} {
+		t.Setenv(name, value)
+	}
+	dir, err := platform.DefaultConfigDir("work")
+	if err != nil || !strings.HasPrefix(dir, home) {
+		t.Fatal(dir, err)
+	}
+	runningHub(t, dir, "0.8.2")
+	out, said, err := execCLI(t, "update")
+	if err != nil || !strings.Contains(out, "webjjonku down --profile work\n") || !strings.Contains(said, "without sudo") {
+		t.Errorf("err = %v, out:\n%s\nerr:\n%s", err, out, said)
+	}
+	if out, _, err = execCLI(t, "--json", "update"); err != nil || !strings.Contains(out, `"work"`) {
+		t.Errorf("err = %v, JSON:\n%s", err, out)
 	}
 }
 

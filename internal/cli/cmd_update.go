@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
 
 	"github.com/spf13/cobra"
@@ -61,6 +62,12 @@ func runUpdate(c *cobra.Command, flags *cliFlags, checkOnly bool) error {
 	if err != nil {
 		fmt.Fprintln(c.ErrOrStderr(), "The hubs that still run an older version are not known:", err)
 	}
+	if person := unseen(flags.configDir); person != "" {
+		fmt.Fprintf(c.ErrOrStderr(), "The hubs of %s are not visible in this account. To see them, run 'webjjonku update --check' without sudo.\n", person)
+		if len(restart) == 0 {
+			restart = nil // not known
+		}
+	}
 
 	out := &cliOutput{w: c.OutOrStdout()}
 	if flags.json {
@@ -89,10 +96,11 @@ func runUpdate(c *cobra.Command, flags *cliFlags, checkOnly bool) error {
 		fmt.Fprintf(out, "No newer version. This program is %s, and the newest version is %s.\n", u.Version, found.Latest)
 	}
 	if len(restart) > 0 {
-		fmt.Fprintln(out, "These hubs still run an older version. Stop each one, and then start it again with 'webjjonku up':")
+		fmt.Fprintln(out, "These hubs still run an older version. Stop each one, and then start it again with 'webjjonku up' and the same options:")
 		at := ""
 		if flags.configDir != "" {
-			at = ` --config-dir "` + flags.configDir + `"`
+			// In a Windows terminal, a separator before the last quote makes it a part of the text.
+			at = ` --config-dir "` + filepath.Clean(flags.configDir) + `"`
 		}
 		for _, profile := range restart {
 			fmt.Fprintf(out, "  webjjonku down --profile %s%s\n", profile, at)
@@ -125,9 +133,6 @@ func withRights(err error) error {
 
 // outdatedHubs returns the profiles whose running hub is older than a version.
 func outdatedHubs(ctx context.Context, configDir, version string) ([]string, error) {
-	if person := os.Getenv("SUDO_USER"); configDir == "" && os.Getenv(platform.EnvConfigDir) == "" && person != "" && !atHome(person) {
-		return nil, fmt.Errorf("this is not the account of %s. Run 'webjjonku update --check' without sudo", person)
-	}
 	s := control.New(control.Options{BaseConfigDir: configDir, Version: version})
 	defer s.Close()
 	st, err := s.State(ctx, "")
@@ -141,6 +146,15 @@ func outdatedHubs(ctx context.Context, configDir, version string) ([]string, err
 		}
 	}
 	return profiles, nil
+}
+
+// unseen returns the person whose hubs are not visible, because sudo selected another account.
+func unseen(configDir string) string {
+	person := os.Getenv("SUDO_USER")
+	if configDir != "" || os.Getenv(platform.EnvConfigDir) != "" || person == "" || atHome(person) {
+		return ""
+	}
+	return person
 }
 
 // atHome reports whether this process uses the home folder of a person. With sudo, some
