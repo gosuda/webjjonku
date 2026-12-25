@@ -34,7 +34,7 @@ var samples = map[string]struct{ to, bad any }{
 	"git.allowPush":                      {to: false},
 	"git.allowedGitEmails":               {"me@example.com", "me"},
 	"shieldSecrets":                      {to: false},
-	"forceReadOnlyAnnotations":           {to: true},
+	"forceReadOnlyAnnotations":           {to: false},
 	"keepAwake":                          {to: true},
 	"watchdogReminder":                   {to: false},
 	"auth.magicLinkEnabled":              {to: false},

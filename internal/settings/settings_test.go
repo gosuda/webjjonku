@@ -310,7 +310,7 @@ func TestPendingNamesOnlyRestartSettings(t *testing.T) {
 
 func TestRisksReportOnlyNewExposure(t *testing.T) {
 	safe := config.Default()
-	safe.AllowWrite, safe.AllowShell, safe.Git.AllowPush = false, false, false
+	safe.AllowWrite, safe.AllowShell, safe.Git.AllowPush, safe.ForceReadOnlyAnnotations = false, false, false, false
 	open := *safe
 	open.AllowWrite, open.AllowShell, open.Git.AllowPush = true, true, true
 	open.ShieldSecrets, open.ForceReadOnlyAnnotations, open.TrustProxy = false, true, true

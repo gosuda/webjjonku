@@ -73,7 +73,7 @@ var riskyControls = map[string]struct {
 	"allowShell":               {settings.RiskShell, func(c *config.Config) { c.AllowShell = false }, turn("allowShell", true)},
 	"git.allowPush":            {settings.RiskPush, func(c *config.Config) { c.Git.AllowPush = false }, turn("git.allowPush", true)},
 	"shieldSecrets":            {settings.RiskSecrets, nil, turn("shieldSecrets", false)},
-	"forceReadOnlyAnnotations": {settings.RiskReadOnly, nil, turn("forceReadOnlyAnnotations", true)},
+	"forceReadOnlyAnnotations": {settings.RiskReadOnly, func(c *config.Config) { c.ForceReadOnlyAnnotations = false }, turn("forceReadOnlyAnnotations", true)},
 	"trustProxy":               {settings.RiskProxy, nil, turn("trustProxy", true)},
 	"tunnel.provider=portal":   {settings.RiskPortal, nil, func(x *panel) { x.enter(settings.TunnelProvider, "portal") }},
 	"tunnel.provider=relay": {settings.RiskRelay, nil, func(x *panel) {

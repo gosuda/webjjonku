@@ -174,11 +174,12 @@ func TestLiveHubServesTheReadOnlyLabelAtOnce(t *testing.T) {
 		}
 		return n
 	}
+	ask(t, dir, hub.ActionConfigPatch, `{"settings":{"forceReadOnlyAnnotations":false}}`)
 	if unmarked() == 0 {
-		t.Fatal("every tool has the label before the change")
+		t.Fatal("every tool keeps the label after it is off")
 	}
 	ask(t, dir, hub.ActionConfigPatch, `{"settings":{"forceReadOnlyAnnotations":true}}`)
 	if n := unmarked(); n != 0 {
-		t.Fatalf("%d tools have no read-only label after the change", n)
+		t.Fatalf("%d tools have no read-only label after it is on", n)
 	}
 }

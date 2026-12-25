@@ -30,7 +30,7 @@ func TestAnUndoOfAnySaveBringsEveryValueBack(t *testing.T) {
 	edits := []map[string]any{
 		{"port": 4321}, {"basePath": "/x"}, {"publicUrl": "https://my.example.com"}, {"trustProxy": true},
 		{"allowWrite": false}, {"allowShell": false}, {"git.allowPush": false}, {"git.allowedGitEmails": []string{"me@example.com"}},
-		{"shieldSecrets": false}, {"forceReadOnlyAnnotations": true}, {"keepAwake": true}, {"watchdogReminder": false},
+		{"shieldSecrets": false}, {"forceReadOnlyAnnotations": false}, {"keepAwake": true}, {"watchdogReminder": false},
 		{"auth.magicLinkEnabled": false}, {"auth.bearerEnabled": false}, {"auth.oauthEnabled": false},
 		{"auth.staticKey": "my-own-key-with-30-characters-1"}, {"auth.extraRedirectHosts": []string{"app.example.com"}},
 		{"relay.url": "https://other.example.com"}, {"relay.url": ""}, {"relay.token": "other"},
