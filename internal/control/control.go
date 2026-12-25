@@ -51,6 +51,7 @@ type Service struct {
 	mu       sync.Mutex // guards the maps below
 	profiles map[string]*profile
 	emails   map[string]email // by folder
+	looks    map[string]*look // by folder, the ones without an answer
 	lookups  sync.WaitGroup   // the running questions for emails
 	closing  context.Context  // ends them
 	close    context.CancelFunc
@@ -99,7 +100,7 @@ func New(opts Options) *Service {
 	if opts.Environ == nil {
 		opts.Environ = os.Environ
 	}
-	s := &Service{opts: opts, profiles: map[string]*profile{}, emails: map[string]email{}}
+	s := &Service{opts: opts, profiles: map[string]*profile{}, emails: map[string]email{}, looks: map[string]*look{}}
 	s.closing, s.close = context.WithCancel(context.Background())
 	return s
 }
@@ -260,6 +261,23 @@ func (p *profile) live(ctx context.Context) (*hub.Status, error) {
 	return st, err
 }
 
+// running is live for a change. A Hub that starts now has read the settings and the keys
+// before, and it cannot take a change yet, so this waits until it answers or ends.
+func (p *profile) running(ctx context.Context) (*hub.Status, error) {
+	for deadline := time.Now().Add(startTimeout); time.Now().Before(deadline); time.Sleep(pollDelay) {
+		if st, err := p.live(ctx); err != nil || st != nil {
+			return st, err
+		}
+		if _, err := os.Stat(filepath.Join(p.dir, lock.LockFileName)); errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		if _, held, _ := lock.ReadLive(p.dir); !held {
+			return nil, nil
+		}
+	}
+	return nil, errors.New("another hub holds this profile and does not answer")
+}
+
 func (p *profile) load() (*config.Config, error) {
 	cfg, err := config.Load(p.dir)
 	if err != nil {
@@ -270,7 +288,7 @@ func (p *profile) load() (*config.Config, error) {
 
 // config returns the settings in effect: the running Hub's, or the saved ones.
 func (p *profile) config(ctx context.Context) (*config.Config, *hub.Status, error) {
-	st, err := p.live(ctx)
+	st, err := p.running(ctx)
 	if err != nil {
 		return nil, nil, err
 	}

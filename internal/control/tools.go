@@ -17,6 +17,7 @@ import (
 	"gosuda.org/webjjonku/internal/doctor"
 	"gosuda.org/webjjonku/internal/failure"
 	"gosuda.org/webjjonku/internal/hub"
+	"gosuda.org/webjjonku/internal/settings"
 	"gosuda.org/webjjonku/internal/sharedfile"
 )
 
@@ -169,7 +170,7 @@ func (s *Service) SetLanguage(_ context.Context, lang string) error {
 
 // ListDirs implements controlapi.API.
 func (s *Service) ListDirs(_ context.Context, path string) (api.DirList, error) {
-	if path == "" {
+	if path = settings.Trim(path); path == "" {
 		if runtime.GOOS == "windows" {
 			return drives(), nil
 		}

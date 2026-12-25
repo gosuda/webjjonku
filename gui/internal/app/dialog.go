@@ -420,7 +420,7 @@ func (a *app) listFolders(u ggui.UI, title string, use func(ggui.UI, string)) {
 		ui.Button(a.t("Cancel"), func(ggui.UI) { dialog.Dismiss() }).Outline(),
 		// The chosen folder is the one in the field, also if the list still shows another one.
 		ui.Button(a.t("Choose this folder"), func(u ggui.UI) {
-			open(u, strings.TrimSpace(u.Peek(location)), func(u ggui.UI) {
+			open(u, u.Peek(location), func(u ggui.UI) {
 				dialog.Dismiss()
 				use(u, u.Peek(location))
 			})

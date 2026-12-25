@@ -325,7 +325,7 @@ func decode(s Setting, raw json.RawMessage, field any) error {
 	case *string:
 		var v string
 		err = required(raw, &v)
-		v = strings.TrimSpace(v)
+		v = Trim(v)
 		if err == nil && s.Kind == KindChoice && !slices.Contains(s.Choices, v) {
 			err = fmt.Errorf("%q is not one of %s", v, strings.Join(s.Choices, ", "))
 		}
@@ -354,10 +354,28 @@ func required(raw json.RawMessage, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
+// Trim removes the spaces around a value that someone typed or pasted. A folder or a file can
+// have a name that ends with one, and then the path without it leads to nothing or to another
+// place.
+func Trim(v string) string {
+	short := strings.TrimSpace(v)
+	if short == v || !filepath.IsAbs(v) {
+		return short
+	}
+	info, err := os.Stat(v)
+	if err != nil {
+		return short
+	}
+	if other, err := os.Stat(short); err == nil && os.SameFile(info, other) {
+		return short // Windows ignores some spaces at the end
+	}
+	return v
+}
+
 func cleanList(in []string) []string {
 	out := make([]string, 0, len(in))
 	for _, item := range in {
-		if item = strings.TrimSpace(item); item != "" && !slices.Contains(out, item) {
+		if item = Trim(item); item != "" && !slices.Contains(out, item) {
 			out = append(out, item)
 		}
 	}

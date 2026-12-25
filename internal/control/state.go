@@ -361,7 +361,7 @@ func (s *Service) write(ctx context.Context, p *profile, before, after saved, va
 			return api.SaveResult{}, err
 		}
 		// Another program may have started a Hub that read the file before this save.
-		if st, err = p.live(ctx); err != nil {
+		if st, err = p.running(ctx); err != nil {
 			return api.SaveResult{}, err
 		}
 		if st == nil || st.Config == nil || !overlap(changed, settings.Changed(st.Config, after.disk)) {
@@ -459,6 +459,22 @@ func (s *Service) Secrets(ctx context.Context, name string) (api.Secrets, error)
 	return out, err
 }
 
+// changeAuth changes the keys or the sign-ins: in the running Hub, or else in the files. A
+// Hub that starts meanwhile can have read them before, so it makes the change too.
+func (p *profile) changeAuth(ctx context.Context, cfg *config.Config, st *hub.Status, offline func(*auth.Engine) error, live func(context.Context, string) (*hub.Status, error)) error {
+	if st == nil {
+		if err := p.withOfflineAuth(cfg, offline); err != nil {
+			return err
+		}
+		var err error
+		if st, err = p.running(ctx); err != nil || st == nil {
+			return err
+		}
+	}
+	_, err := live(ctx, p.dir)
+	return err
+}
+
 func (p *profile) withOfflineAuth(cfg *config.Config, use func(*auth.Engine) error) error {
 	provider := cfg.EffectiveTunnelProvider()
 	engine, err := auth.NewEngine(auth.Options{
@@ -483,14 +499,10 @@ func (s *Service) RotateKeys(ctx context.Context, name string) error {
 		if (st != nil && st.Auth.UsingStaticKey) || (st == nil && cfg.Auth.StaticKey != "") {
 			return &api.Error{Code: api.CodeStaticKeyPinned, Field: "auth.staticKey"}
 		}
-		if st != nil {
-			_, err := hub.SendRotateKeys(ctx, p.dir)
-			return err
-		}
-		return p.withOfflineAuth(cfg, func(e *auth.Engine) error {
+		return p.changeAuth(ctx, cfg, st, func(e *auth.Engine) error {
 			_, _, _, err := e.RotateKeys()
 			return err
-		})
+		}, hub.SendRotateKeys)
 	})
 }
 
@@ -501,10 +513,6 @@ func (s *Service) RevokeTokens(ctx context.Context, name string) error {
 		if err != nil {
 			return err
 		}
-		if st != nil {
-			_, err := hub.SendRevokeAll(ctx, p.dir)
-			return err
-		}
-		return p.withOfflineAuth(cfg, (*auth.Engine).RevokeAll)
+		return p.changeAuth(ctx, cfg, st, (*auth.Engine).RevokeAll, hub.SendRevokeAll)
 	})
 }

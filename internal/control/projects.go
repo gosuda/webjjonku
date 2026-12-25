@@ -75,16 +75,79 @@ func (s *Service) summary(ctx context.Context, p *profile) api.Profile {
 	return out
 }
 
+// lookTime is how long the state waits for a folder.
+const lookTime = 500 * time.Millisecond
+
+var stat = os.Stat // tests change it
+
+// look is what a folder is now. A folder on a network drive that is away answers after a long
+// time or never, so nothing waits for it longer than lookTime.
+type look struct {
+	began time.Time
+	done  chan struct{}
+	// The fields below have their values when done is closed.
+	target string // see settings.Target
+	exists bool
+}
+
+// look starts to look at a folder, or joins a look that still waits for its answer.
+func (s *Service) look(folder string) *look {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l := s.looks[folder]; l != nil {
+		return l
+	}
+	l := &look{began: time.Now(), done: make(chan struct{})}
+	s.looks[folder] = l
+	go func() {
+		info, err := stat(folder)
+		l.exists = err == nil && info.IsDir() && filepath.IsAbs(folder)
+		l.target = settings.Target(folder)
+		s.mu.Lock()
+		delete(s.looks, folder)
+		s.mu.Unlock()
+		close(l.done)
+	}()
+	return l
+}
+
+// result returns the folder itself as the target if there is no answer in time.
+func (l *look) result(folder string) (target string, exists bool) {
+	select {
+	case <-l.done:
+		return l.target, l.exists
+	case <-time.After(time.Until(l.began.Add(lookTime))):
+		return folder, false
+	}
+}
+
 // folders lists what is open in a running Hub, and then the saved folders that are not.
 func (s *Service) folders(p *profile, st *hub.Status, cfg *config.Config, roots []string) []api.Folder {
 	var out []api.Folder
+	looks := map[string]*look{}
+	paths := slices.Clone(roots)
+	if st != nil {
+		paths = append(paths, st.KeptFolders...)
+		for _, m := range st.Mounts {
+			paths = append(paths, m.Root)
+		}
+	}
+	for _, path := range paths {
+		looks[path] = s.look(path)
+	}
+	targets, exists := map[string]string{}, map[string]bool{}
+	for path, l := range looks {
+		targets[path], exists[path] = l.result(path)
+	}
+	same := func(a, b string) bool { return settings.SameTarget(targets[a], targets[b]) }
+
 	saved := map[string]int{}        // the entry of out for an open folder of roots
 	terminals := map[string]string{} // the Git email of a folder that a terminal has open
 	if st != nil {
 		p.mu.Lock()
 		for _, m := range st.Mounts {
 			f := api.Folder{MountID: m.ID, Alias: m.Alias, Path: m.Root, GitEmail: m.GitEmail, Source: api.SourceOther}
-			if i := slices.IndexFunc(roots, func(root string) bool { return settings.SameFolder(root, m.Root) }); i >= 0 {
+			if i := slices.IndexFunc(roots, func(root string) bool { return same(root, m.Root) }); i >= 0 {
 				f.Saved = roots[i]
 			}
 			if _, mine := p.sessions[m.ID]; mine {
@@ -103,15 +166,14 @@ func (s *Service) folders(p *profile, st *hub.Status, cfg *config.Config, roots 
 	}
 	for _, root := range roots {
 		if i, open := saved[root]; open {
-			if out[i].Source == api.SourceRun || contains(st.KeptFolders, root) {
+			if out[i].Source == api.SourceRun || slices.ContainsFunc(st.KeptFolders, func(kept string) bool { return same(kept, root) }) {
 				out[i].Source = api.SourceSaved // it stays when its terminal or window closes
 			}
 			continue
 		}
-		info, err := os.Stat(root)
 		out = append(out, api.Folder{
 			Alias: folderName(root), Path: root, Source: api.SourceSaved, Saved: root,
-			Missing: err != nil || !info.IsDir() || !filepath.IsAbs(root),
+			Missing: !exists[root],
 		})
 	}
 	for i := range out {

@@ -331,3 +331,24 @@ func TestRisksReportOnlyNewExposure(t *testing.T) {
 		t.Fatalf("Risks = %v, want portal", got)
 	}
 }
+
+// The folder chooser of a system gives such a name as it is, and Windows ignores only the
+// plain space at the end. A path that someone typed or pasted loses the spaces around it.
+func TestAFolderNameCanEndWithASpace(t *testing.T) {
+	base := t.TempDir()
+	named, plain := filepath.Join(base, "photos\u3000"), filepath.Join(base, "plain")
+	for _, dir := range []string{named, plain} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for in, want := range map[string]string{
+		named: named, " " + plain + " ": plain, plain + "\u3000": plain, " " + filepath.Join(base, "gone") + " ": filepath.Join(base, "gone"),
+	} {
+		cfg := config.Default()
+		err := settings.Apply(cfg, map[string]json.RawMessage{settings.Roots: raw(t, []string{in}), settings.ActiveRoot: raw(t, in)})
+		if err != nil || !slices.Equal(cfg.Roots, []string{want}) || cfg.ActiveRoot != want {
+			t.Errorf("%q: folders %q, main folder %q (%v)", in, cfg.Roots, cfg.ActiveRoot, err)
+		}
+	}
+}
