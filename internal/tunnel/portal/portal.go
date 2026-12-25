@@ -401,7 +401,9 @@ func (p *provider) relayStatus(r record, relayURL string) {
 	ev := tunnel.Event{RelayURL: relayURL}
 	switch {
 	case r.State == "ready" && r.PublicURL != "":
-		ev.State, ev.PublicURL = tunnel.StateReady, strings.TrimRight(r.PublicURL, "/")
+		// The program always writes the port. Apps compare the address as text, so it is the one
+		// that they saved: without the port that HTTPS has anyway.
+		ev.State, ev.PublicURL = tunnel.StateReady, strings.TrimSuffix(strings.TrimRight(r.PublicURL, "/"), ":443")
 		ev.Summary = "portal is ready (" + ev.PublicURL + "/mcp)"
 	case r.State == "connecting" && r.Approval == "pending":
 		ev.State, ev.Summary = tunnel.StatePendingApproval, "portal waits until the owner of "+relayURL+" allows this computer"

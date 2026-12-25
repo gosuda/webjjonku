@@ -587,3 +587,20 @@ func TestAMissingProgramIsDownloadedBeforeTheNextAttempt(t *testing.T) {
 		t.Fatalf("version %s, next check %v, error %v", at.version, at.check, err)
 	}
 }
+
+// The program always writes the port. An app that compares the address with the one of its
+// sign-in must not see another address, because of a port that HTTPS has anyway.
+func TestTheAddressHasNoDefaultPort(t *testing.T) {
+	for program, want := range map[string]string{
+		"https://box.0a.one.example:443":  "https://box.0a.one.example",
+		"https://box.0a.one.example:443/": "https://box.0a.one.example",
+		"https://box.0a.one.example:4430": "https://box.0a.one.example:4430",
+		"https://box.0a.one.example":      "https://box.0a.one.example",
+	} {
+		s := newStage(t, toRelayOne, nil)
+		s.follow(strings.NewReader(strings.ReplaceAll(isReady, "https://box.0a.one.example/", program)), relayOne)
+		if ev, _ := s.next(tunnel.StateReady); ev.PublicURL != want || !strings.Contains(ev.Summary, "("+want+"/mcp)") {
+			t.Errorf("%s: the address is %q in %q, want %q", program, ev.PublicURL, ev.Summary, want)
+		}
+	}
+}
