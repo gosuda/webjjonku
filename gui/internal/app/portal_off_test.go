@@ -501,6 +501,24 @@ func TestARefusedOptionForPortalComesIntoView(t *testing.T) {
 	}
 }
 
+// The panel scrolls to a refused option until its part is open.
+func TestARefusedOptionForPortalDoesNotScrollTheNextPage(t *testing.T) {
+	w, _ := openPortalOptions(t, func(*config.Config) {})
+	w.write("Name in the Portal address", "Bad Name")
+	w.Tap("Options for Portal")
+	w.Settle(time.Second)
+	w.pick("The internet, through a Portal server")
+	w.Resize(ggui.Sz(1180, 600))
+	w.Settle(time.Second)
+	w.Click(w.find(ggui.RoleButton, "Save").Rect.Center())
+	w.Advance(50 * time.Millisecond)
+	w.Tap("Behavior")
+	w.Settle(time.Second)
+	if top, _ := w.FindText("Choose what the Hub does while it runs."); top.Rect.Size.H <= 0 {
+		t.Errorf("the top of the page is out of view: %v", top.Full)
+	}
+}
+
 // Typing scrolls to the Save button once. The part of the other page never ends its move then.
 func TestTheNextPageScrollsAfterAPartThatStillOpened(t *testing.T) {
 	w := openWindow(t, newService(func(*config.Config, *api.State) {}), Options{})
