@@ -19,12 +19,12 @@ Options: `--profile` (the first profile to show), `--config-dir`, `--lang en` or
 ## Your first project
 
 1. Open **Folders** and choose **Add a folder**. The folder is saved, the Hub starts, and the folder opens.
-2. Only for a web app such as ChatGPT: choose **Turn on Portal** on the page **Home**. The page says what becomes reachable before anything changes. The Hub then downloads the official [Portal program](cli-and-relay.md#the-portal-program) from GitHub and connects. The owner of the Portal server must approve your Hub first, also on a public server. If you trust the owner of a server that gives no certificates, you can use [Keyless](cli-and-relay.md#keyless-a-portal-server-that-gives-no-certificates).
+2. Only for a web app such as ChatGPT: choose **Turn on Portal** on the page **Home**. The page says what becomes reachable before anything changes. The Hub then downloads the official [Portal program](cli-and-relay.md#the-portal-program) from GitHub and connects. The owner of the Portal server must approve your Hub first, also on a public server. If you trust the owner of a server that gives no certificates, you can use [Keyless](cli-and-relay.md#keyless-a-portal-server-that-gives-no-certificates). The server address, the name, and the other **Options for Portal** on the page **Remote access** do not turn Portal on. They have an effect only while Portal is on.
 3. Open **Connect an app**, and copy the address into your AI app. The app then opens the approval page, or it asks for the access key from the same page. Without Portal, you can copy the private link in place of the address.
 
 The first saved folder also turns on **Start the Hub when this program opens**, so your folders are ready each time. You can turn this off on the page **Home**.
 
-**Home** shows every profile with its folders, their paths, and their state. The picture at the top shows the Hub as a star. It shines while the Hub runs, and a folder or an app around it shines when it can work with the Hub. Your own web address does not shine, because the Hub does not check where it leads. To find a setting, press `Ctrl+K` (`Cmd+K` on macOS) and type what you want, for example "read only", or a CLI name such as `git-push`.
+**Home** shows every profile with its folders, their paths, and their state. The picture at the top shows the Hub as a star. It shines while the Hub runs, and a folder or an app around it shines when it can work with the Hub. Your own web address does not shine, because the Hub does not check where it leads. If that address belongs to the Portal server in your options and Portal is off, the pages say that the Hub does not connect it. To find a setting, press `Ctrl+K` (`Cmd+K` on macOS) and type what you want, for example "read only", or a CLI name such as `git-push`.
 
 ## What to know
 

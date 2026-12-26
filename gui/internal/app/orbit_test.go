@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/ironpark/ggui"
@@ -51,6 +52,10 @@ func TestThePictureShowsOnlyWhatWorks(t *testing.T) {
 		{"a lost connection", func(v *view) { v.Tunnel = api.Tunnel{Provider: "portal", State: "disconnected"} }, "Internet: not connected", false},
 		{"a connection", func(v *view) { v.Tunnel = api.Tunnel{Provider: "portal", Connected: true} }, "Internet", true},
 		{"an address that nobody checked", func(v *view) { v.PublicURL = "http://192.168.0.5:8080" }, "Your own web address", false},
+		{"an address of Portal without a connection", func(v *view) {
+			v.PublicURL = "https://shop.portal.example.com"
+			v.Values = map[string]json.RawMessage{"tunnel.portal.relayUrl": json.RawMessage(`"https://portal.example.com"`)}
+		}, "Internet: not connected", false},
 		{"a stopped Hub", func(v *view) { v.Phase, v.PublicURL = api.PhaseOffline, "https://my.example.com" }, "Internet: not connected", false},
 	} {
 		if s := picture(c.change); s.outside != c.outside || s.online != c.online {
