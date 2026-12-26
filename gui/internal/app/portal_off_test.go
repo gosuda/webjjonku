@@ -9,6 +9,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/config"
 	api "gosuda.org/webjjonku/internal/controlapi"
+	"gosuda.org/webjjonku/internal/settings"
 )
 
 // ownPortal is what a person has who filled in the options for Portal and did not turn it
@@ -316,20 +317,9 @@ func TestTheChoiceOfPortalSavesTheTypedOptions(t *testing.T) {
 		}},
 	} {
 		t.Run(title, func(t *testing.T) {
-			s := newService(func(_ *config.Config, st *api.State) { st.Phase = api.PhaseRunning })
-			w := openWindow(t, s, Options{})
-			w.Tap("Remote access")
-			w.wait("Outside connection")
-			w.Tap("Options for Portal")
-			w.Settle(time.Second)
+			w, s := openPortalOptions(t, func(*config.Config) {})
 			c.do(w)
-			for _, n := range w.Semantics().All() {
-				if n.Role == ggui.RoleButton && n.Name == "Save" { // the first one is of the choice
-					w.Click(n.Rect.Center())
-					w.Settle(time.Second)
-					break
-				}
-			}
+			w.saveChoice()
 			if c.saved != "" {
 				w.want(s, "save default "+c.saved+" []")
 				w.wait("Saved")
@@ -341,13 +331,65 @@ func TestTheChoiceOfPortalSavesTheTypedOptions(t *testing.T) {
 	}
 }
 
-func TestTheSaveOfOneOptionLeavesTheOtherEditsOpen(t *testing.T) {
-	s := newService(func(*config.Config, *api.State) {})
+// saveChoice presses the Save button of the choice, which is the first one on the page.
+func (w window) saveChoice() {
+	w.t.Helper()
+	button := w.find(ggui.RoleButton, "Save")
+	for _, n := range w.Semantics().All() {
+		if n.Role == ggui.RoleButton && n.Name == "Save" {
+			button = n
+			break
+		}
+	}
+	w.Click(button.Rect.Center())
+	w.Settle(time.Second)
+}
+
+func TestTheChoiceOfNoConnectionLeavesThePortalOptions(t *testing.T) {
+	w, s := openPortalOptions(t, func(c *config.Config) { c.Tunnel.Provider = "portal" })
+	w.write("Name in the Portal address", "shop")
+	w.pick("Only programs on this computer")
+	w.saveChoice()
+	w.want(s, `save default {"tunnel.provider":"off"} []`)
+	w.wait("Saved")
+	if got := w.field("Name in the Portal address"); got != "shop" {
+		t.Errorf("the typed name is lost: %q", got)
+	}
+}
+
+// The question comes from the Hub, so the panel sends the same values again with the answer.
+func TestTheAnswerAboutPortalSavesTheTypedOptions(t *testing.T) {
+	w, s := openPortalOptions(t, func(*config.Config) {})
+	s.fail["save"] = &api.Error{Code: api.CodeConfirmationRequired, Risks: []settings.Risk{settings.RiskPortal}}
+	w.write("Portal server address", "https://portal.example.com")
+	w.pick("The internet, through a Portal server")
+	w.saveChoice()
+	w.wait("Open a connection through Portal?")
+	s.mu.Lock()
+	clear(s.fail)
+	s.mu.Unlock()
+	w.press("Yes, change it")
+	const save = `save default {"tunnel.portal.relayUrl":"https://portal.example.com","tunnel.provider":"portal"} `
+	w.want(s, save+"[]", save+"[portal]")
+	w.wait("Saved")
+	if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open {
+		t.Error("an edit is still open")
+	}
+}
+
+func openPortalOptions(t *testing.T, change func(*config.Config)) (window, *service) {
+	t.Helper()
+	s := newService(func(c *config.Config, st *api.State) { change(c); st.Phase = api.PhaseRunning })
 	w := openWindow(t, s, Options{})
 	w.Tap("Remote access")
 	w.wait("Outside connection")
 	w.Tap("Options for Portal")
 	w.Settle(time.Second)
+	return w, s
+}
+
+func TestTheSaveOfOneOptionLeavesTheOtherEditsOpen(t *testing.T) {
+	w, s := openPortalOptions(t, func(*config.Config) {})
 	w.write("Portal server address", "https://portal.example.com")
 	w.write("Name in the Portal address", "shop")
 	w.pick("The internet, through a Portal server")
