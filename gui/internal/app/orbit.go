@@ -83,7 +83,7 @@ func sceneOf(v view) scene {
 	switch {
 	case s.running && v.Tunnel.Connected:
 		s.outside, s.online = "Internet", true
-	case s.running && ownAddress(v): // nothing checks where it leads
+	case s.running && ownAddress(v) && !closedAddress(v): // nothing checks where it leads
 		s.outside = "Your own web address"
 	}
 	for i, f := range v.Folders {

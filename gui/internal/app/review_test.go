@@ -270,7 +270,7 @@ func TestASearchForPortalAlwaysLeadsToIt(t *testing.T) {
 		}
 		w.Settle(time.Second)
 		_, button := w.FindSemantics(ggui.RoleButton, "Turn on Portal")
-		_, radio := w.FindSemantics(ggui.RoleRadio, "The internet, through public Portal servers")
+		_, radio := w.FindSemantics(ggui.RoleRadio, "The internet, through a Portal server")
 		if button == radio {
 			t.Errorf("%s: button %v, choice %v", name, button, radio)
 		}

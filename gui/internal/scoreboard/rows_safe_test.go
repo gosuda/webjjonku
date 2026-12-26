@@ -412,9 +412,27 @@ func rowRestart(s *scorer) {
 	})
 }
 
+// listed waits for the banner and looks for the change of a setting in it.
+func (x *panel) listed(id string) {
+	x.t.Helper()
+	x.until("notice about the restart", func() bool { return x.waiting() != "" })
+	if !slices.Contains(strings.Split(x.waiting(), ", "), x.label(id)) {
+		x.t.Fatalf("the banner lists %q, without %q", x.waiting(), x.label(id))
+	}
+}
+
 // takesEffect changes a setting of a running Hub. Either the change works at once, or the
-// banner lists it until a restart that keeps the folders.
+// banner lists it until a restart that keeps the folders. While Portal is off, one of its
+// options is in the banner only if the next start uses Portal. If not, the panel says that the
+// change has no effect, and the Hub alone knows that it waits.
 func takesEffect(t *testing.T, id, effect string) {
+	unused := strings.HasPrefix(id, "tunnel.portal.")
+	if unused {
+		x := open(t, setup{config: func(c *config.Config) { prepare(c, id); c.Tunnel.Provider = "portal" }})
+		x.startWith("--tunnel", "off") // the Hub must not connect to a public server
+		x.change(id)
+		x.listed(id)
+	}
 	folder, forNow := realDir(t), realDir(t)
 	x := open(t, setup{config: func(c *config.Config) {
 		c.Roots = []string{folder}
@@ -464,9 +482,8 @@ func takesEffect(t *testing.T, id, effect string) {
 	if _, err := x.s.Attach(t.Context(), defaultProfile, forNow, "", nil); err != nil {
 		t.Fatal(err)
 	}
-	x.change(id)
-	if effect == "live" {
-		atOnce()
+	isUsed := func(want bool) {
+		t.Helper()
 		st, err := hub.QueryStatus(t.Context(), x.dir)
 		if err != nil {
 			t.Fatal(err)
@@ -474,8 +491,16 @@ func takesEffect(t *testing.T, id, effect string) {
 		used, _ := settings.Value(st.Config, id)
 		var now any
 		if _ = json.Unmarshal(used, &now); !reflect.DeepEqual(now, stored(id, x.sample(id))) {
-			t.Errorf("the running Hub uses %s, want %v", used, x.sample(id))
+			t.Errorf("the running Hub has %s, want %v", used, x.sample(id))
 		}
+		if waits := slices.Contains(st.RestartPending, id); waits == want {
+			t.Errorf("the change waits for a restart of the Hub: %v", waits)
+		}
+	}
+	x.change(id)
+	if effect == "live" {
+		atOnce()
+		isUsed(true)
 		return
 	}
 	if effect == "restart_when_cleared" {
@@ -484,10 +509,21 @@ func takesEffect(t *testing.T, id, effect string) {
 		x.enter(id, "")
 		x.saved()
 	}
-	x.until("notice about the restart", func() bool { return x.waiting() != "" })
-	if !slices.Contains(strings.Split(x.waiting(), ", "), x.label(id)) {
-		t.Fatalf("the banner lists %q, without %q", x.waiting(), x.label(id))
+	if unused {
+		x.waitFor(x.text("This change has no effect while Portal is off."))
+		atOnce()
+		isUsed(false)
+		x.goTo(catalog.Home)
+		x.press(x.label(catalog.DoRestart))
+		x.waitFor(x.text("Restart the Hub?"))
+		x.press(x.text("Restart the Hub"))
+		x.waitFor(x.text("The Hub is running again"))
+		atOnce()
+		open(folder, forNow)
+		isUsed(true)
+		return
 	}
+	x.listed(id)
 	if id == settings.TunnelProvider { // a restart would connect to a public server
 		x.press(x.text("Undo"))
 		x.until("end of the notice", func() bool { return x.waiting() == "" })

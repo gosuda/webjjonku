@@ -379,7 +379,7 @@ func Choice(id, value string) string {
 	case settings.TunnelProvider + "=relay":
 		return msg("The internet, through my relay server")
 	case settings.TunnelProvider + "=portal":
-		return msg("The internet, through public Portal servers")
+		return msg("The internet, through a Portal server")
 	case "snapCompact.mode=mcp_image":
 		return msg("To the app, and saved on this computer")
 	case "snapCompact.mode=file_only":

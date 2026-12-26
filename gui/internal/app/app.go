@@ -547,7 +547,11 @@ func (a *app) reportSave(u ggui.UI, profile string, res api.SaveResult) {
 		return
 	}
 	text := a.about(u, profile, a.labels(res.Changed))
-	if len(res.Pending) > 0 {
+	switch {
+	case len(res.Pending) == 0:
+	case a.shows(u, profile) && len(needRestart(u.Peek(a.state), res.Pending)) == 0:
+		text += "\n" + a.t("This change has no effect while Portal is off.")
+	default:
 		text += "\n" + a.t("Restart the Hub to use the change.")
 	}
 	toast := ui.Toast(a.t("Saved"), text).Success().Duration(8 * time.Second)
