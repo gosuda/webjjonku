@@ -118,6 +118,9 @@ func (a *app) draftOf(id string) ggui.Binding[string] {
 		if s, _ := settings.ByID(id); s.Secret {
 			edited = strings.TrimSpace(text) != "" // nobody sees a space there, and one alone would remove the secret
 		}
+		if id == settings.TunnelProvider && text != "relay" && (u.Peek(a.drafts[settings.RelayURL].open) || u.Peek(a.drafts[relayToken].open)) {
+			edited = true // the typed address alone would turn on the relay server
+		}
 		if edited && !u.Peek(d.open) {
 			u.Set(a.wanted, buttonsOf(id))
 		}

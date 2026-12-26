@@ -91,6 +91,7 @@ type app struct {
 	scroll  *ggui.StateValue[float64]
 	wanted  *ggui.StateValue[string] // the spot that comes into the window next
 	area    *widget.ScrollWidget     // the part of the window that scrolls
+	fold    *ui.CollapsibleWidget    // the part of the page that opens and closes, or nil
 	keep    *ggui.StateValue[bool]   // a new folder opens at every start
 
 	checked  *ggui.StateValue[api.Doctor]
@@ -605,9 +606,13 @@ func (a *app) spot(names ...string) ggui.Widget {
 	}, func(p *ggui.Paint) {
 		wanted, place := p.Get(a.wanted), p.Rect()
 		if slices.Contains(names, wanted) {
+			from := p.Get(a.scroll)
 			a.port.Post(func(u ggui.UI) {
+				place.Origin.Y += from - u.Peek(a.scroll) // the focus scrolls after this paint
 				a.area.Reveal(place)
-				u.Set(a.wanted, "")
+				if a.fold == nil || a.fold.Progress() <= 0 || a.fold.Progress() >= 1 { // else the page is still too short
+					u.Set(a.wanted, "")
+				}
 			})
 		}
 	})

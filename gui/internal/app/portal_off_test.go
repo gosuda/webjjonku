@@ -1,6 +1,9 @@
 package app
 
 import (
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -374,6 +377,92 @@ func TestTheAnswerAboutPortalSavesTheTypedOptions(t *testing.T) {
 	w.wait("Saved")
 	if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open {
 		t.Error("an edit is still open")
+	}
+}
+
+// The choice is back at its saved value then, and only the text for the relay server is an edit.
+// An address alone would turn on the relay server.
+func TestTheSavedChoiceDropsTheTypedRelayServer(t *testing.T) {
+	const address, password = "Relay server address", "Relay server password"
+	for saved, c := range map[string]struct{ choice, field, text, call string }{
+		"portal": {"The internet, through a Portal server", address, "https://relay.example.com", `{"tunnel.portal.serviceName":"shop","tunnel.provider":"portal"}`},
+		"off":    {"Only programs on this computer", password, "relay-shared-secret-token-12345", `{"tunnel.provider":"off"}`},
+	} {
+		t.Run(saved, func(t *testing.T) {
+			w, s := openPortalOptions(t, func(c *config.Config) { c.Tunnel.Provider = saved })
+			w.write("Name in the Portal address", "shop")
+			w.pick("The internet, through my relay server")
+			w.write(c.field, c.text)
+			w.pick(c.choice)
+			w.saveChoice()
+			w.want(s, "save default "+c.call+" []")
+			w.wait("what you typed for the relay server is not saved")
+			if w.shows(address) {
+				t.Error("the field of the relay server is still there")
+			}
+		})
+	}
+}
+
+func TestTheSavedRelayServerKeepsTheTypedAddress(t *testing.T) {
+	w, s := openPortalOptions(t, ownRelay)
+	w.write("Relay server address", "https://relay.example.com")
+	w.pick("The internet, through a Portal server")
+	w.pick("The internet, through my relay server")
+	w.saveChoice()
+	w.want(s, `save default {"relay.url":"https://relay.example.com"} []`)
+}
+
+func ownRelay(c *config.Config) {
+	c.Tunnel.Provider, c.Relay.URL, c.Relay.Token = "relay", "https://old.example.com", "relay-shared-secret-token-12345"
+}
+
+func TestADiscardedChoiceOfPortalTakesNoOptionWithIt(t *testing.T) {
+	w, s := openPortalOptions(t, ownRelay)
+	w.write("Name in the Portal address", "shop")
+	w.pick("The internet, through a Portal server")
+	discard, _ := w.FindSemantics(ggui.RoleButton, "Discard")
+	w.Click(discard.Rect.Center())
+	w.Settle(time.Second)
+	w.write("Relay server address", "https://relay.example.com")
+	w.saveChoice()
+	w.want(s, `save default {"relay.url":"https://relay.example.com"} []`)
+}
+
+// The button is at the top of the page, and the refused option can be far below it.
+func TestARefusedOptionForPortalComesIntoView(t *testing.T) {
+	const name, advice = "DNS server for the certificate watch", "Enter an address and a port"
+	for _, height := range []float64{600, 720, 860} {
+		for _, closed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("height %v closed %v", height, closed), func(t *testing.T) {
+				w, s := openPortalOptions(t, func(*config.Config) {})
+				w.Resize(ggui.Sz(1180, 2600))
+				w.Settle(time.Second)
+				w.write(name, "1.1.1.1")
+				if closed {
+					w.Tap("Options for Portal")
+					w.Settle(time.Second)
+				}
+				w.pick("The internet, through a Portal server")
+				w.Resize(ggui.Sz(1180, height))
+				w.Settle(time.Second)
+				w.saveChoice()
+				w.Settle(3 * time.Second)
+				w.want(s)
+				seen := map[string]bool{}
+				for _, n := range w.Semantics().All() {
+					if n.Rect.Size.H > 0 { // the part of it in the window
+						seen[string(n.Role)+" "+n.Name] = true
+					}
+				}
+				if !seen[string(ggui.RoleTextField)+" "+name] {
+					t.Error("the field is out of view")
+				}
+				if !slices.ContainsFunc(slices.Collect(maps.Keys(seen)), func(s string) bool { return strings.Contains(s, advice) }) {
+					t.Error("the advice is out of view")
+				}
+			})
+		}
 	}
 }
 

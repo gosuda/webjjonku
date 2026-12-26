@@ -196,6 +196,7 @@ func (a *app) shownPage() ggui.Readable[string] {
 }
 
 func (a *app) pageOf(key string) ggui.Widget {
+	a.fold = nil
 	var build func() []ggui.Widget
 	switch catalog.Page(key) {
 	case catalog.Home:
@@ -1034,6 +1035,8 @@ func (a *app) remotePage() []ggui.Widget {
 		a.saveButtons(certFile, keyFile))
 	portal = append(portal, a.settings(portalPrefix+"monitor.enabled", portalPrefix+"monitor.dnsResolver",
 		portalPrefix+"monitor.baselineFile")...)
+	a.fold = ui.Collapsible(a.sections[sectionPortal], a.t("Options for Portal"),
+		widget.Padding(widget.Column(portal...).Gap(22).Stretch(), 14, foldPad))
 	return []ggui.Widget{
 		section(a.t("Outside connection"), widget.Column(
 			a.connection(),
@@ -1052,8 +1055,7 @@ func (a *app) remotePage() []ggui.Widget {
 			}),
 			a.relayWarning(missing),
 			a.saveButtons(group...),
-			bleed(ui.Collapsible(a.sections[sectionPortal], a.t("Options for Portal"),
-				widget.Padding(widget.Column(portal...).Gap(22).Stretch(), 14, foldPad)), foldPad),
+			bleed(a.fold, foldPad),
 		).Gap(18).Stretch()),
 		section(a.t("Address on this computer"), rows(a.settings("port", "publicUrl", "basePath", "trustProxy")...)),
 	}
