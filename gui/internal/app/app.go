@@ -445,6 +445,11 @@ func (a *app) send(u ggui.UI, r request) {
 			now := maps.Clone(u.Peek(a.waiting))
 			maps.DeleteFunc(now, func(id string, _ any) bool { _, ends := r.values[id]; return ends })
 			u.Set(a.waiting, now)
+			for id := range r.values {
+				if d := a.drafts[id]; u.Peek(d.open) && u.Peek(d.text) == savedText(u.Peek(a.state), id) {
+					u.Set(d.open, false) // it was an edit only while this save ran
+				}
+			}
 		}
 		switch {
 		case err == nil:

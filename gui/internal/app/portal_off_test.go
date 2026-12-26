@@ -1,10 +1,12 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -381,22 +383,29 @@ func TestTheAnswerAboutPortalSavesTheTypedOptions(t *testing.T) {
 }
 
 // The choice is back at its saved value then, and only the text for the relay server is an edit.
-// An address alone would turn on the relay server.
+// An address alone would turn on the relay server, and the choice alone removes a saved address.
 func TestTheSavedChoiceDropsTheTypedRelayServer(t *testing.T) {
 	const address, password = "Relay server address", "Relay server password"
-	for saved, c := range map[string]struct{ choice, field, text, call string }{
-		"portal": {"The internet, through a Portal server", address, "https://relay.example.com", `{"tunnel.portal.serviceName":"shop","tunnel.provider":"portal"}`},
-		"off":    {"Only programs on this computer", password, "relay-shared-secret-token-12345", `{"tunnel.provider":"off"}`},
+	for saved, c := range map[string]struct {
+		choice, field, text string
+		calls               []string
+	}{
+		"portal": {"The internet, through a Portal server", address, "https://relay.example.com", []string{`save default {"tunnel.portal.serviceName":"shop"} []`}},
+		"off":    {"Only programs on this computer", password, "relay-shared-secret-token-12345", nil},
 	} {
 		t.Run(saved, func(t *testing.T) {
-			w, s := openPortalOptions(t, func(c *config.Config) { c.Tunnel.Provider = saved })
+			w, s := openPortalOptions(t, func(cfg *config.Config) {
+				if cfg.Tunnel.Provider = saved; saved == "off" {
+					cfg.Relay.URL = "https://old.example.com"
+				}
+			})
 			w.write("Name in the Portal address", "shop")
 			w.pick("The internet, through my relay server")
 			w.write(c.field, c.text)
 			w.pick(c.choice)
 			w.saveChoice()
-			w.want(s, "save default "+c.call+" []")
-			w.wait("what you typed for the relay server is not saved")
+			w.wait("Another connection is chosen, so what you typed for the relay server is not saved.")
+			w.want(s, c.calls...)
 			if w.shows(address) {
 				t.Error("the field of the relay server is still there")
 			}
@@ -404,17 +413,17 @@ func TestTheSavedChoiceDropsTheTypedRelayServer(t *testing.T) {
 	}
 }
 
-// The choice was an edit only because of the text for the relay server.
 func TestTheSavedChoiceIsNoEditWithoutTheRelayServer(t *testing.T) {
 	const address, password = "Relay server address", "Relay server password"
 	for name, c := range map[string]struct {
 		saved string
 		erase []string
+		open  bool // the page still has a Save button
 		calls []string
 	}{
-		"the saved choice":     {"off", []string{address, password}, nil},
-		"with a password left": {"off", []string{address}, []string{`save default {"tunnel.provider":"off"} []`}},
-		"another choice":       {"portal", []string{address, password}, []string{`save default {"tunnel.provider":"off"} []`}},
+		"the saved choice":     {"off", []string{address, password}, false, nil},
+		"with a password left": {"off", []string{address}, true, nil},
+		"another choice":       {"portal", []string{address, password}, true, []string{`save default {"tunnel.provider":"off"} []`}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w, s := openPortalOptions(t, func(cfg *config.Config) { cfg.Tunnel.Provider = c.saved })
@@ -428,14 +437,89 @@ func TestTheSavedChoiceIsNoEditWithoutTheRelayServer(t *testing.T) {
 				w.Key("backspace")
 				w.Settle(time.Second)
 			}
-			if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open != (c.calls != nil) {
+			if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open != c.open {
 				t.Fatalf("the panel offers to save: %v", open)
 			}
-			if c.calls != nil {
+			if c.open {
 				w.saveChoice()
 			}
 			w.want(s, c.calls...)
+			if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open {
+				t.Error("an edit is still open")
+			}
 		})
+	}
+}
+
+// search opens a setting from the results of the search.
+func (w window) search(name string) {
+	w.t.Helper()
+	w.write("Search settings", name)
+	w.Key("enter")
+	w.Settle(time.Second)
+}
+
+func (w window) chosen(name string) bool {
+	return w.find(ggui.RoleRadio, name).Checked == ggui.TriOn
+}
+
+// The text for the relay server is still an edit then, but the choice is not.
+func TestTheButtonsForPortalChangeTheShownChoice(t *testing.T) {
+	const off, portal = "Only programs on this computer", "The internet, through a Portal server"
+	for name, c := range map[string]struct {
+		saved, before, page, button, done, after string
+		calls                                    []string
+	}{
+		"on": {"off", off, "Remote access", "Turn on Portal", "Portal is on", portal,
+			[]string{`save default {"tunnel.provider":"portal"} [portal]`, "restart default [portal]"}},
+		"off": {"portal", portal, "Home", "Turn off Portal", "Portal is off", off,
+			[]string{`save default {"tunnel.provider":"off"} []`, "restart default []"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newService(func(cfg *config.Config, st *api.State) {
+				ownPortal(cfg)
+				cfg.Tunnel.Provider, st.Phase = c.saved, api.PhaseRunning
+			})
+			w := openWindow(t, s, Options{})
+			w.Tap("Remote access")
+			w.wait("Outside connection")
+			w.pick("The internet, through my relay server")
+			w.write("Relay server address", "https://relay.example.com")
+			w.pick(c.before)
+			w.Tap(c.page)
+			w.press(c.button)
+			w.press(c.button)
+			w.wait(c.done)
+			w.Tap("Remote access")
+			w.wait("Outside connection")
+			if !w.chosen(c.after) {
+				t.Errorf("the page does not show %q", c.after)
+			}
+			w.saveChoice()
+			w.want(s, c.calls...)
+		})
+	}
+}
+
+// The search shows the fields for the relay server beside another choice.
+func TestATextForTheRelayServerChoosesIt(t *testing.T) {
+	for field, c := range map[string]struct{ text, id string }{
+		"Relay server address":  {"https://relay.example.com", "relay.url"},
+		"Relay server password": {"relay-shared-secret-token-12345", "relay.token"},
+	} {
+		for _, saved := range []string{"off", "portal"} {
+			t.Run(saved+" "+c.id, func(t *testing.T) {
+				s := newService(func(cfg *config.Config, st *api.State) { cfg.Tunnel.Provider, st.Phase = saved, api.PhaseRunning })
+				w := openWindow(t, s, Options{})
+				w.search(field)
+				w.write(field, c.text)
+				if !w.chosen("The internet, through my relay server") {
+					t.Error("the page shows another choice")
+				}
+				w.saveChoice()
+				w.want(s, fmt.Sprintf(`save default {%q:%q,"tunnel.provider":"relay"} []`, c.id, c.text))
+			})
+		}
 	}
 }
 
@@ -498,6 +582,210 @@ func TestARefusedOptionForPortalComesIntoView(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The saved value changes when the save ends, so a choice before that is an edit also if it is
+// the old saved one.
+func TestAChoiceDuringASaveStays(t *testing.T) {
+	const off, relay, portal = "Only programs on this computer", "The internet, through my relay server", "The internet, through a Portal server"
+	const address, server, other = "Relay server address", "https://relay.example.com", "https://other.example.com"
+	const saveRelay, savePortal, saveOff = `save default {"relay.url":"https://relay.example.com","tunnel.provider":"relay"} []`, `save default {"tunnel.provider":"portal"} []`, `save default {"tunnel.provider":"off"} []`
+	noRelay := func(*config.Config) {}
+	for name, c := range map[string]struct {
+		saved          func(*config.Config)
+		first, during  func(window)
+		choice, relays string // what the page shows after the save
+		calls          []string
+	}{
+		"the saved choice": {noRelay, func(w window) { w.pick(portal) }, func(w window) { w.pick(off) }, off, "", []string{savePortal, saveOff}},
+		"the saved choice, and a second save": {noRelay, func(w window) { w.pick(relay); w.write(address, server) }, func(w window) {
+			w.pick(off)
+			w.saveChoice()
+			w.wait("Another step still runs")
+		}, off, "", []string{saveRelay, saveOff}},
+		"the relay server again": {noRelay, func(w window) { w.pick(relay); w.write(address, server); w.pick(portal) },
+			func(w window) { w.pick(relay) }, relay, server, []string{savePortal, saveRelay}},
+		"a first text for the relay server": {noRelay, func(w window) { w.pick(portal) },
+			func(w window) { w.search(address); w.write(address, server) }, relay, server, []string{savePortal, saveRelay}},
+		"the choice before the text again": {noRelay, func(w window) { w.pick(portal); w.search(address); w.write(address, server) },
+			func(w window) { w.pick(portal) }, portal, server, []string{saveRelay, savePortal}},
+		"another relay server": {noRelay, func(w window) { w.pick(relay); w.write(address, other); w.pick(portal) },
+			func(w window) { w.write(address, server) }, portal, server, []string{savePortal}},
+		"another address of the saved relay server": {ownRelay, func(w window) { w.write(address, other); w.pick(portal) },
+			func(w window) { w.write(address, server) }, portal, server, []string{savePortal}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, s := openPortalOptions(t, c.saved)
+			s.hold = make(chan struct{})
+			c.first(w)
+			w.saveChoice()
+			c.during(w)
+			close(s.hold)
+			w.wait("Saved")
+			if !w.chosen(c.choice) || w.field(address) != c.relays {
+				t.Errorf("the page shows %q %v, and the relay server %q", c.choice, w.chosen(c.choice), w.field(address))
+			}
+			w.saveChoice()
+			w.want(s, c.calls...)
+		})
+	}
+}
+
+func TestTheSavedChoiceIsNoEditAfterAFailedSave(t *testing.T) {
+	w, s := openPortalOptions(t, func(*config.Config) {})
+	s.hold, s.fail["save"] = make(chan struct{}), &api.Error{Code: api.CodeInternal, Message: "no disk"}
+	w.pick("The internet, through a Portal server")
+	w.saveChoice()
+	w.pick("Only programs on this computer")
+	close(s.hold)
+	w.wait("no disk")
+	if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open {
+		t.Error("an edit is still open")
+	}
+}
+
+// lostState gives no state for a time.
+type lostState struct {
+	*service
+	lost atomic.Bool
+}
+
+func (s *lostState) State(ctx context.Context, profile string) (api.State, error) {
+	if s.lost.Load() {
+		return api.State{}, &api.Error{Code: api.CodeInternal, Message: "no answer"}
+	}
+	return s.service.State(ctx, profile)
+}
+
+func TestTheRelayServerIsDroppedWithoutANewState(t *testing.T) {
+	s := &lostState{service: newService(func(c *config.Config, st *api.State) { ownRelay(c); st.Phase = api.PhaseRunning })}
+	s.hold = make(chan struct{})
+	w := openWindow(t, s, Options{})
+	w.Tap("Remote access")
+	w.wait("Outside connection")
+	w.write("Relay server address", "https://relay.example.com")
+	w.pick("The internet, through a Portal server")
+	w.saveChoice()
+	s.lost.Store(true)
+	close(s.hold)
+	w.wait("what you typed for the relay server is not saved")
+	s.lost.Store(false)
+	w.until(func() bool { return w.chosen("The internet, through a Portal server") }, "the page does not show Portal")
+	if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open {
+		t.Error("an edit is still open")
+	}
+}
+
+// backspace removes the last letters of a field one after the other.
+func (w window) backspace(name string, letters int) {
+	w.t.Helper()
+	w.Click(w.find(ggui.RoleTextField, name).Rect.Center())
+	w.Key("end")
+	for range letters {
+		w.Key("backspace")
+	}
+	w.Settle(time.Second)
+}
+
+// The start of a text for the relay server picks it, as a click does. The keys after that do not.
+func TestOnlyTheStartOfATextPicksTheRelayServer(t *testing.T) {
+	const off, relay, portal = "Only programs on this computer", "The internet, through my relay server", "The internet, through a Portal server"
+	const address, password, server, secret = "Relay server address", "Relay server password", "https://relay.example.com", "relay-shared-secret-token-12345"
+	for name, c := range map[string]struct {
+		saved string
+		do    func(window)
+		want  string
+		calls []string // of a save after that
+	}{
+		"a text that ends": {"off", func(w window) {
+			w.pick(relay)
+			w.write(address, server)
+			w.pick(portal)
+			w.backspace(address, len(server))
+		}, portal, []string{`save default {"tunnel.provider":"portal"} []`}},
+		"a text that ends, beside the saved choice": {"off", func(w window) {
+			w.pick(relay)
+			w.write(password, secret)
+			w.pick(off)
+			w.backspace(password, len(secret))
+		}, off, nil},
+		"a letter less": {"portal", func(w window) {
+			w.pick(relay)
+			w.write(address, server)
+			w.pick(off)
+			w.backspace(address, 1)
+		}, off, []string{`save default {"tunnel.provider":"off"} []`}},
+		"a new text": {"portal", func(w window) {
+			w.pick(relay)
+			w.write(address, "h")
+			w.pick(off)
+			w.backspace(address, 1)
+			w.search(address)
+			w.write(address, server)
+		}, relay, []string{`save default {"relay.url":"https://relay.example.com","tunnel.provider":"relay"} []`}},
+		"a new text after a discarded one": {"portal", func(w window) {
+			w.search(address)
+			w.write(address, "https://old.example.com")
+			w.press("Discard")
+			w.search(address)
+			w.write(address, server)
+		}, relay, []string{`save default {"relay.url":"https://relay.example.com","tunnel.provider":"relay"} []`}},
+		"a new text after a space": {"portal", func(w window) { w.search(address); w.write(address, " "); w.write(address, server) }, relay,
+			[]string{`save default {"relay.url":"https://relay.example.com","tunnel.provider":"relay"} []`}},
+		"only a space": {"portal", func(w window) { w.search(address); w.write(address, " ") }, portal, []string{`save default {"relay.url":""} []`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, s := openPortalOptions(t, func(cfg *config.Config) { cfg.Tunnel.Provider = c.saved })
+			c.do(w)
+			if !w.chosen(c.want) {
+				t.Errorf("the page does not show %q", c.want)
+			}
+			if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open != (c.calls != nil) {
+				t.Fatalf("the panel offers to save: %v", open)
+			}
+			if c.calls != nil {
+				w.saveChoice()
+			}
+			w.want(s, c.calls...)
+		})
+	}
+}
+
+// The page has no Save button for the connection then, only the one of the option.
+func TestEnterInAnEmptyFieldSavesNoOption(t *testing.T) {
+	w, s := openPortalOptions(t, func(c *config.Config) { c.Tunnel.Provider = "portal" })
+	w.write("Name in the Portal address", "shop")
+	w.search("Relay server address")
+	w.Click(w.find(ggui.RoleTextField, "Relay server address").Rect.Center())
+	w.Key("enter")
+	w.Settle(time.Second)
+	w.want(s)
+	if got := w.field("Name in the Portal address"); got != "shop" {
+		t.Errorf("the typed name is lost: %q", got)
+	}
+}
+
+// Only a file from an edit by hand has an address without a connection.
+func TestAnErasedRelayAddressTurnsNothingOn(t *testing.T) {
+	const address = "Relay server address"
+	s := newService(func(c *config.Config, st *api.State) {
+		c.Tunnel.Provider, c.Relay.URL, st.Phase = "off", "https://old.example.com", api.PhaseRunning
+	})
+	w := openWindow(t, s, Options{})
+	w.search(address)
+	w.Click(w.find(ggui.RoleTextField, address).Rect.Center())
+	w.Key("cmd+a")
+	w.Key("backspace")
+	w.Settle(time.Second)
+	if !w.chosen("Only programs on this computer") {
+		t.Error("the page shows another choice")
+	}
+	w.saveChoice()
+	w.want(s, `save default {"relay.url":""} []`)
+	w.wait("Saved")
+	if w.shows("what you typed for the relay server is not saved") {
+		t.Error("the panel says that the erased address is not saved")
 	}
 }
 

@@ -264,7 +264,7 @@ var korean = map[string]string{
 	"The Hub opens the outside connection.":                                                                                                 "Hub가 외부 연결을 여는 중입니다.",
 	"The relay server will not connect":                                                                                                     "중계 서버에 연결되지 않습니다",
 	"The relay server is not saved":                                                                                                         "중계 서버는 저장하지 않았습니다",
-	"You chose another connection, so what you typed for the relay server is not saved.":                                                    "다른 연결 방식을 골랐기 때문에 중계 서버 칸에 입력한 내용은 저장하지 않았습니다.",
+	"Another connection is chosen, so what you typed for the relay server is not saved.":                                                    "다른 연결 방식이 선택되어 있어서 중계 서버 칸에 입력한 내용은 저장하지 않았습니다.",
 	"Another step still runs. Try again when it ends.":                                                                                      "다른 작업이 아직 진행 중입니다. 끝난 뒤에 다시 시도하세요.",
 	"The Hub does not answer":                                                                                                               "Hub가 응답하지 않습니다",
 	"Wait a moment. If this message stays, end the process with the number that the page Health shows. Then start the Hub again.":           "잠시 기다리세요. 이 메시지가 계속 보이면 상태 점검 페이지에 나오는 번호의 프로세스를 끝내세요. 그런 다음 Hub를 다시 시작하세요.",
