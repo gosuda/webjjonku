@@ -68,7 +68,7 @@ func (a *app) row(id string, control ggui.Widget) ggui.Widget {
 	return a.mark(widget.Column(
 		body,
 		ggui.If(has(func(v view) []string { return v.StartOverrides }), func() ggui.Widget { return a.override(s) }),
-		a.note(has(func(v view) []string { return v.RestartPending }), "This change waits for a restart of the Hub."),
+		a.note(has(func(v view) []string { return needRestart(v, v.RestartPending) }), "This change waits for a restart of the Hub."),
 		ui.Mono(technical).Size(12).Color(faint),
 		a.spot(endOf(id)),
 	).Gap(6).Stretch(), id)

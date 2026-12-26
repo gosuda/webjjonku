@@ -285,7 +285,7 @@ func (a *app) banners() ggui.Widget {
 			b.configError = v.ConfigError.Message
 			return b
 		}
-		b.pending, b.noAnswer = strings.Join(v.RestartPending, ","), v.NoAnswer
+		b.pending, b.noAnswer = strings.Join(needRestart(v, v.RestartPending), ","), v.NoAnswer
 		if v.StartProblem != nil {
 			b.start, b.startDetail, b.freePort = v.StartProblem.Code, v.StartProblem.Message, v.StartProblem.Suggestion
 		}
@@ -422,8 +422,9 @@ func (a *app) opening() ggui.Widget {
 	), "").Name(a.label(id)))).Help(a.t(e.Help)).Horizontal())
 }
 
-// portalNow is "on" or "off", or empty for a person who connects in another way. A running
-// Hub uses a saved change only after a restart, and until then it counts what the Hub does.
+// portalNow is "on", "off", or "waits" for portalWaits. It is empty for a person who connects
+// in another way. A running Hub uses a saved change only after a restart, and until then it
+// counts what the Hub does.
 func portalNow(v view) string {
 	switch {
 	case saved[string](v, settings.TunnelProvider) == "relay":
@@ -438,16 +439,28 @@ func portalNow(v view) string {
 	return "off"
 }
 
-// portalWaits reports whether the person filled in options for Portal, and nothing uses
-// them, because no connection is chosen.
+// portalIdle reports whether nothing uses the options for Portal, now or after a restart.
+func portalIdle(v view) bool {
+	return v.Tunnel.Provider == "" && saved[string](v, settings.TunnelProvider) == settings.ProviderOff
+}
+
+// portalWaits reports whether the person saved options for Portal that nothing uses. An own
+// domain is another way to connect, and Portal would not replace it.
 func portalWaits(v view) bool {
-	if v.Tunnel.Provider != "" || saved[string](v, settings.TunnelProvider) != settings.ProviderOff {
+	if own := saved[string](v, "publicUrl"); !portalIdle(v) || own != "" && !portalAddress(v, own) {
 		return false
 	}
 	usual := config.Default()
 	return slices.ContainsFunc(settings.All(), func(s settings.Setting) bool {
 		value, _ := settings.Value(usual, s.ID)
-		return strings.HasPrefix(s.ID, portalPrefix) && !bytes.Equal(v.Values[s.ID], value)
+		return strings.HasPrefix(s.ID, portalPrefix) && !bytes.Equal(v.Values[s.ID], value) && !slices.Contains(v.StartOverrides, s.ID)
+	})
+}
+
+// needRestart returns the changed settings that have an effect after a restart.
+func needRestart(v view, changed []string) []string {
+	return slices.DeleteFunc(slices.Clone(changed), func(id string) bool {
+		return portalIdle(v) && strings.HasPrefix(id, portalPrefix)
 	})
 }
 
@@ -606,15 +619,22 @@ func ownAddress(v view) bool {
 	return v.Tunnel.Provider == "" && !strings.HasPrefix(v.PublicURL, v.LocalURL)
 }
 
-// closedAddress reports whether apps get an address of the person's Portal server, and the
-// Hub does not use Portal. The server then leads it nowhere.
-func closedAddress(v view) bool {
+// closedAddress reports whether apps get an address that only Portal can connect, and the
+// Hub does not use Portal.
+func closedAddress(v view) bool { return ownAddress(v) && portalAddress(v, v.PublicURL) }
+
+// portalAddress reports whether the Portal server in the options gives this address. Such an
+// address begins with the name in the options, if there is one, and ends with the server.
+func portalAddress(v view, link string) bool {
 	server, _ := url.Parse(saved[string](v, portalPrefix+"relayUrl"))
-	address, _ := url.Parse(v.PublicURL)
-	if !ownAddress(v) || server == nil || address == nil || server.Hostname() == "" {
+	address, _ := url.Parse(link)
+	if server == nil || address == nil || server.Hostname() == "" {
 		return false
 	}
-	return strings.HasSuffix("."+strings.ToLower(address.Hostname()), "."+strings.ToLower(server.Hostname()))
+	name, host := saved[string](v, portalPrefix+"serviceName"), strings.ToLower(address.Hostname())
+	return strings.HasSuffix(host, "."+strings.ToLower(server.Hostname())) &&
+		(name == "" || strings.HasPrefix(host, name+".")) &&
+		slices.Contains([]string{"", "443", server.Port()}, address.Port())
 }
 
 // outside says whether apps on the internet can reach the running Hub.
@@ -970,6 +990,14 @@ func (a *app) remotePage() []ggui.Widget {
 	waits := ggui.Derived(func(r ggui.Read) bool {
 		return r.Get(provider) == settings.ProviderOff && portalWaits(r.Get(a.state))
 	})
+	typed := ggui.Derived(func(r ggui.Read) bool {
+		for id, d := range a.drafts {
+			if strings.HasPrefix(id, portalPrefix) && r.Get(d.open) {
+				return true
+			}
+		}
+		return false
+	})
 	portal := a.settings(portalPrefix+"relayUrl", portalPrefix+"keyless", portalPrefix+"serviceName")
 	portal = append(portal,
 		a.row(certFile, a.input(certFile, certFile, keyFile)),
@@ -982,8 +1010,15 @@ func (a *app) remotePage() []ggui.Widget {
 			a.connection(),
 			a.setting(settings.TunnelProvider),
 			ggui.If(waits, func() ggui.Widget {
-				return message(ion, ui.Alert(a.t("Portal is not turned on"), a.t(portalOptionsWait)).Action(
-					ui.Button(a.label(catalog.DoPortal), func(u ggui.UI) { a.portal(u, true) }).BindDisabled(a.busy)))
+				return ggui.View(typed, func(typed bool) ggui.Widget {
+					text := portalOptionsWait
+					if typed { // the button would use the saved options, and not the ones on the page
+						text = "You changed an option for Portal, but it is not saved yet. Save or discard the change first."
+					}
+					return message(ion, ui.Alert(a.t("Portal is not turned on"), a.t(text)).Action(
+						ui.Button(a.label(catalog.DoPortal), func(u ggui.UI) { a.portal(u, true) }).
+							BindDisabled(ggui.Derived(func(r ggui.Read) bool { return typed || r.Get(a.busy) }))))
+				})
 			}),
 			ggui.If(relay, func() ggui.Widget {
 				return widget.Column(
