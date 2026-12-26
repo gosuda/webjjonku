@@ -238,6 +238,9 @@ func TestValidateRejectsInvalidConfigs(t *testing.T) {
 		{"bad allowed git email", func(c *config.Config) { c.Git.AllowedGitEmails = []string{"not-an-email"} }},
 		{"bad snap mode", func(c *config.Config) { c.SnapCompact.Mode = "studio_only" }},
 		{"snap frame too small", func(c *config.Config) { c.SnapCompact.FrameSize = 256 }},
+		{"keyless without a named server", func(c *config.Config) {
+			_ = json.Unmarshal([]byte(`{"tunnel":{"provider":"portal","portal":{"keyless":true}}}`), c)
+		}},
 	}
 
 	for _, tc := range cases {

@@ -69,13 +69,25 @@ func (m PortalMonitorConfig) IsEnabled() bool {
 	return *m.Enabled
 }
 
-// PortalTunnelConfig configures a Portal Local TLS tunnel.
+// PortalTunnelConfig configures a Portal tunnel. The certificate of the public address stays on
+// this computer (Local TLS), except in Keyless mode.
 type PortalTunnelConfig struct {
 	RelayURL    string              `json:"relayUrl,omitempty"`
+	Keyless     bool                `json:"keyless,omitempty"`
 	ServiceName string              `json:"serviceName,omitempty"`
 	TLSCertFile string              `json:"tlsCertFile,omitempty"`
 	TLSKeyFile  string              `json:"tlsKeyFile,omitempty"`
 	Monitor     PortalMonitorConfig `json:"monitor"`
+}
+
+// KeylessServer returns the server that holds the certificate of the public address, so that its
+// owner could pretend to be this Hub. It returns "" if the certificate stays on this computer. A
+// certificate of the person always does.
+func (c PortalTunnelConfig) KeylessServer() string {
+	if !c.Keyless || strings.TrimSpace(c.TLSCertFile) != "" {
+		return ""
+	}
+	return strings.TrimSpace(c.RelayURL)
 }
 
 // TunnelConfig unifies outbound tunnel providers (relay, portal, future tailscale, etc.).
@@ -484,6 +496,8 @@ func validateTunnel(t TunnelConfig, legacyRelay RelayConfig) error {
 		if u.Scheme != "https" || u.Host == "" {
 			return fmt.Errorf("tunnel.portal.relayUrl %q must use https scheme with non-empty host", raw)
 		}
+	} else if pt.Keyless {
+		return errors.New("tunnel.portal.keyless needs tunnel.portal.relayUrl: name a Portal server whose owner you trust")
 	}
 	if svc := strings.TrimSpace(pt.ServiceName); svc != "" {
 		if !dnsLabelRE.MatchString(svc) {

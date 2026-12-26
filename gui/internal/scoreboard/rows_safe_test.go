@@ -87,6 +87,10 @@ var riskyControls = map[string]struct {
 		x.fill(x.label(settings.RelayURL), "https://relay.example.com")
 		x.p.Key("enter")
 	}},
+	"tunnel.portal.keyless": {settings.RiskKeyless, func(c *config.Config) { prepare(c, "tunnel.portal.keyless") }, turn("tunnel.portal.keyless", true)},
+	"another keyless server": {settings.RiskKeyless, func(c *config.Config) {
+		c.Tunnel.Portal.RelayURL, c.Tunnel.Portal.Keyless = "https://one.example.com", true
+	}, func(x *panel) { x.enter("tunnel.portal.relayUrl", "https://two.example.com") }},
 	"Turn on Portal": {settings.RiskPortal, nil, func(x *panel) { x.press(x.label(catalog.DoPortal)) }},
 	"whole home folder": {settings.RiskHome, nil, func(x *panel) {
 		home, err := os.UserHomeDir()
@@ -275,7 +279,7 @@ func rowUndo(s *scorer) {
 	for _, id := range leaves() {
 		s.check(id, func(t *testing.T) {
 			folder := realDir(t)
-			x := open(t, setup{config: func(c *config.Config) { c.Roots = []string{folder} }})
+			x := open(t, setup{config: func(c *config.Config) { c.Roots = []string{folder}; prepare(c, id) }})
 			before := x.values()
 			switch id {
 			case settings.Roots:
@@ -414,6 +418,7 @@ func takesEffect(t *testing.T, id, effect string) {
 	folder, forNow := realDir(t), realDir(t)
 	x := open(t, setup{config: func(c *config.Config) {
 		c.Roots = []string{folder}
+		prepare(c, id)
 		if effect == "restart_when_cleared" {
 			c.SnapCompact.FontPath = "/fonts/old.ttf"
 		}

@@ -511,6 +511,32 @@ func assertLiveDown(t *testing.T, base string, done <-chan error) {
 	}
 }
 
+// In Keyless mode the owner of the server gets a lot of trust, so the person must name the server.
+func TestKeylessNeedsANamedServer(t *testing.T) {
+	dir := t.TempDir()
+	saved := func() config.PortalTunnelConfig {
+		t.Helper()
+		cfg, err := config.Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Tunnel.Portal
+	}
+	_, _, err := execCLI(t, "--config-dir", dir, "config", "tunnel", "portal", "--tunnel-opt", "portal.keyless=true")
+	if err == nil || !strings.Contains(err.Error(), "name a Portal server") || saved().Keyless {
+		t.Errorf("without a server: %v, saved %+v", err, saved())
+	}
+	if _, _, err = execCLI(t, "--config-dir", dir, "config", "tunnel", "portal", "https://portal.example.com", "--tunnel-opt", "portal.keyless=true"); err != nil {
+		t.Fatal(err)
+	}
+	if got := saved().KeylessServer(); got != "https://portal.example.com" {
+		t.Errorf("the certificate is at %q", got)
+	}
+	if _, _, err = execCLI(t, "--config-dir", dir, "config", "tunnel", "portal", "--tunnel-opt", "portal.keyless=false"); err != nil || saved().Keyless {
+		t.Errorf("off: %v, saved %+v", err, saved())
+	}
+}
+
 func TestOfflinePortalStatusAndRelayMutualExclusivity(t *testing.T) {
 	tmpDir := t.TempDir()
 	run := func(args ...string) string {

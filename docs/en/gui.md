@@ -19,7 +19,7 @@ Options: `--profile` (the first profile to show), `--config-dir`, `--lang en` or
 ## Your first project
 
 1. Open **Folders** and choose **Add a folder**. The folder is saved, the Hub starts, and the folder opens.
-2. Only for a web app such as ChatGPT: choose **Turn on Portal** on the page **Home**. The page says what becomes reachable before anything changes. The Hub then downloads the official [Portal program](cli-and-relay.md#the-portal-program) from GitHub and connects. The owner of the Portal server must approve your Hub first, also on a public server.
+2. Only for a web app such as ChatGPT: choose **Turn on Portal** on the page **Home**. The page says what becomes reachable before anything changes. The Hub then downloads the official [Portal program](cli-and-relay.md#the-portal-program) from GitHub and connects. The owner of the Portal server must approve your Hub first, also on a public server. If you trust the owner of a server that gives no certificates, you can use [Keyless](cli-and-relay.md#keyless-a-portal-server-that-gives-no-certificates).
 3. Open **Connect an app**, and copy the address into your AI app. The app then opens the approval page, or it asks for the access key from the same page. Without Portal, you can copy the private link in place of the address.
 
 The first saved folder also turns on **Start the Hub when this program opens**, so your folders are ready each time. You can turn this off on the page **Home**.

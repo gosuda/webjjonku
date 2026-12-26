@@ -71,9 +71,25 @@ With `--tunnel portal`, the Hub connects through the official [Portal program](h
 - **Without GitHub, or on a slow connection:** The Hub uses the version on this computer, also when an update takes longer than 2 minutes. If there is none, it keeps trying, and `webjjonku failures` shows the reason.
 - **Address:** Your public address contains the name of the Portal server. So if that server stops answering, a running Hub waits for it and keeps the address. If you did not name a server yourself, the Hub can move to another public server when it has to start the connection again, for example after a restart of the Hub. The address then changes. To prevent this, name a server.
 - **Systems:** Windows, macOS, and Linux on amd64 and arm64.
-- **Encryption:** The certificate and its key stay on this computer, so the Portal server cannot read the traffic. The server must support this (Local TLS).
+- **Encryption:** The certificate and its key stay on this computer, so the Portal server cannot read the traffic. The server must support this (Local TLS). Only [Keyless](#keyless-a-portal-server-that-gives-no-certificates) is different.
 - **Approval of the server owner:** The server also has to issue the certificate, and Portal servers do that only for a service that their owner approved. This is also true for public servers, and many of them issue none. While the Hub waits for it, `webjjonku status` shows `pending_approval`. After the approval, the Hub connects by itself within an hour, or at once if you restart it. If you run the Portal server yourself, set `TENANT_CERTIFICATES=true` there and approve the service.
 - **Certificate monitor:** The Portal program does it now. The variable `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` of earlier versions has no effect.
+
+### Keyless: a Portal server that gives no certificates
+
+Keyless is for your own Portal server, or one whose owner you trust, if it gives no certificates. It is off by default, and you must name the server:
+
+```bash
+webjjonku config tunnel portal https://portal.example.com --tunnel-opt portal.keyless=true
+```
+
+`portal.keyless=false` turns it off. In the control panel, the switch **Keyless connection** is on the page **Remote access**, in **Options for Portal**. Restart the Hub after a change.
+
+- **Trust:** The server holds the key of the certificate. An honest server passes the encrypted traffic on to this computer without reading it. But its owner could pretend to be your Hub, and read everything that apps send, also your access key.
+- **Test:** About once a minute, the Portal program tests whether the server decrypts the traffic. If it does, the Hub closes the connection and does not open it again until its next start. `webjjonku failures` shows the reason. Then use another server, replace your keys with `webjjonku rotate-link`, and end all sign-ins with `webjjonku revoke`. The test is no proof: a server that decrypts only some connections can pass it.
+- **Approval:** The server needs no `TENANT_CERTIFICATES=true`, and nobody approves a certificate. If the server also checks each computer, its owner must still allow yours.
+- **Address:** `https://<name>.<server>`. The Hub makes a random name once and keeps it for the profile, so the address stays the same. To choose the name, add `--tunnel-opt portal.service=<name>`. A name works for only one computer at a time.
+- **Not used:** With your own certificate files, the certificate stays on this computer, and Keyless has no effect. The certificate monitor does not watch a Keyless address.
 
 ### Updates
 
@@ -95,7 +111,7 @@ With `--tunnel portal`, the Hub connects through the official [Portal program](h
 - `config set-key <secret>` (`""` clears pinned static key)
 - `config allowed-emails <email1,email2,...>` (`""` clears allowlist; supports exact emails and `*@domain`)
 - `config relay <url> [token]` (`""` clears relay config)
-- `config tunnel <portal|relay|off> [url]`: Select the provider, for example `webjjonku config tunnel portal` or `webjjonku config tunnel relay https://relay.example.com/jjonku`. Use `config tunnel off` to disable tunneling.
+- `config tunnel <portal|relay|off> [url]`: Select the provider, for example `webjjonku config tunnel portal` or `webjjonku config tunnel relay https://relay.example.com/jjonku`. Use `config tunnel off` to disable tunneling. For `--tunnel-opt portal.keyless=true`, see [Keyless](#keyless-a-portal-server-that-gives-no-certificates).
 - `config snap-mode <mcp_image|file_only>`
 - `config watchdog-reminder <true|false>`: Show or hide reminders for incomplete plans and commands that are still running. This does not schedule a watchdog.
 - Other toggles use `config <name> <true|false>`: `read-only`, `shell`, `git-push`, `secret-shield`, `keep-awake`, `force-read-only`, `trust-proxy`. `force-read-only` changes tool annotations, not write permissions.

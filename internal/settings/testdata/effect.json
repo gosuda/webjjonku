@@ -22,6 +22,7 @@
   "relay.token": "restart",
   "tunnel.provider": "restart",
   "tunnel.portal.relayUrl": "restart",
+  "tunnel.portal.keyless": "restart",
   "tunnel.portal.serviceName": "restart",
   "tunnel.portal.tlsCertFile": "restart",
   "tunnel.portal.tlsKeyFile": "restart",

@@ -10,7 +10,7 @@ The points for your review change only in [gui-review.json](gui-review.json), an
 
 | Row | Score | Checks | What is checked |
 | --- | --- | --- | --- |
-| A1 Settings coverage | 14 / 14 | 35 of 35 | each value of config.json changes on the disk after an edit in the panel |
+| A1 Settings coverage | 14 / 14 | 36 of 36 | each value of config.json changes on the disk after an edit in the panel |
 | A2 `config` commands | 6 / 6 | 16 of 16 | each `webjjonku config` command has a control that works, and the panel shows what `config show` prints |
 | A3 Other commands | 10 / 10 | 9 of 9 | `up`, `down`, `serve`, `status`, `rotate-link`, `revoke`, `doctor`, `failures`, and `update` have the same effect from the panel |
 
@@ -18,8 +18,8 @@ The points for your review change only in [gui-review.json](gui-review.json), an
 
 | Row | Score | Checks | What is checked |
 | --- | --- | --- | --- |
-| B1 Clicks | 8 / 8 | 35 of 35 | each setting is ready to use after at most 3 clicks from the first page |
-| B2 Search by name | 7 / 7 | 35 of 35 | the English name, the Korean name, the command, and the config.json path find each setting |
+| B1 Clicks | 8 / 8 | 36 of 36 | each setting is ready to use after at most 3 clicks from the first page |
+| B2 Search by name | 7 / 7 | 36 of 36 | the English name, the Korean name, the command, and the config.json path find each setting |
 | B3 Search by need | 5 / 5 | 24 of 24 | 24 everyday phrases find the right setting |
 | B4 Your review: finding | 0 / 5 | your decision | you say that you find what you look for |
 
@@ -27,19 +27,19 @@ The points for your review change only in [gui-review.json](gui-review.json), an
 
 | Row | Score | Checks | What is checked |
 | --- | --- | --- | --- |
-| C1 Label and help | 4 / 4 | 35 of 35 | each setting has a name and an explanation in both languages, and no sentence lacks Korean |
-| C2 Plain words | 3 / 3 | 48 of 48 | names and explanations are short, and hold no term from the list of program terms |
-| C3 Errors | 3 / 3 | 30 of 30 | each error says in both languages what to do next |
+| C1 Label and help | 4 / 4 | 36 of 36 | each setting has a name and an explanation in both languages, and no sentence lacks Korean |
+| C2 Plain words | 3 / 3 | 49 of 49 | names and explanations are short, and hold no term from the list of program terms |
+| C3 Errors | 3 / 3 | 31 of 31 | each error says in both languages what to do next |
 | C4 Your review: wording | 0 / 10 | your decision | you say that the words are clear |
 
 ## D. Changes are safe
 
 | Row | Score | Checks | What is checked |
 | --- | --- | --- | --- |
-| D1 Risk confirmation | 4 / 4 | 13 of 13 | each change that opens access asks first, and Cancel changes nothing |
-| D2 Invalid input | 3 / 3 | 20 of 20 | each bad value shows an error at its field and never reaches the disk |
-| D3 Save feedback | 3 / 3 | 37 of 37 | each save says so, and Undo brings the earlier value back |
-| D4 Restart notice | 3 / 3 | 37 of 37 | each change that needs a restart is listed, a restart applies it, and a restart that cannot work is refused |
+| D1 Risk confirmation | 4 / 4 | 15 of 15 | each change that opens access asks first, and Cancel changes nothing |
+| D2 Invalid input | 3 / 3 | 21 of 21 | each bad value shows an error at its field and never reaches the disk |
+| D3 Save feedback | 3 / 3 | 38 of 38 | each save says so, and Undo brings the earlier value back |
+| D4 Restart notice | 3 / 3 | 38 of 38 | each change that needs a restart is listed, a restart applies it, and a restart that cannot work is refused |
 | D5 Secrets hidden | 2 / 2 | 2 of 2 | no secret is on the page before you ask for it |
 
 ## E. It works for every person and computer

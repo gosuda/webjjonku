@@ -441,7 +441,8 @@ func rowSizes(s *scorer) {
 // every text must be between the left and the right edge of the window, no button may be
 // smaller than its text needs, no sentence may become a narrow column, and no text may be cut.
 // Only the name of a folder may be, because its card also shows the whole path. The buttons
-// that answer a dialog must be in sight without a scroll.
+// that answer a dialog must be in sight without a scroll, and in a high window they must be
+// at its end.
 func fits(x *panel, width float64) {
 	x.t.Helper()
 	const wide, tall, low, narrowest = 1280, 1000, 480, 120
@@ -461,6 +462,7 @@ func fits(x *panel, width float64) {
 		x.keys("escape")
 		x.p.Resize(ggui.Sz(wide, tall))
 		show(x)
+		endsAtItsButtons(x, place)
 		needs := map[string]ggui.Size{}
 		for _, n := range x.front() {
 			// The folders of the list are as wide as the dialog, and not as their text.
@@ -519,6 +521,26 @@ func fits(x *panel, width float64) {
 		}
 	}
 	x.p.StrictDiagnostics(x.t)
+}
+
+// endsAtItsButtons checks that the open dialog is only as high as what it shows.
+func endsAtItsButtons(x *panel, place string) {
+	x.t.Helper()
+	const margin = 40
+	var end, last float64
+	for _, n := range x.front() {
+		switch bottom := n.Full.Origin.Y + n.Full.Size.H; n.Role {
+		case ggui.RoleDialog:
+			end = bottom
+		case ggui.RoleButton:
+			if whole(n) { // not a folder that only a scroll shows
+				last = max(last, bottom)
+			}
+		}
+	}
+	if end > last+margin {
+		x.t.Errorf("%s: %.0f empty below the buttons of the dialog", place, end-last)
+	}
 }
 
 // meet reports whether two places overlap and none of them is inside the other, as a part of

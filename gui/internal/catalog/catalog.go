@@ -202,6 +202,13 @@ var entries = []Entry{
 		Words:   "portal, server, url, 포털, 서버, 주소",
 	},
 	{
+		ID: "tunnel.portal.keyless", Page: Remote,
+		Label: msg("Keyless connection"),
+		Help:  msg("For a Portal server that gives no certificates. The server then holds the key of your certificate, so its owner could pretend to be your Hub. Apps still need your access key."),
+		Fix:   msg("Enter and save the Portal server address first."),
+		Words: "portal.keyless, no certificate, without approval, trust, 포털, 키리스, 인증서 없이, 승인 없이, 신뢰",
+	},
+	{
 		ID: "tunnel.portal.serviceName", Page: Remote,
 		Label:   msg("Name in the Portal address"),
 		Help:    msg("Your public address starts with this name. Leave it empty, and Portal chooses the start of the address."),
@@ -400,6 +407,8 @@ func Risk(r settings.Risk) (title, consequence string) {
 		return msg("Open a connection through the relay server?"), msg("This computer gets an address on the internet. Your keys are then the only protection.")
 	case settings.RiskPortal:
 		return msg("Open a connection through Portal?"), msg("This computer gets a public address on the internet. Your keys are then the only protection. The Hub downloads the official Portal program (about 35 MB) from GitHub and runs it.")
+	case settings.RiskKeyless:
+		return msg("Do you trust the owner of this Portal server?"), msg("The server then holds the key of your certificate. Its owner could pretend to be your Hub, and read everything that apps send, also your access key. Use this only with your own server, or with one that you trust.")
 	case settings.RiskHome:
 		return msg("Share your whole personal folder?"), msg("Every connected app can then also open your private files, such as documents and passwords of programs. It is safer to add only the folder of one project.")
 	}

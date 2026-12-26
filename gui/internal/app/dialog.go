@@ -45,9 +45,9 @@ func answer(dialog *ggui.OverlayHandle, label string, action ggui.Action) *ui.Bu
 }
 
 // scrolls makes the content of a dialog scroll in a low window, so that the buttons below it
-// stay in sight.
+// stay in sight. In a high window the dialog is only as high as its content.
 func scrolls(content ggui.Widget) ggui.Widget {
-	return widget.Flexible(widget.Scroll(content).FadeEdges(14))
+	return widget.Shrinkable(widget.Scroll(content).FadeEdges(14))
 }
 
 func (a *app) askRisks(u ggui.UI, profile string, risks []settings.Risk, action ggui.Action) {
@@ -426,9 +426,9 @@ func (a *app) listFolders(u ggui.UI, title string, use func(ggui.UI, string)) {
 	}
 	enter := func(u ggui.UI, dir string) { open(u, dir, nil) }
 	field = ui.TextField(location).OnSubmit(func(dir string) { ggui.RunAction(func(u ggui.UI) { enter(u, dir) }) })
-	body := widget.Flexible(widget.Column(
+	body := widget.Shrinkable(widget.Column(
 		ui.Field(a.t("Folder path"), field).BindError(problem),
-		widget.Flexible(ggui.View(shown, func(l api.DirList) ggui.Widget {
+		widget.Shrinkable(ggui.View(shown, func(l api.DirList) ggui.Widget {
 			var rows []ggui.Widget
 			if l.Path != "" && l.Path != "/" { // the parent of C:\ is the list of drives
 				rows = append(rows, ui.Button(a.t("Up one folder"), func(u ggui.UI) { enter(u, l.Parent) }).Ghost().Start())
