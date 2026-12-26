@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -388,9 +389,23 @@ func cleanList(in []string) []string {
 	return out
 }
 
-// blame finds the setting that makes a rejected save invalid: the first one that is
-// invalid without the others, or else the first one in the save.
+// blame finds the setting that makes a rejected save invalid: the first one without which the
+// others are valid, or else the first one that is invalid without the others, or else the first
+// one in the save. A certificate is invalid without its key, so the first rule comes first.
 func blame(cfg *config.Config, values map[string]json.RawMessage) string {
+	valid := func(values map[string]json.RawMessage) bool {
+		next := *cfg
+		return set(&next, values) == nil && next.Validate() == nil
+	}
+	for _, e := range entries {
+		if _, ok := values[e.ID]; ok {
+			others := maps.Clone(values)
+			delete(others, e.ID)
+			if valid(others) {
+				return e.ID
+			}
+		}
+	}
 	first := ""
 	for _, e := range entries {
 		raw, ok := values[e.ID]
@@ -400,8 +415,7 @@ func blame(cfg *config.Config, values map[string]json.RawMessage) string {
 		if first == "" {
 			first = e.ID
 		}
-		alone := *cfg
-		if set(&alone, map[string]json.RawMessage{e.ID: raw}) != nil || alone.Validate() != nil {
+		if !valid(map[string]json.RawMessage{e.ID: raw}) {
 			return e.ID
 		}
 	}

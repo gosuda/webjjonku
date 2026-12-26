@@ -118,12 +118,25 @@ func (a *app) draftOf(id string) ggui.Binding[string] {
 		if s, _ := settings.ByID(id); s.Secret {
 			edited = strings.TrimSpace(text) != "" // nobody sees a space there, and one alone would remove the secret
 		}
+		if id == settings.TunnelProvider && text != "relay" && a.typedRelay(u) {
+			edited = true // the typed address alone would turn on the relay server
+		}
 		if edited && !u.Peek(d.open) {
 			u.Set(a.wanted, buttonsOf(id))
 		}
 		u.Set(d.open, edited)
 		u.Set(a.problems[id], problem{})
+		provider := a.drafts[settings.TunnelProvider]
+		if (id == settings.RelayURL || id == relayToken) && !a.typedRelay(u) &&
+			u.Peek(provider.text) == savedText(u.Peek(a.state), settings.TunnelProvider) {
+			u.Set(provider.open, false) // only that address made the saved choice an edit
+		}
 	})
+}
+
+// typedRelay reports an unsaved address or password of the relay server.
+func (a *app) typedRelay(u ggui.UI) bool {
+	return u.Peek(a.drafts[settings.RelayURL].open) || u.Peek(a.drafts[relayToken].open)
 }
 
 func (a *app) input(id string, group ...string) *ui.TextFieldWidget {
@@ -162,8 +175,16 @@ func (a *app) saveButtons(group ...string) ggui.Widget {
 	})
 }
 
-// saveDrafts saves the unsaved edits of a group in one step.
+// saveDrafts saves the unsaved edits of a group in one step. The choice of Portal also saves
+// the typed options for Portal. The Hub would else use another server than the page shows.
 func (a *app) saveDrafts(u ggui.UI, group ...string) {
+	if d := a.drafts[settings.TunnelProvider]; slices.Contains(group, settings.TunnelProvider) && u.Peek(d.open) && u.Peek(d.text) == "portal" {
+		for id := range a.drafts {
+			if strings.HasPrefix(id, portalPrefix) {
+				group = append(group, id)
+			}
+		}
+	}
 	values, typed := map[string]any{}, map[string]string{}
 	for _, id := range group {
 		if !u.Peek(a.drafts[id].open) {
@@ -183,11 +204,15 @@ func (a *app) saveDrafts(u ggui.UI, group ...string) {
 	}
 	r := request{profile: u.Peek(a.profile), values: values, typed: typed}
 	// A relay address does not fit to another connection, so an edit there ends unsaved.
-	if provider, ok := values[settings.TunnelProvider]; ok && provider != "relay" && len(values) > 1 {
-		r.values = map[string]any{settings.TunnelProvider: provider}
-		r.next = func(u ggui.UI) {
-			ui.Toast(a.t("The relay server is not saved"),
-				a.t("You chose another connection, so what you typed for the relay server is not saved.")).Info().Show(u)
+	if provider, ok := values[settings.TunnelProvider]; ok && provider != "relay" {
+		all := len(values)
+		delete(values, settings.RelayURL)
+		delete(values, relayToken)
+		if len(values) < all {
+			r.next = func(u ggui.UI) {
+				ui.Toast(a.t("The relay server is not saved"),
+					a.t("You chose another connection, so what you typed for the relay server is not saved.")).Info().Show(u)
+			}
 		}
 	}
 	if len(values) > 0 {

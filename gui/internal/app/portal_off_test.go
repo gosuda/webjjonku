@@ -1,6 +1,9 @@
 package app
 
 import (
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +12,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/config"
 	api "gosuda.org/webjjonku/internal/controlapi"
+	"gosuda.org/webjjonku/internal/settings"
 )
 
 // ownPortal is what a person has who filled in the options for Portal and did not turn it
@@ -257,6 +261,301 @@ func TestALateSaveOfAPortalOptionAsksForARestart(t *testing.T) {
 	w.wait("Saved")
 	if !w.shows("Restart the Hub to use the change.") {
 		t.Error("the message uses the connection of the profile on the page")
+	}
+}
+
+// Portal would else start with another server than the page shows, and that one can be public.
+func TestTheChoiceOfPortalSavesTheTypedOptions(t *testing.T) {
+	const relay, portal = "The internet, through my relay server", "The internet, through a Portal server"
+	const server, name, dropped = "https://portal.example.com", "Name in the Portal address", "what you typed for the relay server is not saved"
+	for title, c := range map[string]struct {
+		do    func(window)
+		saved string // the values of the one call, or "" for none
+		after func(*testing.T, window)
+	}{
+		"Portal": {func(w window) {
+			w.write("Portal server address", server)
+			w.write(name, "shop")
+			w.pick(portal)
+		}, `{"tunnel.portal.relayUrl":"https://portal.example.com","tunnel.portal.serviceName":"shop","tunnel.provider":"portal"}`,
+			func(t *testing.T, w window) {
+				if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open || w.shows(dropped) {
+					t.Errorf("an edit is still open %v, the panel speaks of the relay server %v", open, w.shows(dropped))
+				}
+			}},
+		"Portal after a relay server": {func(w window) {
+			w.write("Portal server address", server)
+			w.pick(relay)
+			w.write("Relay server address", "https://relay.example.com")
+			w.write("Relay server password", "relay-shared-secret-token-12345")
+			w.Tap("Options for Portal") // the port is then in the visible part of the page
+			w.Settle(time.Second)
+			w.write("Port number", "4001")
+			w.pick(portal)
+		}, `{"tunnel.portal.relayUrl":"https://portal.example.com","tunnel.provider":"portal"}`,
+			func(t *testing.T, w window) {
+				w.wait(dropped)
+				if got := w.field("Port number"); got != "4001" { // it keeps its own button
+					t.Errorf("the typed port is lost: %q", got)
+				}
+			}},
+		"a relay server": {func(w window) {
+			w.write("Portal server address", server)
+			w.pick(relay)
+		}, `{"tunnel.provider":"relay"}`, func(t *testing.T, w window) {
+			if got := w.field("Portal server address"); got != server {
+				t.Errorf("the typed server is lost: %q", got)
+			}
+		}},
+		"a bad server in the closed part": {func(w window) {
+			w.write("Portal server address", "http://portal.example.com")
+			w.Tap("Options for Portal")
+			w.Settle(time.Second)
+			w.pick(portal)
+		}, "", func(t *testing.T, w window) {
+			w.until(func() bool { return w.field("Portal server address") == "http://portal.example.com" }, "the bad server is not on the page")
+			if w.shows("Saved") {
+				t.Error("something is saved")
+			}
+		}},
+	} {
+		t.Run(title, func(t *testing.T) {
+			w, s := openPortalOptions(t, func(*config.Config) {})
+			c.do(w)
+			w.saveChoice()
+			if c.saved != "" {
+				w.want(s, "save default "+c.saved+" []")
+				w.wait("Saved")
+			} else if calls := s.asked(); len(calls) > 0 {
+				t.Errorf("asked for %q", calls)
+			}
+			c.after(t, w)
+		})
+	}
+}
+
+// saveChoice presses the Save button of the choice, which is the first one on the page.
+func (w window) saveChoice() {
+	w.t.Helper()
+	button := w.find(ggui.RoleButton, "Save")
+	for _, n := range w.Semantics().All() {
+		if n.Role == ggui.RoleButton && n.Name == "Save" {
+			button = n
+			break
+		}
+	}
+	w.Click(button.Rect.Center())
+	w.Settle(time.Second)
+}
+
+func TestTheChoiceOfNoConnectionLeavesThePortalOptions(t *testing.T) {
+	w, s := openPortalOptions(t, func(c *config.Config) { c.Tunnel.Provider = "portal" })
+	w.write("Name in the Portal address", "shop")
+	w.pick("Only programs on this computer")
+	w.saveChoice()
+	w.want(s, `save default {"tunnel.provider":"off"} []`)
+	w.wait("Saved")
+	if got := w.field("Name in the Portal address"); got != "shop" {
+		t.Errorf("the typed name is lost: %q", got)
+	}
+}
+
+// The question comes from the Hub, so the panel sends the same values again with the answer.
+func TestTheAnswerAboutPortalSavesTheTypedOptions(t *testing.T) {
+	w, s := openPortalOptions(t, func(*config.Config) {})
+	s.fail["save"] = &api.Error{Code: api.CodeConfirmationRequired, Risks: []settings.Risk{settings.RiskPortal}}
+	w.write("Portal server address", "https://portal.example.com")
+	w.pick("The internet, through a Portal server")
+	w.saveChoice()
+	w.wait("Open a connection through Portal?")
+	s.mu.Lock()
+	clear(s.fail)
+	s.mu.Unlock()
+	w.press("Yes, change it")
+	const save = `save default {"tunnel.portal.relayUrl":"https://portal.example.com","tunnel.provider":"portal"} `
+	w.want(s, save+"[]", save+"[portal]")
+	w.wait("Saved")
+	if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open {
+		t.Error("an edit is still open")
+	}
+}
+
+// The choice is back at its saved value then, and only the text for the relay server is an edit.
+// An address alone would turn on the relay server.
+func TestTheSavedChoiceDropsTheTypedRelayServer(t *testing.T) {
+	const address, password = "Relay server address", "Relay server password"
+	for saved, c := range map[string]struct{ choice, field, text, call string }{
+		"portal": {"The internet, through a Portal server", address, "https://relay.example.com", `{"tunnel.portal.serviceName":"shop","tunnel.provider":"portal"}`},
+		"off":    {"Only programs on this computer", password, "relay-shared-secret-token-12345", `{"tunnel.provider":"off"}`},
+	} {
+		t.Run(saved, func(t *testing.T) {
+			w, s := openPortalOptions(t, func(c *config.Config) { c.Tunnel.Provider = saved })
+			w.write("Name in the Portal address", "shop")
+			w.pick("The internet, through my relay server")
+			w.write(c.field, c.text)
+			w.pick(c.choice)
+			w.saveChoice()
+			w.want(s, "save default "+c.call+" []")
+			w.wait("what you typed for the relay server is not saved")
+			if w.shows(address) {
+				t.Error("the field of the relay server is still there")
+			}
+		})
+	}
+}
+
+// The choice was an edit only because of the text for the relay server.
+func TestTheSavedChoiceIsNoEditWithoutTheRelayServer(t *testing.T) {
+	const address, password = "Relay server address", "Relay server password"
+	for name, c := range map[string]struct {
+		saved string
+		erase []string
+		calls []string
+	}{
+		"the saved choice":     {"off", []string{address, password}, nil},
+		"with a password left": {"off", []string{address}, []string{`save default {"tunnel.provider":"off"} []`}},
+		"another choice":       {"portal", []string{address, password}, []string{`save default {"tunnel.provider":"off"} []`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, s := openPortalOptions(t, func(cfg *config.Config) { cfg.Tunnel.Provider = c.saved })
+			w.pick("The internet, through my relay server")
+			w.write(address, "https://relay.example.com")
+			w.write(password, "relay-shared-secret-token-12345")
+			w.pick("Only programs on this computer")
+			for _, field := range c.erase {
+				w.Click(w.find(ggui.RoleTextField, field).Rect.Center())
+				w.Key("cmd+a")
+				w.Key("backspace")
+				w.Settle(time.Second)
+			}
+			if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open != (c.calls != nil) {
+				t.Fatalf("the panel offers to save: %v", open)
+			}
+			if c.calls != nil {
+				w.saveChoice()
+			}
+			w.want(s, c.calls...)
+		})
+	}
+}
+
+func TestTheSavedRelayServerKeepsTheTypedAddress(t *testing.T) {
+	w, s := openPortalOptions(t, ownRelay)
+	w.write("Relay server address", "https://relay.example.com")
+	w.pick("The internet, through a Portal server")
+	w.pick("The internet, through my relay server")
+	w.saveChoice()
+	w.want(s, `save default {"relay.url":"https://relay.example.com"} []`)
+}
+
+func ownRelay(c *config.Config) {
+	c.Tunnel.Provider, c.Relay.URL, c.Relay.Token = "relay", "https://old.example.com", "relay-shared-secret-token-12345"
+}
+
+func TestADiscardedChoiceOfPortalTakesNoOptionWithIt(t *testing.T) {
+	w, s := openPortalOptions(t, ownRelay)
+	w.write("Name in the Portal address", "shop")
+	w.pick("The internet, through a Portal server")
+	discard, _ := w.FindSemantics(ggui.RoleButton, "Discard")
+	w.Click(discard.Rect.Center())
+	w.Settle(time.Second)
+	w.write("Relay server address", "https://relay.example.com")
+	w.saveChoice()
+	w.want(s, `save default {"relay.url":"https://relay.example.com"} []`)
+}
+
+// The button is at the top of the page, and the refused option can be far below it.
+func TestARefusedOptionForPortalComesIntoView(t *testing.T) {
+	const name, advice = "DNS server for the certificate watch", "Enter an address and a port"
+	for _, height := range []float64{600, 720, 860} {
+		for _, closed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("height %v closed %v", height, closed), func(t *testing.T) {
+				w, s := openPortalOptions(t, func(*config.Config) {})
+				w.Resize(ggui.Sz(1180, 2600))
+				w.Settle(time.Second)
+				w.write(name, "1.1.1.1")
+				if closed {
+					w.Tap("Options for Portal")
+					w.Settle(time.Second)
+				}
+				w.pick("The internet, through a Portal server")
+				w.Resize(ggui.Sz(1180, height))
+				w.Settle(time.Second)
+				w.saveChoice()
+				w.Settle(3 * time.Second)
+				w.want(s)
+				seen := map[string]bool{}
+				for _, n := range w.Semantics().All() {
+					if n.Rect.Size.H > 0 { // the part of it in the window
+						seen[string(n.Role)+" "+n.Name] = true
+					}
+				}
+				if !seen[string(ggui.RoleTextField)+" "+name] {
+					t.Error("the field is out of view")
+				}
+				if !slices.ContainsFunc(slices.Collect(maps.Keys(seen)), func(s string) bool { return strings.Contains(s, advice) }) {
+					t.Error("the advice is out of view")
+				}
+			})
+		}
+	}
+}
+
+// Typing scrolls to the Save button once. The part of the other page never ends its move then.
+func TestTheNextPageScrollsAfterAPartThatStillOpened(t *testing.T) {
+	w := openWindow(t, newService(func(*config.Config, *api.State) {}), Options{})
+	w.Tap("Remote access")
+	w.wait("Outside connection")
+	w.Tap("Options for Portal")
+	w.Advance(50 * time.Millisecond)
+	w.Tap("Behavior")
+	w.Settle(time.Second)
+	w.Resize(ggui.Sz(1180, 600))
+	w.Settle(time.Second)
+	const name, top = "Shortest text for an image", "Choose what the Hub does while it runs."
+	turn := func(by float64, role ggui.Role, seen string) bool {
+		for range 30 {
+			w.Scroll(ggui.Pt(700, 300), ggui.Pt(0, by))
+			w.Settle(time.Second)
+			for _, n := range w.Semantics().All() {
+				if n.Role == role && n.Name == seen && n.Rect.Size.H > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !turn(-3, ggui.RoleTextField, name) {
+		t.Fatal("the field does not come into view")
+	}
+	w.write(name, "3001")
+	w.find(ggui.RoleButton, "Save")
+	if !turn(3, ggui.RoleText, top) {
+		t.Error("the page does not go back to its top")
+	}
+}
+
+func openPortalOptions(t *testing.T, change func(*config.Config)) (window, *service) {
+	t.Helper()
+	s := newService(func(c *config.Config, st *api.State) { change(c); st.Phase = api.PhaseRunning })
+	w := openWindow(t, s, Options{})
+	w.Tap("Remote access")
+	w.wait("Outside connection")
+	w.Tap("Options for Portal")
+	w.Settle(time.Second)
+	return w, s
+}
+
+func TestTheSaveOfOneOptionLeavesTheOtherEditsOpen(t *testing.T) {
+	w, s := openPortalOptions(t, func(*config.Config) {})
+	w.write("Portal server address", "https://portal.example.com")
+	w.write("Name in the Portal address", "shop")
+	w.pick("The internet, through a Portal server")
+	w.press("Save") // the last one, which is of the name
+	w.want(s, `save default {"tunnel.portal.serviceName":"shop"} []`)
+	w.wait("Saved")
+	if got := w.field("Portal server address"); got != "https://portal.example.com" {
+		t.Errorf("the typed server is lost: %q", got)
 	}
 }
 
