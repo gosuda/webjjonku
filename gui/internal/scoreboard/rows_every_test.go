@@ -71,6 +71,23 @@ func crowded(t *testing.T, o setup) *panel {
 			t.Fatal(err)
 		}
 	}
+	// Git tells the email of a folder late, and the folder then gets a longer name. The notice
+	// below comes with a later state, so the window has the emails too.
+	x.until("Git email of both folders", func() bool {
+		st, err := x.s.State(t.Context(), defaultProfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocked := 0 // the list of allowed emails above has none of these folders
+		for _, p := range st.Profiles {
+			for _, f := range p.Folders {
+				if f.CommitsBlocked {
+					blocked++
+				}
+			}
+		}
+		return blocked == 2
+	})
 	save("port", freePort(t))
 	x.until("notice about the restart", func() bool { return x.waiting() != "" })
 	x.waitFor(x.text("Update now"))
@@ -176,7 +193,7 @@ func eachSurface(s *scorer, check func(x *panel), langs ...string) {
 				w.use(t, func(x *panel) {
 					x.keys("escape") // closes the dialog of a check that failed
 					show(x)
-					check(x)
+					x.still(func() { check(x) })
 					x.keys("escape")
 				})
 			}
@@ -474,6 +491,7 @@ func fits(x *panel, width float64) {
 		x.keys("escape")
 		x.p.Resize(ggui.Sz(width, low))
 		show(x)
+		x.aim.Lock()
 		x.p.Frame()
 		dialog := slices.ContainsFunc(x.nodes(), func(n ggui.SemNode) bool { return n.Role == ggui.RoleDialog })
 		for _, n := range drawn.Nodes {
@@ -519,6 +537,7 @@ func fits(x *panel, width float64) {
 				}
 			}
 		}
+		x.aim.Unlock()
 	}
 	x.p.StrictDiagnostics(x.t)
 }

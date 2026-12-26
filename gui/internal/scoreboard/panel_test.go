@@ -47,12 +47,12 @@ type panel struct {
 	picker *platform.StubFilePicker
 	clicks int
 	to     map[string]any // values that replace those of samples
-	aim    *sync.Mutex    // held during a click, see steady
+	aim    *sync.Mutex    // held during a click or a look, see steady
 }
 
-// steady gives the window no new state while a test aims at a control and clicks it. A state
-// can move the page, for example if the Hub of a busy computer answers late, and then the
-// click misses.
+// steady gives the window no new state while a test aims at a control and clicks it, or looks
+// at one page several times. A state can change the page, for example if the Hub of a busy
+// computer answers late. The click would then miss, and the looks would not agree.
 type steady struct {
 	api.API
 	aim *sync.Mutex
@@ -309,6 +309,14 @@ func (x *panel) click(role ggui.Role, name string) {
 	x.p.Click(n.Rect.Center())
 	x.clicks++
 	x.p.Settle(time.Second)
+}
+
+// still looks at the page while no new state can change it. A click inside would wait forever.
+func (x *panel) still(look func()) {
+	x.aim.Lock()
+	defer x.aim.Unlock()
+	x.p.Settle(time.Second)
+	look()
 }
 
 func (x *panel) press(name string) { x.t.Helper(); x.click(ggui.RoleButton, name) }
