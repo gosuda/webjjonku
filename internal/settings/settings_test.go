@@ -119,6 +119,8 @@ func TestApplyIsAllOrNothingAndNamesTheBadSetting(t *testing.T) {
 		{"validation", map[string]any{"allowWrite": false, "publicUrl": "ftp://x"}, "publicUrl"},
 		{"group blames the bad member", map[string]any{"tunnel.provider": "relay", "relay.url": "nope", "relay.token": "t"}, "relay.url"},
 		{"half a certificate", map[string]any{"tunnel.portal.tlsCertFile": "/c.pem"}, "tunnel.portal.tlsCertFile"},
+		{"keyless without a server", map[string]any{"allowWrite": false, "tunnel.portal.keyless": true}, "tunnel.portal.keyless"},
+		{"keyless and no server", map[string]any{"tunnel.portal.relayUrl": "", "tunnel.portal.keyless": true}, "tunnel.portal.keyless"},
 		{"relay address with portal", map[string]any{"tunnel.provider": "portal", "relay.url": "https://r.example"}, "relay.url"},
 		{"main folder outside", map[string]any{"roots": []string{}, "activeRoot": outside}, "activeRoot"},
 		{"a website with its scheme", map[string]any{"auth.extraRedirectHosts": []string{"ok.example.com", "https://app.example.com"}}, "auth.extraRedirectHosts"},
@@ -329,6 +331,49 @@ func TestRisksReportOnlyNewExposure(t *testing.T) {
 	portal.Tunnel.Provider = config.TunnelProviderPortal
 	if got := settings.Risks(safe, &portal); !slices.Equal(got, []settings.Risk{settings.RiskPortal}) {
 		t.Fatalf("Risks = %v, want portal", got)
+	}
+}
+
+// In Keyless mode the owner of the server could pretend to be this Hub. So the question is about
+// one server, and comes again for another one.
+func TestKeylessIsAQuestionOfTrustInOneServer(t *testing.T) {
+	const server, other = "https://portal.example.com", "https://other.example.com"
+	change := func(cfg *config.Config, values map[string]any) (*config.Config, []settings.Risk) {
+		t.Helper()
+		next, encoded := *cfg, map[string]json.RawMessage{}
+		for id, v := range values {
+			encoded[id] = raw(t, v)
+		}
+		if err := settings.Apply(&next, encoded); err != nil {
+			t.Fatalf("%v: %v", values, err)
+		}
+		return &next, settings.Risks(cfg, &next)
+	}
+	asked := []settings.Risk{"keyless"}
+	named, _ := change(config.Default(), map[string]any{"tunnel.portal.relayUrl": server})
+	keyless, risks := change(named, map[string]any{"tunnel.portal.keyless": true})
+	if !slices.Equal(risks, asked) {
+		t.Errorf("the switch asks %v", risks)
+	}
+	if _, risks = change(keyless, map[string]any{"tunnel.portal.relayUrl": other}); !slices.Equal(risks, asked) {
+		t.Errorf("another server asks %v", risks)
+	}
+	for id, v := range map[string]any{"tunnel.portal.keyless": false, "tunnel.portal.serviceName": "my-box", "tunnel.portal.relayUrl": server} {
+		if _, risks = change(keyless, map[string]any{id: v}); len(risks) != 0 {
+			t.Errorf("%s = %v asks %v", id, v, risks)
+		}
+	}
+	// A certificate of the person stays on this computer, so the server gets no trust until it is gone.
+	own, risks := change(named, map[string]any{"tunnel.portal.keyless": true, "tunnel.portal.tlsCertFile": "/c.pem", "tunnel.portal.tlsKeyFile": "/k.pem"})
+	if len(risks) != 0 {
+		t.Errorf("with an own certificate it asks %v", risks)
+	}
+	if _, risks = change(own, map[string]any{"tunnel.portal.tlsCertFile": "", "tunnel.portal.tlsKeyFile": ""}); !slices.Equal(risks, asked) {
+		t.Errorf("without the own certificate it asks %v", risks)
+	}
+	// Without a named server there is nobody to trust.
+	if public, _ := change(keyless, map[string]any{"tunnel.portal.relayUrl": ""}); string(raw(t, public.Tunnel.Portal)) != string(raw(t, config.Default().Tunnel.Portal)) {
+		t.Errorf("after the address is gone: %s", raw(t, public.Tunnel.Portal))
 	}
 }
 

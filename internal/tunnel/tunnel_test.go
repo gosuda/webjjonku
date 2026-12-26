@@ -1,6 +1,8 @@
 package tunnel
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"gosuda.org/webjjonku/internal/config"
@@ -60,6 +62,17 @@ func TestApplyOptPortalPrefix(t *testing.T) {
 	}
 	if cfg.Tunnel.Portal.Monitor.DNSResolver != "9.9.9.9:53" {
 		t.Fatalf("dns = %q", cfg.Tunnel.Portal.Monitor.DNSResolver)
+	}
+	for text, want := range map[string]bool{"true": true, "no": false} {
+		if err := ApplyOpt(cfg, "portal.keyless="+text); err != nil {
+			t.Fatalf("ApplyOpt keyless: %v", err)
+		}
+		if saved, _ := json.Marshal(cfg.Tunnel.Portal); strings.Contains(string(saved), `"keyless":true`) != want {
+			t.Fatalf("portal.keyless=%s saves %s", text, saved)
+		}
+	}
+	if err := ApplyOpt(cfg, "portal.keyless=maybe"); err == nil {
+		t.Fatal("expected error for a value that is not true or false")
 	}
 	// Unprefixed option must be rejected.
 	if err := ApplyOpt(cfg, "service=foo"); err == nil {

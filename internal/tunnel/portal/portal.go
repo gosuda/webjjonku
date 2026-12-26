@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +26,7 @@ import (
 
 	"gosuda.org/webjjonku/internal/config"
 	"gosuda.org/webjjonku/internal/platform"
+	"gosuda.org/webjjonku/internal/sharedfile"
 	"gosuda.org/webjjonku/internal/tunnel"
 )
 
@@ -125,6 +128,11 @@ func (p *provider) Run(ctx context.Context) error {
 		}
 		started := time.Now()
 		end, err := p.connect(ctx, at.version, relayURL)
+		if end.decrypts && ctx.Err() == nil { // only a person can decide what to do now
+			err = errors.New(relayURL + " can read the traffic of this Hub; use another Portal server, and get new keys")
+			p.emit(tunnel.Event{State: tunnel.StateFailed, RelayURL: relayURL, Summary: "portal closed the connection", Err: err})
+			return err
+		}
 		p.note(&at, relayURL, end.ready && time.Since(started) >= healthyAfter, end.failed)
 		p.lost(ctx, &at, relayURL, "portal disconnected from "+relayURL+"; reconnecting...", err)
 	}
@@ -229,9 +237,10 @@ func (p *provider) longest(at *attempts) time.Duration {
 
 // ending is what the log of the program says about a connection that is over.
 type ending struct {
-	ready  bool // apps could connect
-	failed bool // because of the relay
-	reason string
+	ready    bool // apps could connect
+	failed   bool // because of the relay
+	decrypts bool // the relay, so the program closed the connection
+	reason   string
 }
 
 // connect runs the program until the connection ends.
@@ -256,7 +265,11 @@ func (p *provider) connect(ctx context.Context, version, relayURL string) (end e
 }
 
 func (p *provider) supervise(ctx context.Context, version, relayURL, target string) (end ending, err error) {
-	cmd := exec.Command(p.releases.program(version), p.arguments(relayURL, target)...)
+	name, err := p.serviceName()
+	if err != nil {
+		return end, err
+	}
+	cmd := exec.Command(p.releases.program(version), p.arguments(relayURL, name, target)...)
 	cmd.Env = programEnv(os.Environ())
 	cmd.WaitDelay = p.endGrace
 	var complaints tail
@@ -286,24 +299,57 @@ func (p *provider) supervise(ctx context.Context, version, relayURL, target stri
 	end = p.follow(output, relayURL)
 	err = cmd.Wait()
 	close(ended)
-	return end, errors.New(cmp.Or(complaints.reason(relayURL), end.reason, fmt.Sprintf("the Portal program ended (%v)", err)))
+	reason := cmp.Or(complaints.reason(relayURL), end.reason, fmt.Sprintf("the Portal program ended (%v)", err))
+	if strings.HasPrefix(reason, "hostname_conflict") {
+		reason = "the name is taken at " + relayURL + "; choose another name for the Portal address"
+	}
+	return end, errors.New(reason)
 }
 
 func (p *provider) ownCertificate() bool { return strings.TrimSpace(p.portalCfg.TLSCertFile) != "" }
 
-// arguments never let a relay see the traffic: the certificate stays on this computer.
-func (p *provider) arguments(relayURL, target string) []string {
+func (p *provider) keyless() bool { return p.portalCfg.KeylessServer() != "" }
+
+// serviceName is the first part of the public address. A connection with a certificate of this
+// computer needs none, because its address contains the identity. In Keyless mode, the program
+// would take a new name at each start, and every app would lose the address. So the Hub keeps
+// one that nobody can guess.
+func (p *provider) serviceName() (string, error) {
+	if name := strings.TrimSpace(p.portalCfg.ServiceName); name != "" || !p.keyless() {
+		return name, nil
+	}
+	path := filepath.Join(p.portalDir, "keyless-name")
+	if data, err := sharedfile.Read(path); err == nil && keptName.Match(data) {
+		return string(data), nil
+	}
+	name := "hub-" + strings.ToLower(rand.Text()[:16])
+	if err := sharedfile.Write(path, []byte(name)); err != nil {
+		return "", fmt.Errorf("keep the name of the Portal address: %w", err)
+	}
+	return name, nil
+}
+
+var keptName = regexp.MustCompile(`^hub-[a-z2-7]{16}$`)
+
+// arguments keep the certificate on this computer, so that no relay can see the traffic. In
+// Keyless mode the relay has it. The program then tests again and again that the relay passes
+// the traffic on as it is, and does not show the address in the public list.
+func (p *provider) arguments(relayURL, name, target string) []string {
 	args := []string{
 		"expose", "--log-format", "json", "--exit-on-stdin-eof",
 		"--relays", relayURL, "--discovery=false",
-		"--identity-path", filepath.Join(p.portalDir, "identity.json"), "--tls-require-local",
+		"--identity-path", filepath.Join(p.portalDir, "identity.json"),
 	}
+	if p.keyless() {
+		return append(args, "--ban-mitm", "--hide", "--name", name, target)
+	}
+	args = append(args, "--tls-require-local")
 	add := func(name, value string) {
 		if value = strings.TrimSpace(value); value != "" {
 			args = append(args, name, value)
 		}
 	}
-	add("--name", p.portalCfg.ServiceName)
+	add("--name", name)
 	if p.ownCertificate() {
 		add("--tls-cert", p.portalCfg.TLSCertFile)
 		add("--tls-key", p.portalCfg.TLSKeyFile)
@@ -341,6 +387,7 @@ type record struct {
 	State     string `json:"state"`
 	PublicURL string `json:"public_url"`
 	Approval  string `json:"approval"`
+	Failure   string `json:"failure"`
 	Hostname  string `json:"hostname"`
 	Key       string `json:"spki_sha256"` // of a certificate
 }
@@ -368,13 +415,15 @@ func (p *provider) follow(log io.Reader, relayURL string) (end ending) {
 			status = r
 			clear(warned)
 			connected = r.State == "ready" && r.PublicURL != ""
-			end.ready, end.failed = end.ready || connected, r.State == "failed"
+			end.ready, end.failed, end.decrypts = end.ready || connected, r.State == "failed", r.Failure == "mitm"
 			p.relayStatus(r, relayURL)
 			if connected {
 				end.reason = ""
 			}
 		case strings.Contains(r.Message, "baseline") && strings.TrimSpace(p.portalCfg.Monitor.BaselineFile) == "":
 			// The program always asks for this file, which is optional.
+		case strings.HasSuffix(r.Message, "self-probe; closing listener"):
+			// The status after it says the same.
 		case concernsEverybody(r, connected):
 			if same := r.Key + strings.Map(noDigits, r.text()); !warned[same] {
 				warned[same] = true
@@ -434,7 +483,7 @@ func (p *provider) noCertificate(r record, relayURL string) {
 	case "tenant_issuance_not_approved":
 		ev.State, ev.Summary = tunnel.StatePendingApproval, "portal waits until the owner of "+relayURL+" approves a certificate for "+r.Hostname
 	case "tenant_issuance_disabled":
-		ev.State, ev.Summary = tunnel.StateWarning, relayURL+" gives no certificates to its users; choose another Portal server, or use your own certificate for "+r.Hostname
+		ev.State, ev.Summary = tunnel.StateWarning, relayURL+" gives no certificates to its users; use another Portal server, or turn on Keyless if you trust the owner"
 	default:
 		ev.State, ev.Summary = tunnel.StateWarning, r.text()
 	}

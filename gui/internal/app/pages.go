@@ -924,7 +924,7 @@ func (a *app) remotePage() []ggui.Widget {
 		token := r.Get(a.drafts[relayToken].open) || saved[api.SecretValue](r.Get(a.state), relayToken).Set
 		return relayNeeds(r.Get(provider), strings.TrimSpace(r.Get(url)), token)
 	})
-	portal := a.settings(portalPrefix+"relayUrl", portalPrefix+"serviceName")
+	portal := a.settings(portalPrefix+"relayUrl", portalPrefix+"keyless", portalPrefix+"serviceName")
 	portal = append(portal,
 		a.row(certFile, a.input(certFile, certFile, keyFile)),
 		a.row(keyFile, a.input(keyFile, certFile, keyFile)),

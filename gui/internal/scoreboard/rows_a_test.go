@@ -46,6 +46,7 @@ var samples = map[string]struct{ to, bad any }{
 	"relay.token":                        {to: "relay-password-1"},
 	"tunnel.provider":                    {to: "portal"},
 	"tunnel.portal.relayUrl":             {"https://portal.example.com", "http://portal.example.com"},
+	"tunnel.portal.keyless":              {to: true, bad: true}, // bad without a server, see prepare
 	"tunnel.portal.serviceName":          {"my-computer", "My Computer"},
 	"tunnel.portal.tlsCertFile":          {to: "/keys/cert.pem"},
 	"tunnel.portal.tlsKeyFile":           {to: "/keys/key.pem"},
@@ -68,6 +69,13 @@ var groups = map[string][]string{
 	"relay.token":               {"tunnel.provider=relay", "relay.url", "relay.token"},
 	"tunnel.portal.tlsCertFile": {"tunnel.portal.tlsCertFile", "tunnel.portal.tlsKeyFile"},
 	"tunnel.portal.tlsKeyFile":  {"tunnel.portal.tlsCertFile", "tunnel.portal.tlsKeyFile"},
+}
+
+// prepare gives a setting what it needs for its new value.
+func prepare(c *config.Config, id string) {
+	if id == "tunnel.portal.keyless" {
+		c.Tunnel.Portal.RelayURL = "https://portal.example.com"
+	}
 }
 
 // stored is a value as config.json holds it after the edit that enters v.
@@ -132,7 +140,7 @@ func rowSettings(s *scorer) {
 // changes edits a setting while the Hub is stopped, and looks at config.json.
 func changes(t *testing.T, id string) {
 	t.Helper()
-	x := open(t, setup{})
+	x := open(t, setup{config: func(c *config.Config) { prepare(c, id) }})
 	before := x.disk(id)
 	x.change(id)
 	if want := stored(id, samples[id].to); reflect.DeepEqual(before, want) || !reflect.DeepEqual(x.disk(id), want) {

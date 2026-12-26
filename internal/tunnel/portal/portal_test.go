@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -62,6 +63,8 @@ func playExpose(args []string) {
 	flags.Bool("discovery", true, "")
 	flags.Bool("tls-require-local", false, "")
 	flags.Bool("tls-auto", false, "")
+	flags.Bool("ban-mitm", false, "")
+	flags.Bool("hide", false, "")
 	for _, name := range []string{"name", "tls-cert", "tls-key", "tls-state-dir", "tls-monitor-state-dir", "tls-monitor-dns-resolver", "tls-monitor-baseline"} {
 		flags.String(name, "", "")
 	}
@@ -222,6 +225,11 @@ const (
 
 func toRelayOne(c *config.PortalTunnelConfig) { c.RelayURL = relayOne }
 
+// keyless is the option as config.json has it.
+func keyless(c *config.PortalTunnelConfig) {
+	_ = json.Unmarshal([]byte(`{"relayUrl":"`+relayOne+`","keyless":true}`), c)
+}
+
 func TestPortalIsDownloadedStartedAndStopped(t *testing.T) {
 	t.Setenv("IDENTITY_JSON", "of another program")
 	t.Setenv("WEBJJONKU_KEY", "a key that the relay must not get")
@@ -286,6 +294,8 @@ func TestTheReasonOfALostConnection(t *testing.T) {
 		}, refused},
 		"option": {part{Errors: "USAGE\n  portal expose\n8:34PM ERR portal tunnel exited with error error=\"certificate monitor DNS resolver must be an IP:port\"\n"},
 			"certificate monitor DNS resolver must be an IP:port"},
+		"name": {part{Errors: "9:01AM ERR portal tunnel exited with error error=\"every relay failed: relay https://one.example: hostname_conflict: hostname conflict\"\n"},
+			"the name is taken at https://one.example; choose another name for the Portal address"},
 		"one word": {part{Errors: "8:34PM ERR portal tunnel exited with error error=EOF\n"}, "EOF"},
 		"crash": {part{Log: []string{isReady, isAgain, `{"level":"error","error":"no more attempts","message":"closing listener"}`}, Errors: "panic: oh\n"},
 			"no more attempts"},
@@ -435,7 +445,7 @@ func TestARelayThatGivesNoCertificate(t *testing.T) {
 		"not approved": {"tenant_issuance_not_approved: this service is not approved for automatic tenant certificate issuance",
 			tunnel.StatePendingApproval, "portal waits until the owner of " + relayOne + " approves a certificate for " + host},
 		"turned off": {"tenant_issuance_disabled: automatic tenant certificate issuance is disabled on this relay",
-			tunnel.StateWarning, relayOne + " gives no certificates to its users; choose another Portal server, or use your own certificate for " + host},
+			tunnel.StateWarning, relayOne + " gives no certificates to its users; use another Portal server, or turn on Keyless if you trust the owner"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newStage(t, toRelayOne, nil)
@@ -488,9 +498,87 @@ func TestOptionsOfTheProgram(t *testing.T) {
 		}},
 	} {
 		s := newStage(t, func(p *config.PortalTunnelConfig) { *p = c.cfg }, nil)
-		if got, want := s.arguments(relayOne, "http://127.0.0.1:1"), c.want(s.provider); !slices.Equal(got, want) {
+		if got, want := s.arguments(relayOne, c.cfg.ServiceName, "http://127.0.0.1:1"), c.want(s.provider); !slices.Equal(got, want) {
 			t.Errorf("%s:\n got %q\nwant %q", name, got, want)
 		}
+	}
+}
+
+// In Keyless mode the relay holds the certificate. The address is a name that each start must
+// ask for again, and the program tests that the relay does not decrypt.
+func TestKeylessKeepsItsAddress(t *testing.T) {
+	s := newStage(t, keyless, map[string]part{relayOne: {Log: []string{isReady}}})
+	for range 2 {
+		stop := s.start()
+		s.next(tunnel.StateReady)
+		stop()
+	}
+	all := s.seen()
+	first, second := all[0].Args, all[2].Args
+	at := slices.Index(first, "--name") + 1
+	if at == 0 || !regexp.MustCompile(`^hub-[a-z2-7]{16}$`).MatchString(first[at]) {
+		t.Fatalf("no name in %q", first)
+	}
+	want := []string{"--log-format", "json", "--exit-on-stdin-eof", "--relays", relayOne, "--discovery=false",
+		"--identity-path", filepath.Join(s.portalDir, "identity.json"), "--ban-mitm", "--hide", "--name", first[at]}
+	if got := first[:len(first)-1]; !slices.Equal(got, want) {
+		t.Errorf(" got %q\nwant %q", got, want)
+	}
+	if second[at] != first[at] {
+		t.Errorf("the address starts with %s, and after a new start with %s", first[at], second[at])
+	}
+	other := newStage(t, keyless, map[string]part{relayOne: {Log: []string{isReady}}})
+	other.start()
+	other.next(tunnel.StateReady)
+	if name := other.seen()[0].Args[at]; name == first[at] {
+		t.Errorf("two computers use the name %s", name)
+	}
+}
+
+func TestKeylessWithANameAndWithAnOwnCertificate(t *testing.T) {
+	for name, c := range map[string]struct {
+		change  func(*config.PortalTunnelConfig)
+		with    []string
+		without string
+	}{
+		"a name": {func(c *config.PortalTunnelConfig) { c.ServiceName = "my-box" }, []string{"--ban-mitm", "--hide", "--name", "my-box"}, "--tls"},
+		"an own certificate stays here": {func(c *config.PortalTunnelConfig) { c.TLSCertFile, c.TLSKeyFile = "/c.pem", "/k.pem" },
+			[]string{"--tls-require-local", "--tls-cert", "/c.pem", "--tls-key", "/k.pem"}, "--ban-mitm"},
+	} {
+		s := newStage(t, func(p *config.PortalTunnelConfig) { keyless(p); c.change(p) }, map[string]part{relayOne: {Log: []string{isReady}}})
+		s.start()
+		s.next(tunnel.StateReady)
+		args := strings.Join(s.seen()[0].Args, " ")
+		if !strings.Contains(args, strings.Join(c.with, " ")) || strings.Contains(args, c.without) {
+			t.Errorf("%s: %s", name, args)
+		}
+	}
+}
+
+// After this only a person can decide, so the Hub must not connect to that server again.
+func TestAServerThatDecryptsIsLeft(t *testing.T) {
+	s := newStage(t, keyless, map[string]part{relayOne: {
+		Log: []string{isReady, `{"level":"warn","ban_mitm":true,"reason":"exporter_mismatch","message":"tls termination suspected by self-probe; closing listener"}`,
+			`{"level":"warn","event":"relay_status","state":"failed","public_url":"","failure":"mitm","message":"relay failed"}`},
+		Errors: "8:34PM ERR portal tunnel exited with error error=\"every relay failed: relay https://one.example: tls termination suspected by self-probe\"\n",
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err := s.Run(ctx)
+	close(s.events)
+	if err == nil || ctx.Err() != nil || len(s.seen()) != 1 {
+		t.Errorf("Run: %v (%v), after %d connections", err, ctx.Err(), len(s.seen()))
+	}
+	var last tunnel.Event
+	states := map[tunnel.State]int{}
+	for last = range s.events {
+		states[last.State]++
+	}
+	if last.State != tunnel.StateFailed || last.RelayURL != relayOne || last.Err == nil || !strings.Contains(last.Err.Error(), relayOne+" can read") {
+		t.Errorf("the last word is %+v", last)
+	}
+	if states[tunnel.StateWarning]+states[tunnel.StateDisconnected] != 0 || states[tunnel.StateFailed] != 1 {
+		t.Errorf("the reason appears more than once: %v", states)
 	}
 }
 

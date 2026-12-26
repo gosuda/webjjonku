@@ -175,6 +175,12 @@ func ApplyOpt(cfg *config.Config, raw string) error {
 	switch key {
 	case "portal.service":
 		cfg.Tunnel.Portal.ServiceName = val
+	case "portal.keyless":
+		b, err := parseBool(val)
+		if err != nil {
+			return fmt.Errorf("invalid --tunnel-opt %s=%q: %w", key, val, err)
+		}
+		cfg.Tunnel.Portal.Keyless = b
 	case "portal.tls-cert":
 		cfg.Tunnel.Portal.TLSCertFile = val
 	case "portal.tls-key":
@@ -190,7 +196,7 @@ func ApplyOpt(cfg *config.Config, raw string) error {
 	case "portal.monitor-baseline":
 		cfg.Tunnel.Portal.Monitor.BaselineFile = val
 	default:
-		return fmt.Errorf("unknown --tunnel-opt %q (supported: portal.service, portal.tls-cert, portal.tls-key, portal.monitor, portal.monitor-dns, portal.monitor-baseline)", key)
+		return fmt.Errorf("unknown --tunnel-opt %q (supported: portal.service, portal.keyless, portal.tls-cert, portal.tls-key, portal.monitor, portal.monitor-dns, portal.monitor-baseline)", key)
 	}
 	return nil
 }

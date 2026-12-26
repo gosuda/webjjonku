@@ -82,7 +82,7 @@ Gemini Web and ChatGPT Web need an HTTPS endpoint they can reach. A loopback URL
 
 | Method | When to use it |
 | --- | --- |
-| Portal | Start with `--tunnel portal` for a dedicated HTTPS origin. The Hub downloads the official Portal program from GitHub. The owner of the Portal server must [approve your service](docs/en/cli-and-relay.md#the-portal-program). Use OAuth or Bearer authentication. Portal disables Magic Links. |
+| Portal | Start with `--tunnel portal` for a dedicated HTTPS origin. The Hub downloads the official Portal program from GitHub. The owner of the Portal server must [approve your service](docs/en/cli-and-relay.md#the-portal-program). For your own server without certificates, there is an optional [Keyless](docs/en/cli-and-relay.md#keyless-a-portal-server-that-gives-no-certificates) mode. Use OAuth or Bearer authentication. Portal disables Magic Links. |
 | Self-hosted relay | Run `webjjonku relay` behind HTTPS on your domain. See the [relay reference](docs/en/cli-and-relay.md) and [relay image](Dockerfile.relay). |
 | Existing reverse proxy | Forward the configured path to the local Hub. Follow the [subpath setup](docs/en/getting-started.md), including the OAuth discovery route. |
 

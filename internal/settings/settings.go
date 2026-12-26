@@ -38,6 +38,8 @@ const (
 	ActiveRoot     = "activeRoot"
 	SnapFontPath   = "snapCompact.fontPath"
 	extraHosts     = "auth.extraRedirectHosts"
+	portalServer   = "tunnel.portal.relayUrl"
+	portalKeyless  = "tunnel.portal.keyless"
 
 	// ProviderOff is the choice that turns every outbound tunnel off.
 	ProviderOff = "off"
@@ -82,7 +84,8 @@ var entries = []entry{
 	{Setting{ID: TunnelProvider, Kind: KindChoice, Choices: []string{ProviderOff, config.TunnelProviderRelay, config.TunnelProviderPortal}, Restart: true, CLI: "tunnel"}, func(c *config.Config) any { return &c.Tunnel.Provider }},
 	{Setting{ID: RelayURL, Kind: KindText, Restart: true, CLI: "relay"}, func(c *config.Config) any { return &c.Relay.URL }},
 	{Setting{ID: "relay.token", Kind: KindText, Restart: true, Secret: true, CLI: "relay"}, func(c *config.Config) any { return &c.Relay.Token }},
-	{Setting{ID: "tunnel.portal.relayUrl", Kind: KindText, Restart: true, CLI: "tunnel"}, func(c *config.Config) any { return &c.Tunnel.Portal.RelayURL }},
+	{Setting{ID: portalServer, Kind: KindText, Restart: true, CLI: "tunnel"}, func(c *config.Config) any { return &c.Tunnel.Portal.RelayURL }},
+	{Setting{ID: portalKeyless, Kind: KindBool, Restart: true}, func(c *config.Config) any { return &c.Tunnel.Portal.Keyless }},
 	{Setting{ID: "tunnel.portal.serviceName", Kind: KindText, Restart: true}, func(c *config.Config) any { return &c.Tunnel.Portal.ServiceName }},
 	{Setting{ID: "tunnel.portal.tlsCertFile", Kind: KindText, Restart: true}, func(c *config.Config) any { return &c.Tunnel.Portal.TLSCertFile }},
 	{Setting{ID: "tunnel.portal.tlsKeyFile", Kind: KindText, Restart: true}, func(c *config.Config) any { return &c.Tunnel.Portal.TLSKeyFile }},
@@ -215,6 +218,9 @@ func set(next *config.Config, values map[string]json.RawMessage) error {
 		if err := linkRelay(next, provider, hasProvider); err != nil {
 			return err
 		}
+	}
+	if _, ok := values[portalKeyless]; !ok && next.Tunnel.Portal.RelayURL == "" {
+		next.Tunnel.Portal.Keyless = false // it is trust in the server that is gone now
 	}
 	return checkActiveRoot(next, values)
 }
@@ -440,18 +446,20 @@ const (
 	RiskProxy    Risk = "proxy"
 	RiskRelay    Risk = "relay"
 	RiskPortal   Risk = "portal"
+	RiskKeyless  Risk = "keyless"
 	// RiskHome is about a folder of this computer, so Risks does not know it.
 	RiskHome Risk = "home"
 )
 
 // AllRisks returns every risk, so that tests can require an explanation for each one.
 func AllRisks() []Risk {
-	return []Risk{RiskWrite, RiskShell, RiskPush, RiskSecrets, RiskReadOnly, RiskProxy, RiskRelay, RiskPortal, RiskHome}
+	return []Risk{RiskWrite, RiskShell, RiskPush, RiskSecrets, RiskReadOnly, RiskProxy, RiskRelay, RiskPortal, RiskKeyless, RiskHome}
 }
 
 // Risks lists the consequences that the change from before to after adds.
 func Risks(before, after *config.Config) []Risk {
 	was, is := before.EffectiveTunnelProvider(), after.EffectiveTunnelProvider()
+	trusted, trusts := before.Tunnel.Portal.KeylessServer(), after.Tunnel.Portal.KeylessServer()
 	var risks []Risk
 	for _, c := range []struct {
 		risk    Risk
@@ -465,6 +473,7 @@ func Risks(before, after *config.Config) []Risk {
 		{RiskProxy, before.TrustProxy, after.TrustProxy},
 		{RiskRelay, was == config.TunnelProviderRelay, is == config.TunnelProviderRelay},
 		{RiskPortal, was == config.TunnelProviderPortal, is == config.TunnelProviderPortal},
+		{RiskKeyless, trusts == trusted, trusts != ""}, // another server is another owner
 	} {
 		if c.is && !c.was {
 			risks = append(risks, c.risk)

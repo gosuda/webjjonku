@@ -16,11 +16,14 @@ func TestAnUndoOfAnySaveBringsEveryValueBack(t *testing.T) {
 	a, b := realDir(t), realDir(t)
 	const address = "https://relay.example.com"
 	states := map[string]func(*config.Config){
-		"new":                     func(*config.Config) {},
-		"relay":                   func(c *config.Config) { c.Tunnel.Provider, c.Relay.URL, c.Relay.Token = "relay", address, "token" },
-		"relay without a word":    func(c *config.Config) { c.Relay.URL = address },
-		"relay without address":   func(c *config.Config) { c.Tunnel.Provider = "relay" },
-		"portal":                  func(c *config.Config) { c.Tunnel.Provider = "portal" },
+		"new":                   func(*config.Config) {},
+		"relay":                 func(c *config.Config) { c.Tunnel.Provider, c.Relay.URL, c.Relay.Token = "relay", address, "token" },
+		"relay without a word":  func(c *config.Config) { c.Relay.URL = address },
+		"relay without address": func(c *config.Config) { c.Tunnel.Provider = "relay" },
+		"portal":                func(c *config.Config) { c.Tunnel.Provider = "portal" },
+		"keyless": func(c *config.Config) {
+			_ = json.Unmarshal([]byte(`{"tunnel":{"portal":{"relayUrl":"https://one.example.com","keyless":true}}}`), c)
+		},
 		"off with an address":     func(c *config.Config) { c.Tunnel.Provider, c.Relay.URL = "off", address },
 		"certificate":             func(c *config.Config) { c.Tunnel.Portal.TLSCertFile, c.Tunnel.Portal.TLSKeyFile = "/c.pem", "/k.pem" },
 		"one folder":              func(c *config.Config) { c.Roots = []string{a} },
@@ -37,13 +40,14 @@ func TestAnUndoOfAnySaveBringsEveryValueBack(t *testing.T) {
 		{"tunnel.provider": "off"}, {"tunnel.provider": "relay"}, {"tunnel.provider": "portal"},
 		{"tunnel.provider": "relay", "relay.url": "https://other.example.com", "relay.token": "other"},
 		{"tunnel.portal.relayUrl": "https://portal.example.com"}, {"tunnel.portal.serviceName": "box"},
+		{"tunnel.portal.relayUrl": ""}, {"tunnel.portal.keyless": true}, {"tunnel.portal.keyless": false},
 		{"tunnel.portal.tlsCertFile": "/d.pem", "tunnel.portal.tlsKeyFile": "/l.pem"}, {"tunnel.portal.tlsCertFile": "", "tunnel.portal.tlsKeyFile": ""},
 		{"tunnel.portal.monitor.enabled": false}, {"tunnel.portal.monitor.dnsResolver": "8.8.8.8:53"}, {"tunnel.portal.monitor.baselineFile": "/b.json"},
 		{"snapCompact.enabled": false}, {"snapCompact.mode": "file_only"}, {"snapCompact.frameSize": 1024}, {"snapCompact.minTokens": 7},
 		{"snapCompact.minSavingsPct": 33}, {"snapCompact.fontPath": "/f.ttf"},
 		{"roots": []string{}}, {"roots": []string{a}}, {"roots": []string{b}}, {"roots": []string{a, b}}, {"activeRoot": a}, {"activeRoot": ""},
 	}
-	risks := []settings.Risk{settings.RiskWrite, settings.RiskShell, settings.RiskPush, settings.RiskSecrets, settings.RiskProxy, settings.RiskRelay, settings.RiskPortal, settings.RiskReadOnly}
+	risks := []settings.Risk{settings.RiskWrite, settings.RiskShell, settings.RiskPush, settings.RiskSecrets, settings.RiskProxy, settings.RiskRelay, settings.RiskPortal, settings.RiskReadOnly, "keyless"}
 	for name, state := range states {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

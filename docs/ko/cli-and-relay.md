@@ -71,9 +71,25 @@
 - **GitHub에 연결할 수 없거나 느릴 때:** 이 컴퓨터에 있는 버전을 씁니다. 업데이트를 내려받는 데 2분이 넘게 걸려도 마찬가지입니다. 있는 버전이 없으면 계속 다시 시도하며, 이유는 `webjjonku failures`에 나옵니다.
 - **주소:** 공개 주소에는 Portal 서버 이름이 들어 있습니다. 그래서 그 서버가 응답하지 않아도 실행 중인 Hub는 주소를 지키며 기다립니다. 서버를 직접 지정하지 않았다면, Hub를 다시 시작할 때처럼 연결을 처음부터 다시 열 때 다른 공개 서버로 옮겨 갈 수 있고, 그러면 주소가 바뀝니다. 주소를 지키려면 서버를 직접 지정하세요.
 - **지원 시스템:** Windows, macOS, Linux의 amd64와 arm64입니다.
-- **암호화:** 인증서와 키는 이 컴퓨터에만 있으므로 Portal 서버는 통신 내용을 읽을 수 없습니다. 서버가 이 방식(Local TLS)을 지원해야 합니다.
+- **암호화:** 인증서와 키는 이 컴퓨터에만 있으므로 Portal 서버는 통신 내용을 읽을 수 없습니다. 서버가 이 방식(Local TLS)을 지원해야 합니다. [Keyless](#keyless-인증서를-발급하지-않는-portal-서버)만 다릅니다.
 - **서버 운영자의 승인:** 인증서는 서버가 발급하며, Portal 서버는 운영자가 승인한 서비스에만 발급합니다. 공개 서버도 마찬가지이고, 아예 발급하지 않는 서버도 많습니다. 승인되기 전에는 `webjjonku status`에 `pending_approval`로 나오고, 승인되면 한 시간 안에 Hub가 스스로 연결합니다. 바로 연결하려면 Hub를 다시 시작하세요. Portal 서버를 직접 운영한다면 서버에 `TENANT_CERTIFICATES=true`를 설정하고 서비스를 승인하세요.
 - **인증서 모니터링:** 이제 Portal 프로그램이 직접 합니다. 이전 버전에서 쓰던 `WEBJJONKU_PORTAL_CERTSPOTTER_TOKEN` 변수는 효과가 없습니다.
+
+### Keyless: 인증서를 발급하지 않는 Portal 서버
+
+직접 운영하는 Portal 서버나 운영자를 신뢰하는 서버가 인증서를 발급하지 않을 때 씁니다. 기본값은 꺼짐이며, 서버를 직접 지정해야 합니다.
+
+```bash
+webjjonku config tunnel portal https://portal.example.com --tunnel-opt portal.keyless=true
+```
+
+끄려면 `portal.keyless=false`를 쓰세요. 관리 프로그램에서는 **외부 접속**의 **Portal 옵션**에 **Keyless 연결** 스위치가 있습니다. 바꾼 뒤에는 Hub를 다시 시작하세요.
+
+- **신뢰:** 인증서 키를 서버가 갖습니다. 정직한 서버는 암호화된 통신을 읽지 않고 이 컴퓨터로 넘기기만 합니다. 하지만 서버 운영자가 마음먹으면 내 Hub인 척하면서 접속 키를 포함해 앱이 보내는 모든 내용을 읽을 수 있습니다.
+- **검사:** Portal 프로그램이 1분에 한 번쯤 서버가 통신을 해독하는지 검사합니다. 해독하고 있으면 Hub가 연결을 닫고, 다음에 시작할 때까지 다시 열지 않습니다. 이유는 `webjjonku failures`에 나옵니다. 그때는 다른 서버로 바꾸고 `webjjonku rotate-link`로 키를 새로 만든 뒤 `webjjonku revoke`로 모든 로그인을 끝내세요. 이 검사가 완전한 증명은 아닙니다. 일부 연결만 해독하는 서버는 검사를 통과할 수 있습니다.
+- **승인:** 서버에 `TENANT_CERTIFICATES=true`가 없어도 되고, 인증서 승인도 필요 없습니다. 서버가 컴퓨터마다 승인을 받는다면 그 승인은 그대로 필요합니다.
+- **주소:** `https://<이름>.<서버>`입니다. Hub가 무작위 이름을 한 번 만들어 프로필에 보관하므로 주소가 바뀌지 않습니다. 이름을 직접 정하려면 `--tunnel-opt portal.service=<이름>`을 함께 쓰세요. 이름 하나는 한 번에 컴퓨터 한 대만 쓸 수 있습니다.
+- **적용되지 않는 경우:** 내 인증서 파일을 쓰면 인증서가 이 컴퓨터에 남고 Keyless는 효과가 없습니다. 인증서 모니터링은 Keyless 주소를 감시하지 않습니다.
 
 ### 업데이트
 
@@ -95,7 +111,7 @@
 - `config set-key <secret>` (`""` 전달 시 고정 키 해제)
 - `config allowed-emails <email1,email2,...>` (`""` 전달 시 해제; 정확 이메일 및 `*@domain` 지원)
 - `config relay <url> [token]` (`""` 전달 시 릴레이 설정 해제)
-- `config tunnel <portal|relay|off> [url]`: `webjjonku config tunnel portal` 또는 `webjjonku config tunnel relay https://relay.example.com/jjonku`처럼 터널을 지정합니다. 끄려면 `config tunnel off`를 사용하세요.
+- `config tunnel <portal|relay|off> [url]`: `webjjonku config tunnel portal` 또는 `webjjonku config tunnel relay https://relay.example.com/jjonku`처럼 터널을 지정합니다. 끄려면 `config tunnel off`를 사용하세요. `--tunnel-opt portal.keyless=true`는 [Keyless](#keyless-인증서를-발급하지-않는-portal-서버)를 참고하세요.
 - `config snap-mode <mcp_image|file_only>`
 - `config watchdog-reminder <true|false>`: 계획에 미완료 항목이 있거나 명령이 아직 실행 중일 때 워치독 설정 안내를 표시할지 정합니다. 워치독을 직접 예약하지는 않습니다.
 - 그 밖의 설정은 `config <name> <true|false>` 형식으로 바꿉니다. `read-only`, `shell`, `git-push`, `secret-shield`, `keep-awake`, `force-read-only`, `trust-proxy`가 있습니다. `force-read-only`는 도구의 읽기 전용 표시만 바꾸며 쓰기 권한은 바꾸지 않습니다.
