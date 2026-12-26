@@ -422,8 +422,9 @@ func (x *panel) listed(id string) {
 }
 
 // takesEffect changes a setting of a running Hub. Either the change works at once, or the
-// banner lists it until a restart that keeps the folders. An option for Portal is in the banner
-// only if the next start uses Portal. If not, the panel says that the change has no effect.
+// banner lists it until a restart that keeps the folders. While Portal is off, one of its
+// options is in the banner only if the next start uses Portal. If not, the panel says that the
+// change has no effect, and the Hub alone knows that it waits.
 func takesEffect(t *testing.T, id, effect string) {
 	unused := strings.HasPrefix(id, "tunnel.portal.")
 	if unused {
@@ -481,7 +482,7 @@ func takesEffect(t *testing.T, id, effect string) {
 	if _, err := x.s.Attach(t.Context(), defaultProfile, forNow, "", nil); err != nil {
 		t.Fatal(err)
 	}
-	isUsed := func() {
+	isUsed := func(want bool) {
 		t.Helper()
 		st, err := hub.QueryStatus(t.Context(), x.dir)
 		if err != nil {
@@ -490,13 +491,16 @@ func takesEffect(t *testing.T, id, effect string) {
 		used, _ := settings.Value(st.Config, id)
 		var now any
 		if _ = json.Unmarshal(used, &now); !reflect.DeepEqual(now, stored(id, x.sample(id))) {
-			t.Errorf("the running Hub uses %s, want %v", used, x.sample(id))
+			t.Errorf("the running Hub has %s, want %v", used, x.sample(id))
+		}
+		if waits := slices.Contains(st.RestartPending, id); waits == want {
+			t.Errorf("the change waits for a restart of the Hub: %v", waits)
 		}
 	}
 	x.change(id)
 	if effect == "live" {
 		atOnce()
-		isUsed()
+		isUsed(true)
 		return
 	}
 	if effect == "restart_when_cleared" {
@@ -508,6 +512,7 @@ func takesEffect(t *testing.T, id, effect string) {
 	if unused {
 		x.waitFor(x.text("This change has no effect while Portal is off."))
 		atOnce()
+		isUsed(false)
 		x.goTo(catalog.Home)
 		x.press(x.label(catalog.DoRestart))
 		x.waitFor(x.text("Restart the Hub?"))
@@ -515,7 +520,7 @@ func takesEffect(t *testing.T, id, effect string) {
 		x.waitFor(x.text("The Hub is running again"))
 		atOnce()
 		open(folder, forNow)
-		isUsed()
+		isUsed(true)
 		return
 	}
 	x.listed(id)
