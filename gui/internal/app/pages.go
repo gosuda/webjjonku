@@ -439,9 +439,11 @@ func portalNow(v view) string {
 	return "off"
 }
 
-// portalIdle reports whether nothing uses the options for Portal, now or after a restart.
+// portalIdle reports whether nothing uses the options for Portal, now or after a restart. A
+// connection that is off for one run only can come back with the restart.
 func portalIdle(v view) bool {
-	return v.Tunnel.Provider == "" && saved[string](v, settings.TunnelProvider) == settings.ProviderOff
+	return v.Tunnel.Provider == "" && saved[string](v, settings.TunnelProvider) == settings.ProviderOff &&
+		!slices.Contains(v.StartOverrides, settings.TunnelProvider)
 }
 
 // portalWaits reports whether the person saved options for Portal that nothing uses. An own
@@ -475,14 +477,36 @@ func (a *app) portalButton(now string) ggui.Widget {
 		if now == "waits" {
 			text = portalOptionsWait
 		}
-		return widget.Column(widget.Text(a.t(text)).Color(soft), widget.Row(a.focus[catalog.DoPortal].Attach(
-			ui.Button(a.label(catalog.DoPortal), func(u ggui.UI) { a.portal(u, true) }).Outline().BindDisabled(a.busy),
-		))).Gap(14).Stretch()
+		return a.turnOnPortal(text, "An option for Portal on the page Remote access is not saved yet. Save or discard it there first.",
+			func(text string, button *ui.ButtonWidget) ggui.Widget {
+				return widget.Column(widget.Text(text).Color(soft), widget.Row(a.focus[catalog.DoPortal].Attach(button.Outline()))).Gap(14).Stretch()
+			})
 	case "on":
 		return widget.Row(a.focus[catalog.DoPortal].Attach(
 			ui.Button(a.t("Turn off Portal"), func(u ggui.UI) { a.portal(u, false) }).Outline().BindDisabled(a.busy)))
 	}
 	return ggui.Empty()
+}
+
+// turnOnPortal shows a text with the button that turns Portal on. Portal would use the saved
+// options, so the button waits, with the text unsaved, while the person has a typed one.
+func (a *app) turnOnPortal(text, unsaved string, show func(text string, button *ui.ButtonWidget) ggui.Widget) ggui.Widget {
+	typed := ggui.Derived(func(r ggui.Read) bool {
+		for id, d := range a.drafts {
+			if strings.HasPrefix(id, portalPrefix) && r.Get(d.open) {
+				return true
+			}
+		}
+		return false
+	})
+	return ggui.View(typed, func(typed bool) ggui.Widget {
+		text := text
+		if typed {
+			text = unsaved
+		}
+		return show(a.t(text), ui.Button(a.label(catalog.DoPortal), func(u ggui.UI) { a.portal(u, true) }).
+			BindDisabled(ggui.Derived(func(r ggui.Read) bool { return typed || r.Get(a.busy) })))
+	})
 }
 
 // projects shows every folder of every profile with its status.
@@ -623,8 +647,9 @@ func ownAddress(v view) bool {
 // Hub does not use Portal.
 func closedAddress(v view) bool { return ownAddress(v) && portalAddress(v, v.PublicURL) }
 
-// portalAddress reports whether the Portal server in the options gives this address. Such an
-// address begins with the name in the options, if there is one, and ends with the server.
+// portalAddress reports whether Portal gives this address with the saved options. Such an
+// address begins with the name in the options and ends with the server. Without a name there,
+// nothing tells it from an own domain below the domain of the server.
 func portalAddress(v view, link string) bool {
 	server, _ := url.Parse(saved[string](v, portalPrefix+"relayUrl"))
 	address, _ := url.Parse(link)
@@ -633,7 +658,7 @@ func portalAddress(v view, link string) bool {
 	}
 	name, host := saved[string](v, portalPrefix+"serviceName"), strings.ToLower(address.Hostname())
 	return strings.HasSuffix(host, "."+strings.ToLower(server.Hostname())) &&
-		(name == "" || strings.HasPrefix(host, name+".")) &&
+		strings.HasPrefix(host, name+".") &&
 		slices.Contains([]string{"", "443", server.Port()}, address.Port())
 }
 
@@ -990,14 +1015,6 @@ func (a *app) remotePage() []ggui.Widget {
 	waits := ggui.Derived(func(r ggui.Read) bool {
 		return r.Get(provider) == settings.ProviderOff && portalWaits(r.Get(a.state))
 	})
-	typed := ggui.Derived(func(r ggui.Read) bool {
-		for id, d := range a.drafts {
-			if strings.HasPrefix(id, portalPrefix) && r.Get(d.open) {
-				return true
-			}
-		}
-		return false
-	})
 	portal := a.settings(portalPrefix+"relayUrl", portalPrefix+"keyless", portalPrefix+"serviceName")
 	portal = append(portal,
 		a.row(certFile, a.input(certFile, certFile, keyFile)),
@@ -1010,15 +1027,10 @@ func (a *app) remotePage() []ggui.Widget {
 			a.connection(),
 			a.setting(settings.TunnelProvider),
 			ggui.If(waits, func() ggui.Widget {
-				return ggui.View(typed, func(typed bool) ggui.Widget {
-					text := portalOptionsWait
-					if typed { // the button would use the saved options, and not the ones on the page
-						text = "You changed an option for Portal, but it is not saved yet. Save or discard the change first."
-					}
-					return message(ion, ui.Alert(a.t("Portal is not turned on"), a.t(text)).Action(
-						ui.Button(a.label(catalog.DoPortal), func(u ggui.UI) { a.portal(u, true) }).
-							BindDisabled(ggui.Derived(func(r ggui.Read) bool { return typed || r.Get(a.busy) }))))
-				})
+				return a.turnOnPortal(portalOptionsWait, "You changed an option for Portal, but it is not saved yet. Save or discard the change first.",
+					func(text string, button *ui.ButtonWidget) ggui.Widget {
+						return message(ion, ui.Alert(a.t("Portal is not turned on"), text).Action(button))
+					})
 			}),
 			ggui.If(relay, func() ggui.Widget {
 				return widget.Column(

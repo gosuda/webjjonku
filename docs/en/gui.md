@@ -24,7 +24,7 @@ Options: `--profile` (the first profile to show), `--config-dir`, `--lang en` or
 
 The first saved folder also turns on **Start the Hub when this program opens**, so your folders are ready each time. You can turn this off on the page **Home**.
 
-**Home** shows every profile with its folders, their paths, and their state. The picture at the top shows the Hub as a star. It shines while the Hub runs, and a folder or an app around it shines when it can work with the Hub. Your own web address does not shine, because the Hub does not check where it leads. If that address belongs to the Portal server in your options and Portal is off, the pages say that the Hub does not connect it. To find a setting, press `Ctrl+K` (`Cmd+K` on macOS) and type what you want, for example "read only", or a CLI name such as `git-push`.
+**Home** shows every profile with its folders, their paths, and their state. The picture at the top shows the Hub as a star. It shines while the Hub runs, and a folder or an app around it shines when it can work with the Hub. Your own web address does not shine, because the Hub does not check where it leads. If that address has the name and the server from your options for Portal, and Portal is off, the pages say that the Hub does not connect it. To find a setting, press `Ctrl+K` (`Cmd+K` on macOS) and type what you want, for example "read only", or a CLI name such as `git-push`.
 
 ## What to know
 

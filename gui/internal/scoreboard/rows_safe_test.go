@@ -412,9 +412,36 @@ func rowRestart(s *scorer) {
 	})
 }
 
+// portalOption changes an option for Portal of a running Hub without Portal. The banner lists
+// the change if the next start uses Portal. If not, the panel says that it has no effect.
+func portalOption(t *testing.T, id string) {
+	for name, provider := range map[string]string{"off for one run": "portal", "off": "off"} {
+		t.Run(name, func(t *testing.T) {
+			x := open(t, setup{config: func(c *config.Config) { prepare(c, id); c.Tunnel.Provider = provider }})
+			x.startWith("--tunnel", "off") // the Hub must not connect to a public server
+			x.change(id)
+			if provider == "off" {
+				x.waitFor(x.text("This change has no effect while Portal is off."))
+				if list := x.waiting(); list != "" {
+					t.Errorf("%q waits for a restart that changes nothing", list)
+				}
+				return
+			}
+			x.until("notice about the restart", func() bool { return x.waiting() != "" })
+			if !slices.Contains(strings.Split(x.waiting(), ", "), x.label(id)) {
+				t.Errorf("the banner lists %q, without %q", x.waiting(), x.label(id))
+			}
+		})
+	}
+}
+
 // takesEffect changes a setting of a running Hub. Either the change works at once, or the
 // banner lists it until a restart that keeps the folders.
 func takesEffect(t *testing.T, id, effect string) {
+	if strings.HasPrefix(id, "tunnel.portal.") {
+		portalOption(t, id)
+		return
+	}
 	folder, forNow := realDir(t), realDir(t)
 	x := open(t, setup{config: func(c *config.Config) {
 		c.Roots = []string{folder}
