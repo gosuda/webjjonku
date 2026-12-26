@@ -260,6 +260,105 @@ func TestALateSaveOfAPortalOptionAsksForARestart(t *testing.T) {
 	}
 }
 
+// Portal would else start with another server than the page shows, and that one can be public.
+func TestTheChoiceOfPortalSavesTheTypedOptions(t *testing.T) {
+	const relay, portal = "The internet, through my relay server", "The internet, through a Portal server"
+	const server, name, dropped = "https://portal.example.com", "Name in the Portal address", "what you typed for the relay server is not saved"
+	for title, c := range map[string]struct {
+		do    func(window)
+		saved string // the values of the one call, or "" for none
+		after func(*testing.T, window)
+	}{
+		"Portal": {func(w window) {
+			w.write("Portal server address", server)
+			w.write(name, "shop")
+			w.pick(portal)
+		}, `{"tunnel.portal.relayUrl":"https://portal.example.com","tunnel.portal.serviceName":"shop","tunnel.provider":"portal"}`,
+			func(t *testing.T, w window) {
+				if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open || w.shows(dropped) {
+					t.Errorf("an edit is still open %v, the panel speaks of the relay server %v", open, w.shows(dropped))
+				}
+			}},
+		"Portal after a relay server": {func(w window) {
+			w.write("Portal server address", server)
+			w.pick(relay)
+			w.write("Relay server address", "https://relay.example.com")
+			w.write("Relay server password", "relay-shared-secret-token-12345")
+			w.Tap("Options for Portal") // the port is then in the visible part of the page
+			w.Settle(time.Second)
+			w.write("Port number", "4001")
+			w.pick(portal)
+		}, `{"tunnel.portal.relayUrl":"https://portal.example.com","tunnel.provider":"portal"}`,
+			func(t *testing.T, w window) {
+				w.wait(dropped)
+				if got := w.field("Port number"); got != "4001" { // it keeps its own button
+					t.Errorf("the typed port is lost: %q", got)
+				}
+			}},
+		"a relay server": {func(w window) {
+			w.write("Portal server address", server)
+			w.pick(relay)
+		}, `{"tunnel.provider":"relay"}`, func(t *testing.T, w window) {
+			if got := w.field("Portal server address"); got != server {
+				t.Errorf("the typed server is lost: %q", got)
+			}
+		}},
+		"a bad server in the closed part": {func(w window) {
+			w.write("Portal server address", "http://portal.example.com")
+			w.Tap("Options for Portal")
+			w.Settle(time.Second)
+			w.pick(portal)
+		}, "", func(t *testing.T, w window) {
+			w.until(func() bool { return w.field("Portal server address") == "http://portal.example.com" }, "the bad server is not on the page")
+			if w.shows("Saved") {
+				t.Error("something is saved")
+			}
+		}},
+	} {
+		t.Run(title, func(t *testing.T) {
+			s := newService(func(_ *config.Config, st *api.State) { st.Phase = api.PhaseRunning })
+			w := openWindow(t, s, Options{})
+			w.Tap("Remote access")
+			w.wait("Outside connection")
+			w.Tap("Options for Portal")
+			w.Settle(time.Second)
+			c.do(w)
+			for _, n := range w.Semantics().All() {
+				if n.Role == ggui.RoleButton && n.Name == "Save" { // the first one is of the choice
+					w.Click(n.Rect.Center())
+					w.Settle(time.Second)
+					break
+				}
+			}
+			if c.saved != "" {
+				w.want(s, "save default "+c.saved+" []")
+				w.wait("Saved")
+			} else if calls := s.asked(); len(calls) > 0 {
+				t.Errorf("asked for %q", calls)
+			}
+			c.after(t, w)
+		})
+	}
+}
+
+func TestTheSaveOfOneOptionLeavesTheOtherEditsOpen(t *testing.T) {
+	s := newService(func(*config.Config, *api.State) {})
+	w := openWindow(t, s, Options{})
+	w.Tap("Remote access")
+	w.wait("Outside connection")
+	w.Tap("Options for Portal")
+	w.Settle(time.Second)
+	w.write("Portal server address", "https://portal.example.com")
+	w.write("Name in the Portal address", "shop")
+	w.pick("The internet, through a Portal server")
+	w.press("Save") // the last one, which is of the name
+	w.want(s, `save default {"tunnel.portal.serviceName":"shop"} []`)
+	w.wait("Saved")
+	if got := w.field("Portal server address"); got != "https://portal.example.com" {
+		t.Errorf("the typed server is lost: %q", got)
+	}
+}
+
 // Home does not show the typed option, so it says where the option is.
 func TestTurnOnPortalOnHomeWaitsForTheTypedOptions(t *testing.T) {
 	for name, change := range map[string]func(*config.Config){"saved options": ownPortal, "no saved options": func(*config.Config) {}} {

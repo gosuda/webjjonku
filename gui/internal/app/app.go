@@ -537,6 +537,9 @@ func (a *app) reject(u ggui.UI, r request, err *api.Error) {
 			Action(a.t("Open"), func(u ggui.UI) { a.open(u, e) }).Show(u)
 		return
 	}
+	if section := sectionOf(err.Field); section != "" {
+		u.Set(a.sections[section], true)
+	}
 	a.focus[err.Field].Focus()
 	u.Set(a.wanted, endOf(err.Field))
 }

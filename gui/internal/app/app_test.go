@@ -253,7 +253,15 @@ func (w window) choose(name string) {
 	}, "the profile %s does not open", name)
 }
 
-// flip changes a switch, and write replaces the text of a field.
+// pick selects an option of a choice, flip changes a switch, and write replaces the text of a
+// field.
+func (w window) pick(name string) {
+	w.t.Helper()
+	radio := w.find(ggui.RoleRadio, name)
+	w.Click(radio.Rect.Center())
+	w.Settle(time.Second)
+}
+
 func (w window) flip(name string) {
 	w.t.Helper()
 	toggle := w.find(ggui.RoleSwitch, name)
@@ -1195,15 +1203,10 @@ func TestAnotherConnectionSaysWhatItDrops(t *testing.T) {
 	s := newService(func(*config.Config, *api.State) {})
 	s.fail["save"] = &api.Error{Code: api.CodeConfirmationRequired, Risks: []settings.Risk{settings.RiskPortal}}
 	w := openWindow(t, s, Options{})
-	pick := func(name string) {
-		radio := w.find(ggui.RoleRadio, name)
-		w.Click(radio.Rect.Center())
-		w.Settle(time.Second)
-	}
 	w.Tap("Remote access")
-	pick("The internet, through my relay server")
+	w.pick("The internet, through my relay server")
 	w.write("Relay server address", address)
-	pick("The internet, through a Portal server")
+	w.pick("The internet, through a Portal server")
 	w.press("Save")
 	w.press("Cancel")
 	if got := w.field("Relay server address"); got != address {
