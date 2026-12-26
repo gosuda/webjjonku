@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ func (p unsteadyTunnel) Run(ctx context.Context) error {
 			tunnel.StateDownloading, tunnel.StateConnecting, tunnel.StatePendingApproval, tunnel.StateWarning, tunnel.StateReady, tunnel.StateWarning,
 		} {
 			p.OnEvent(tunnel.Event{Time: time.Now(), Provider: p.Name(), State: state})
+			runtime.Gosched() // with one processor, no request would see most of the states
 		}
 	}
 	return nil
@@ -50,18 +52,17 @@ func TestStatusNeverMixesTwoStatesOfTheConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
-	seen := map[string]bool{}
-	for range 5000 {
+	missing := map[string]bool{"downloading": true, "connecting": true, "pending_approval": true, "ready": true, "warning": true}
+	// On a slow computer, one state can stay for many requests, so their number is not enough.
+	for i, end := 0, time.Now().Add(20*time.Second); i < 5000 || len(missing) > 0; i++ {
+		if i >= 5000 && time.Now().After(end) {
+			t.Fatalf("%d requests did not see %v", i, missing)
+		}
 		st := h.Status()
-		seen[st.TunnelState] = true
+		delete(missing, st.TunnelState)
 		works := st.TunnelState == string(tunnel.StateReady) || st.TunnelState == string(tunnel.StateWarning)
 		if st.RelayConnected != works {
 			t.Fatalf("connected = %v in the state %q", st.RelayConnected, st.TunnelState)
-		}
-	}
-	for _, state := range []string{"downloading", "connecting", "pending_approval", "ready", "warning"} {
-		if !seen[state] {
-			t.Fatalf("states = %v", seen)
 		}
 	}
 }
