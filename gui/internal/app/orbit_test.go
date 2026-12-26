@@ -56,6 +56,7 @@ func TestThePictureShowsOnlyWhatWorks(t *testing.T) {
 			v.PublicURL = "https://shop.portal.example.com"
 			v.Values = map[string]json.RawMessage{
 				"tunnel.portal.relayUrl": json.RawMessage(`"https://portal.example.com"`), "tunnel.portal.serviceName": json.RawMessage(`"shop"`),
+				"tunnel.portal.keyless": json.RawMessage(`true`),
 			}
 		}, "Internet: not connected", false},
 		{"a stopped Hub", func(v *view) { v.Phase, v.PublicURL = api.PhaseOffline, "https://my.example.com" }, "Internet: not connected", false},

@@ -431,12 +431,19 @@ func portalNow(v view) string {
 		return ""
 	case v.Tunnel.Provider == "portal":
 		return "on"
+	case ownDomain(v):
+		return ""
 	case portalWaits(v):
 		return "waits"
-	case saved[string](v, "publicUrl") != "":
-		return ""
 	}
 	return "off"
+}
+
+// ownDomain reports whether the person saved an address that is not from Portal. It is another
+// way to connect, and Portal would not replace it.
+func ownDomain(v view) bool {
+	own := saved[string](v, "publicUrl")
+	return own != "" && !portalAddress(v, own)
 }
 
 // portalIdle reports whether nothing uses the options for Portal, now or after a restart. A
@@ -446,10 +453,10 @@ func portalIdle(v view) bool {
 		!slices.Contains(v.StartOverrides, settings.TunnelProvider)
 }
 
-// portalWaits reports whether the person saved options for Portal that nothing uses. An own
-// domain is another way to connect, and Portal would not replace it.
+// portalWaits reports whether the person saved options for Portal that nothing uses, and needs
+// Portal for a connection.
 func portalWaits(v view) bool {
-	if own := saved[string](v, "publicUrl"); !portalIdle(v) || own != "" && !portalAddress(v, own) {
+	if !portalIdle(v) || ownDomain(v) {
 		return false
 	}
 	usual := config.Default()
@@ -647,18 +654,23 @@ func ownAddress(v view) bool {
 // Hub does not use Portal.
 func closedAddress(v view) bool { return ownAddress(v) && portalAddress(v, v.PublicURL) }
 
-// portalAddress reports whether Portal gives this address with the saved options. Such an
-// address begins with the name in the options and ends with the server. Without a name there,
-// nothing tells it from an own domain below the domain of the server.
+// portalAddress reports whether Portal gives this address with the saved options. That is
+// <name>.<server> with Keyless, and <name>.<identity>.<server> without it. If the options have
+// no name, nothing tells an address of Portal from an own domain below the one of the server.
 func portalAddress(v view, link string) bool {
-	server, _ := url.Parse(saved[string](v, portalPrefix+"relayUrl"))
+	portal := config.PortalTunnelConfig{
+		RelayURL: saved[string](v, portalPrefix+"relayUrl"), ServiceName: saved[string](v, portalPrefix+"serviceName"),
+		Keyless: saved[bool](v, portalPrefix+"keyless"), TLSCertFile: saved[string](v, certFile),
+	}
+	server, _ := url.Parse(portal.RelayURL)
 	address, _ := url.Parse(link)
 	if server == nil || address == nil || server.Hostname() == "" {
 		return false
 	}
-	name, host := saved[string](v, portalPrefix+"serviceName"), strings.ToLower(address.Hostname())
-	return strings.HasSuffix(host, "."+strings.ToLower(server.Hostname())) &&
-		strings.HasPrefix(host, name+".") &&
+	parts, below := strings.CutSuffix(strings.ToLower(address.Hostname()), "."+strings.ToLower(server.Hostname()))
+	name, identity, _ := strings.Cut(parts, ".")
+	return below && name == portal.ServiceName &&
+		(identity == "") == (portal.KeylessServer() != "") && !strings.Contains(identity, ".") &&
 		slices.Contains([]string{"", "443", server.Port()}, address.Port())
 }
 

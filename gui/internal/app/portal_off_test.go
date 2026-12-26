@@ -80,6 +80,17 @@ func TestAnOwnDomainGetsNoButtonForPortal(t *testing.T) {
 	}
 }
 
+// The page says that Portal is off, so it also has the button.
+func TestHomeOffersPortalAfterARunWithoutIt(t *testing.T) {
+	w := openWindow(t, newService(func(c *config.Config, st *api.State) {
+		ownPortal(c)
+		st.Phase, st.StartOverrides = api.PhaseRunning, []string{"tunnel.provider"}
+	}), Options{})
+	if _, button := w.FindSemantics(ggui.RoleButton, "Turn on Portal"); !button || w.shows(portalOptionsWait) {
+		t.Errorf("button %v, a restart that uses the options is denied %v", button, w.shows(portalOptionsWait))
+	}
+}
+
 func TestEveryPortalOptionWaits(t *testing.T) {
 	off := false
 	for id, change := range map[string]func(*config.PortalTunnelConfig){
@@ -194,6 +205,11 @@ func TestTurnOnPortalWaitsForTheTypedOptions(t *testing.T) {
 	w := openWindow(t, s, Options{})
 	w.Tap("Remote access")
 	w.wait("Outside connection")
+	w.write("Port number", "4001")
+	if on, _ := w.FindSemantics(ggui.RoleButton, "Turn on Portal"); on.Disabled || !w.shows(portalOptionsWait) {
+		t.Error("the button waits for a setting that Portal does not use")
+	}
+	w.press("Discard")
 	w.Tap("Options for Portal")
 	w.Settle(time.Second)
 	w.write("Portal server address", "https://new.example.com")
@@ -204,6 +220,43 @@ func TestTurnOnPortalWaitsForTheTypedOptions(t *testing.T) {
 	w.wait(portalOptionsWait)
 	if on, _ := w.FindSemantics(ggui.RoleButton, "Turn on Portal"); on.Disabled {
 		t.Error("the button stays off")
+	}
+}
+
+func TestTurnOnPortalWaitsForAnotherStep(t *testing.T) {
+	s := newService(func(c *config.Config, st *api.State) { ownPortal(c); st.Phase = api.PhaseRunning })
+	s.hold = make(chan struct{})
+	w := openWindow(t, s, Options{})
+	w.press("Turn on Portal")
+	w.wait("Turn on Portal?")
+	w.press("Turn on Portal")
+	w.until(func() bool { on, _ := w.FindSemantics(ggui.RoleButton, "Turn on Portal"); return on.Disabled }, "the button on Home stays ready")
+	w.Tap("Remote access")
+	w.wait("Outside connection")
+	if on, _ := w.FindSemantics(ggui.RoleButton, "Turn on Portal"); !on.Disabled {
+		t.Error("the button on Remote access stays ready")
+	}
+	close(s.hold)
+	w.wait("Portal is on")
+}
+
+// The panel then knows only the connection of the other profile.
+func TestALateSaveOfAPortalOptionAsksForARestart(t *testing.T) {
+	s := newService(func(c *config.Config, st *api.State) { ownPortal(c); st.Phase = api.PhaseRunning })
+	s.state.Profiles = append(s.state.Profiles, api.Profile{Name: "work"})
+	s.late, s.hold = true, make(chan struct{})
+	w := openWindow(t, s, Options{})
+	w.Tap("Remote access")
+	w.wait("Outside connection")
+	w.Tap("Options for Portal")
+	w.Settle(time.Second)
+	w.write("Name in the Portal address", "store")
+	w.press("Save")
+	w.choose("work")
+	close(s.hold)
+	w.wait("Saved")
+	if !w.shows("Restart the Hub to use the change.") {
+		t.Error("the message uses the connection of the profile on the page")
 	}
 }
 
@@ -265,8 +318,35 @@ func TestAnAddressWithoutAConnectionPromisesNothing(t *testing.T) {
 	}{
 		"an address of the Portal server": {ownPortal, closed, off},
 		"the same in capital letters":     {func(c *config.Config) { ownPortal(c); c.PublicURL = "https://Shop.PORTAL.example.com/work" }, closed, off},
-		"an address with an identity":     {func(c *config.Config) { ownPortal(c); c.PublicURL = "https://shop.0a.portal.example.com" }, closed, off},
-		"options without a name":          {func(c *config.Config) { ownPortal(c); c.Tunnel.Portal.ServiceName = "" }, ifLeads, checks},
+		"the usual port":                  {func(c *config.Config) { ownPortal(c); c.PublicURL = "https://shop.portal.example.com:443" }, closed, off},
+		"the port of the server": {func(c *config.Config) {
+			ownPortal(c)
+			c.Tunnel.Portal.RelayURL, c.PublicURL = "https://Portal.example.com:8443", "https://shop.portal.example.com:8443"
+		}, closed, off},
+		"the usual port, and another one for the server": {func(c *config.Config) { ownPortal(c); c.Tunnel.Portal.RelayURL += ":8443" }, closed, off},
+		"the name on another server": {func(c *config.Config) {
+			ownPortal(c)
+			c.Tunnel.Portal.Keyless, c.PublicURL = false, "https://shop.example"
+		}, ifLeads, checks},
+		"an address with an identity": {func(c *config.Config) {
+			ownPortal(c)
+			c.Tunnel.Portal.Keyless, c.PublicURL = false, "https://shop.0a.portal.example.com"
+		}, closed, off},
+		"an address with an identity, for an own certificate": {func(c *config.Config) {
+			ownPortal(c)
+			c.Tunnel.Portal.TLSCertFile, c.Tunnel.Portal.TLSKeyFile, c.PublicURL = "cert.pem", "key.pem", "https://shop.0a.portal.example.com"
+		}, closed, off},
+		"an address with an identity, but Keyless": {func(c *config.Config) { ownPortal(c); c.PublicURL = "https://shop.0a.portal.example.com" }, ifLeads, checks},
+		"an address without an identity":           {func(c *config.Config) { ownPortal(c); c.Tunnel.Portal.Keyless = false }, ifLeads, checks},
+		"an address without an identity, for an own certificate": {func(c *config.Config) {
+			ownPortal(c)
+			c.Tunnel.Portal.TLSCertFile, c.Tunnel.Portal.TLSKeyFile = "cert.pem", "key.pem"
+		}, ifLeads, checks},
+		"an address with too many parts": {func(c *config.Config) {
+			ownPortal(c)
+			c.Tunnel.Portal.Keyless, c.PublicURL = false, "https://shop.my.0a.portal.example.com"
+		}, ifLeads, checks},
+		"options without a name": {func(c *config.Config) { ownPortal(c); c.Tunnel.Portal.ServiceName = "" }, ifLeads, checks},
 		"an own domain beside the server": {func(c *config.Config) {
 			c.Tunnel.Portal.RelayURL, c.PublicURL = "https://example.com", "https://mcp.example.com"
 		}, ifLeads, checks},
