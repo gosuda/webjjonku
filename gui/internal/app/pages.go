@@ -1,9 +1,11 @@
 package app
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"image/color"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -17,6 +19,7 @@ import (
 	"github.com/ironpark/ggui/widget"
 
 	"gosuda.org/webjjonku/gui/internal/catalog"
+	"gosuda.org/webjjonku/internal/config"
 	api "gosuda.org/webjjonku/internal/controlapi"
 	"gosuda.org/webjjonku/internal/settings"
 )
@@ -427,18 +430,39 @@ func portalNow(v view) string {
 		return ""
 	case v.Tunnel.Provider == "portal":
 		return "on"
+	case portalWaits(v):
+		return "waits"
 	case saved[string](v, "publicUrl") != "":
 		return ""
 	}
 	return "off"
 }
 
+// portalWaits reports whether the person filled in options for Portal, and nothing uses
+// them, because no connection is chosen.
+func portalWaits(v view) bool {
+	if v.Tunnel.Provider != "" || saved[string](v, settings.TunnelProvider) != settings.ProviderOff {
+		return false
+	}
+	usual := config.Default()
+	return slices.ContainsFunc(settings.All(), func(s settings.Setting) bool {
+		value, _ := settings.Value(usual, s.ID)
+		return strings.HasPrefix(s.ID, portalPrefix) && !bytes.Equal(v.Values[s.ID], value)
+	})
+}
+
+const portalOptionsWait = "Your options for Portal are saved, but they have no effect while Portal is off."
+
 // portalButton turns Portal on or off. Other ways to connect are on their own page.
 func (a *app) portalButton(now string) ggui.Widget {
 	e, _ := catalog.ByID(catalog.DoPortal)
 	switch now {
-	case "off":
-		return widget.Column(widget.Text(a.t(e.Help)).Color(soft), widget.Row(a.focus[catalog.DoPortal].Attach(
+	case "off", "waits":
+		text := e.Help
+		if now == "waits" {
+			text = portalOptionsWait
+		}
+		return widget.Column(widget.Text(a.t(text)).Color(soft), widget.Row(a.focus[catalog.DoPortal].Attach(
 			ui.Button(a.label(catalog.DoPortal), func(u ggui.UI) { a.portal(u, true) }).Outline().BindDisabled(a.busy),
 		))).Gap(14).Stretch()
 	case "on":
@@ -582,11 +606,24 @@ func ownAddress(v view) bool {
 	return v.Tunnel.Provider == "" && !strings.HasPrefix(v.PublicURL, v.LocalURL)
 }
 
+// closedAddress reports whether apps get an address of the person's Portal server, and the
+// Hub does not use Portal. The server then leads it nowhere.
+func closedAddress(v view) bool {
+	server, _ := url.Parse(saved[string](v, portalPrefix+"relayUrl"))
+	address, _ := url.Parse(v.PublicURL)
+	if !ownAddress(v) || server == nil || address == nil || server.Hostname() == "" {
+		return false
+	}
+	return strings.HasSuffix("."+strings.ToLower(address.Hostname()), "."+strings.ToLower(server.Hostname()))
+}
+
 // outside says whether apps on the internet can reach the running Hub.
 func outside(v view) string {
 	switch {
+	case closedAddress(v):
+		return "The Hub does not connect your address to the internet now."
 	case ownAddress(v):
-		return "Apps can also use your own web address."
+		return "Apps can also use your own web address, if it leads to this computer. The Hub does not check this."
 	case v.Tunnel.Provider == "":
 		return "Only programs on this computer can connect."
 	case v.Tunnel.Connected && v.Tunnel.State == "warning":
@@ -670,16 +707,22 @@ func savedRelay(a *app) ggui.Readable[string] {
 
 // address shows the address for apps, and says who can use it.
 func (a *app) address() ggui.Widget {
-	url := from(a, func(v view) string { return v.MCPURL })
+	link := from(a, func(v view) string { return v.MCPURL })
 	return widget.Column(
 		widget.Wrap(
-			ggui.View(url, func(s string) ggui.Widget { return ui.Mono(s).Size(19).Color(ice).Selectable() }),
+			ggui.View(link, func(s string) ggui.Widget { return ui.Mono(s).Size(19).Color(ice).Selectable() }),
 			ui.Button(a.t("Copy the address"), func(u ggui.UI) {
-				a.copy(u, a.label(catalog.DoAddress), u.Peek(url))
+				a.copy(u, a.label(catalog.DoAddress), u.Peek(link))
 			}),
 		).Gap(18).RunGap(10).Align(widget.AlignCenter),
 		a.text(func(v view) string {
-			if v.Tunnel.Provider == "" && !ownAddress(v) {
+			if closedAddress(v) {
+				return "The Hub does not connect this address to the internet now, because Portal is off."
+			}
+			if ownAddress(v) {
+				return "The Hub does not check whether this address leads to this computer."
+			}
+			if v.Tunnel.Provider == "" {
 				return "Only programs on this computer can use this address. A web app such as ChatGPT also needs remote access."
 			}
 			if v.Tunnel.Provider == "portal" && !v.Tunnel.Connected && strings.HasPrefix(v.PublicURL, v.LocalURL) {
@@ -924,6 +967,9 @@ func (a *app) remotePage() []ggui.Widget {
 		token := r.Get(a.drafts[relayToken].open) || saved[api.SecretValue](r.Get(a.state), relayToken).Set
 		return relayNeeds(r.Get(provider), strings.TrimSpace(r.Get(url)), token)
 	})
+	waits := ggui.Derived(func(r ggui.Read) bool {
+		return r.Get(provider) == settings.ProviderOff && portalWaits(r.Get(a.state))
+	})
 	portal := a.settings(portalPrefix+"relayUrl", portalPrefix+"keyless", portalPrefix+"serviceName")
 	portal = append(portal,
 		a.row(certFile, a.input(certFile, certFile, keyFile)),
@@ -935,6 +981,10 @@ func (a *app) remotePage() []ggui.Widget {
 		section(a.t("Outside connection"), widget.Column(
 			a.connection(),
 			a.setting(settings.TunnelProvider),
+			ggui.If(waits, func() ggui.Widget {
+				return message(ion, ui.Alert(a.t("Portal is not turned on"), a.t(portalOptionsWait)).Action(
+					ui.Button(a.label(catalog.DoPortal), func(u ggui.UI) { a.portal(u, true) }).BindDisabled(a.busy)))
+			}),
 			ggui.If(relay, func() ggui.Widget {
 				return widget.Column(
 					a.row(settings.RelayURL, a.input(settings.RelayURL, group...)),

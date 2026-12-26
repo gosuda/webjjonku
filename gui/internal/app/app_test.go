@@ -389,7 +389,7 @@ func TestThePageSaysHowAppsConnectNow(t *testing.T) {
 	const (
 		here    = "Only programs on this computer can use this address."
 		note    = "The private link does not work while Portal connects this computer to the internet."
-		own     = "Apps can also use your own web address."
+		own     = "Apps can also use your own web address, if it leads to this computer."
 		nobody  = "Only programs on this computer can connect."
 		reaches = "Apps on the internet can connect too."
 	)
@@ -1203,7 +1203,7 @@ func TestAnotherConnectionSaysWhatItDrops(t *testing.T) {
 	w.Tap("Remote access")
 	pick("The internet, through my relay server")
 	w.write("Relay server address", address)
-	pick("The internet, through public Portal servers")
+	pick("The internet, through a Portal server")
 	w.press("Save")
 	w.press("Cancel")
 	if got := w.field("Relay server address"); got != address {
