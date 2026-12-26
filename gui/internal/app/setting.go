@@ -118,7 +118,7 @@ func (a *app) draftOf(id string) ggui.Binding[string] {
 		if s, _ := settings.ByID(id); s.Secret {
 			edited = strings.TrimSpace(text) != "" // nobody sees a space there, and one alone would remove the secret
 		}
-		if id == settings.TunnelProvider && text != "relay" && (u.Peek(a.drafts[settings.RelayURL].open) || u.Peek(a.drafts[relayToken].open)) {
+		if id == settings.TunnelProvider && text != "relay" && a.typedRelay(u) {
 			edited = true // the typed address alone would turn on the relay server
 		}
 		if edited && !u.Peek(d.open) {
@@ -126,7 +126,17 @@ func (a *app) draftOf(id string) ggui.Binding[string] {
 		}
 		u.Set(d.open, edited)
 		u.Set(a.problems[id], problem{})
+		provider := a.drafts[settings.TunnelProvider]
+		if (id == settings.RelayURL || id == relayToken) && !a.typedRelay(u) &&
+			u.Peek(provider.text) == savedText(u.Peek(a.state), settings.TunnelProvider) {
+			u.Set(provider.open, false) // only that address made the saved choice an edit
+		}
 	})
+}
+
+// typedRelay reports an unsaved address or password of the relay server.
+func (a *app) typedRelay(u ggui.UI) bool {
+	return u.Peek(a.drafts[settings.RelayURL].open) || u.Peek(a.drafts[relayToken].open)
 }
 
 func (a *app) input(id string, group ...string) *ui.TextFieldWidget {

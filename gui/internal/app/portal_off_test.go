@@ -404,6 +404,41 @@ func TestTheSavedChoiceDropsTheTypedRelayServer(t *testing.T) {
 	}
 }
 
+// The choice was an edit only because of the text for the relay server.
+func TestTheSavedChoiceIsNoEditWithoutTheRelayServer(t *testing.T) {
+	const address, password = "Relay server address", "Relay server password"
+	for name, c := range map[string]struct {
+		saved string
+		erase []string
+		calls []string
+	}{
+		"the saved choice":     {"off", []string{address, password}, nil},
+		"with a password left": {"off", []string{address}, []string{`save default {"tunnel.provider":"off"} []`}},
+		"another choice":       {"portal", []string{address, password}, []string{`save default {"tunnel.provider":"off"} []`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, s := openPortalOptions(t, func(cfg *config.Config) { cfg.Tunnel.Provider = c.saved })
+			w.pick("The internet, through my relay server")
+			w.write(address, "https://relay.example.com")
+			w.write(password, "relay-shared-secret-token-12345")
+			w.pick("Only programs on this computer")
+			for _, field := range c.erase {
+				w.Click(w.find(ggui.RoleTextField, field).Rect.Center())
+				w.Key("cmd+a")
+				w.Key("backspace")
+				w.Settle(time.Second)
+			}
+			if _, open := w.FindSemantics(ggui.RoleButton, "Save"); open != (c.calls != nil) {
+				t.Fatalf("the panel offers to save: %v", open)
+			}
+			if c.calls != nil {
+				w.saveChoice()
+			}
+			w.want(s, c.calls...)
+		})
+	}
+}
+
 func TestTheSavedRelayServerKeepsTheTypedAddress(t *testing.T) {
 	w, s := openPortalOptions(t, ownRelay)
 	w.write("Relay server address", "https://relay.example.com")
@@ -463,6 +498,40 @@ func TestARefusedOptionForPortalComesIntoView(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Typing scrolls to the Save button once. The part of the other page never ends its move then.
+func TestTheNextPageScrollsAfterAPartThatStillOpened(t *testing.T) {
+	w := openWindow(t, newService(func(*config.Config, *api.State) {}), Options{})
+	w.Tap("Remote access")
+	w.wait("Outside connection")
+	w.Tap("Options for Portal")
+	w.Advance(50 * time.Millisecond)
+	w.Tap("Behavior")
+	w.Settle(time.Second)
+	w.Resize(ggui.Sz(1180, 600))
+	w.Settle(time.Second)
+	const name, top = "Shortest text for an image", "Choose what the Hub does while it runs."
+	turn := func(by float64, role ggui.Role, seen string) bool {
+		for range 30 {
+			w.Scroll(ggui.Pt(700, 300), ggui.Pt(0, by))
+			w.Settle(time.Second)
+			for _, n := range w.Semantics().All() {
+				if n.Role == role && n.Name == seen && n.Rect.Size.H > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !turn(-3, ggui.RoleTextField, name) {
+		t.Fatal("the field does not come into view")
+	}
+	w.write(name, "3001")
+	w.find(ggui.RoleButton, "Save")
+	if !turn(3, ggui.RoleText, top) {
+		t.Error("the page does not go back to its top")
 	}
 }
 
