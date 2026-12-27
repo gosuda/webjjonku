@@ -1136,6 +1136,21 @@ func link(t *testing.T, folder string) string {
 	return path
 }
 
+// removeOpen deletes a folder that a Hub has open. After its start, the Hub runs Git there for
+// a moment, and Windows deletes no folder in which a program runs.
+func removeOpen(t *testing.T, folder string) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		err := os.Remove(folder)
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
+}
+
 // The Hub resolves links, so the control panel must see the same folder as the Hub.
 func TestSavedFolderBehindALink(t *testing.T) {
 	t.Parallel()
@@ -1174,9 +1189,7 @@ func TestADeletedFolderBehindALinkLeavesTheList(t *testing.T) {
 	if err := s.StartHub(t.Context(), profile); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(shop); err != nil {
-		t.Fatal(err)
-	}
+	removeOpen(t, shop)
 	if st := state(t, s); len(st.Folders) != 2 {
 		t.Fatalf("folders = %+v", st.Folders)
 	}

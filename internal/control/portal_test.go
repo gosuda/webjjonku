@@ -115,7 +115,8 @@ func TestPortalFromTheQuestionToAnApp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	refused := waitForState(t, s, func(st api.State) bool { return st.Tunnel.State == "disconnected" })
+	// The Hub writes the reason down just after it changes the state.
+	refused := waitForState(t, s, func(st api.State) bool { return st.Tunnel.State == "disconnected" && st.Tunnel.Problem != "" })
 	if refused.Tunnel.Connected || refused.Tunnel.Problem != portalRefusal || refused.MCPURL != local {
 		t.Fatalf("after the server refused: %+v, address %s", refused.Tunnel, refused.MCPURL)
 	}

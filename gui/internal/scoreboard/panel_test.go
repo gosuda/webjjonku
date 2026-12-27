@@ -47,6 +47,22 @@ type panel struct {
 	picker *platform.StubFilePicker
 	clicks int
 	to     map[string]any // values that replace those of samples
+	aim    *sync.Mutex    // held during a click or a look, see steady
+}
+
+// steady gives the window no new state while a test aims at a control and clicks it, or looks
+// at one page several times. A state can change the page, for example if the Hub of a busy
+// computer answers late. The click would then miss, and the looks would not agree.
+type steady struct {
+	api.API
+	aim *sync.Mutex
+}
+
+func (s steady) State(ctx context.Context, profile string) (api.State, error) {
+	st, err := s.API.State(ctx, profile)
+	s.aim.Lock()
+	defer s.aim.Unlock()
+	return st, err
 }
 
 type setup struct {
@@ -179,8 +195,9 @@ func show(t *testing.T, s *control.Service, dir string, o setup) *panel {
 	}
 	x := &panel{
 		t: t, s: s, dir: dir, web: o.web, picker: &platform.StubFilePicker{},
-		loc: i18n.New(ggui.State(o.lang), catalog.Korean()),
+		loc: i18n.New(ggui.State(o.lang), catalog.Korean()), aim: &sync.Mutex{},
 	}
+	service = steady{service, x.aim}
 	x.p = ggui.ProbeBuilder(ggui.WithHost(func(h ggui.Host) ggui.Widget {
 		sans, code := fonts()
 		ggui.SetDefaultFont(sans)
@@ -271,7 +288,15 @@ func (x *panel) find(role ggui.Role, name string) (ggui.SemNode, bool) {
 // click scrolls a control into the window and clicks it.
 func (x *panel) click(role ggui.Role, name string) {
 	x.t.Helper()
-	x.until(fmt.Sprintf("%s %q", role, name), func() bool { _, ok := x.find(role, name); return ok })
+	x.until(fmt.Sprintf("%s %q", role, name), func() bool {
+		x.aim.Lock()
+		_, ok := x.find(role, name)
+		if !ok {
+			x.aim.Unlock()
+		}
+		return ok
+	})
+	defer x.aim.Unlock()
 	n, _ := x.find(role, name)
 	if n.Offscreen || n.Rect != n.Full {
 		x.p.PerformAction(n.ID, ggui.SemanticsAction{Kind: ggui.ActionScrollIntoView})
@@ -284,6 +309,14 @@ func (x *panel) click(role ggui.Role, name string) {
 	x.p.Click(n.Rect.Center())
 	x.clicks++
 	x.p.Settle(time.Second)
+}
+
+// still looks at the page while no new state can change it. A click inside would wait forever.
+func (x *panel) still(look func()) {
+	x.aim.Lock()
+	defer x.aim.Unlock()
+	x.p.Settle(time.Second)
+	look()
 }
 
 func (x *panel) press(name string) { x.t.Helper(); x.click(ggui.RoleButton, name) }
