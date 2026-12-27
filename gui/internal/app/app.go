@@ -445,6 +445,11 @@ func (a *app) send(u ggui.UI, r request) {
 			now := maps.Clone(u.Peek(a.waiting))
 			maps.DeleteFunc(now, func(id string, _ any) bool { _, ends := r.values[id]; return ends })
 			u.Set(a.waiting, now)
+			for id := range r.values {
+				if d := a.drafts[id]; u.Peek(d.open) && u.Peek(d.text) == savedText(u.Peek(a.state), id) {
+					u.Set(d.open, false) // it was an edit only while this save ran
+				}
+			}
 		}
 		switch {
 		case err == nil:
@@ -608,6 +613,9 @@ func (a *app) spot(names ...string) ggui.Widget {
 		if slices.Contains(names, wanted) {
 			from := p.Get(a.scroll)
 			a.port.Post(func(u ggui.UI) {
+				if u.Peek(a.wanted) != wanted {
+					return // the person left the page
+				}
 				place.Origin.Y += from - u.Peek(a.scroll) // the focus scrolls after this paint
 				a.area.Reveal(place)
 				if a.fold == nil || a.fold.Progress() <= 0 || a.fold.Progress() >= 1 { // else the page is still too short
@@ -624,9 +632,10 @@ func (a *app) goTo(u ggui.UI, page catalog.Page) {
 	u.Set(a.page, string(page))
 }
 
-// leave hides the secrets and the mark of the page that the person leaves.
+// leave hides the secrets and the mark of the page that the person leaves, and ends its scroll.
 func (a *app) leave(u ggui.UI) {
 	u.Set(a.marked, "")
+	u.Set(a.wanted, "")
 	u.Set(a.shown, map[string]string{})
 	u.Set(a.scroll, 0)
 }
